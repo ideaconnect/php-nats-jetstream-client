@@ -20,6 +20,26 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Added
+
+- `[feature]` Typed readers for what a stream info and a consumer info hold (#298). `ConsumerInfo` has `maxDeliver()`
+  (`config.max_deliver` when above 0, otherwise null: the server reports no limit as -1), `filterSubjects()`
+  (`config.filter_subject`, then `config.filter_subjects` in their order, without empty strings and non-strings),
+  `ackPolicy()`, `deliverPolicy()` and `replayPolicy()` (the enum case of the string, null when missing or unknown),
+  `description()` (a non-empty string or null), `numPending()` and `numAckPending()` (the int or 0). `StreamInfo` has
+  `retention()` (`Limits` when the field is missing, the server's default; null for a non-string or a policy this
+  client does not know, so a newer server's policy is not reported as `Limits`), `replicas()` (`config.num_replicas`
+  when above 0, otherwise 1), `clusterName()` (`cluster.name` or null; a single server sends `cluster` with its
+  `leader` only) and `messages()` (`state.messages` or 0). Each reader computes its answer from `raw` at each call,
+  so an object built by hand with `raw` only answers as one from `fromArray()`; the constructors and `fromArray()`
+  are unchanged. A numeric string counter reads as 0: the server sends JSON numbers.
+- `[feature]` `IDCT\NATS\Core\Subject::matches($filter, $subject)` (#298): whether a subject filter takes a subject,
+  or every subject another filter takes (`foo.>` takes `foo.*`; `foo.*` does not take `foo.>`), by the rules of
+  nats-server's `isSubsetMatchTokenized()` at v2.14.10: `*` takes one token, `>` one token or more, a `*` or `>`
+  inside a longer token is a literal, and an empty token gives false, except one that a `>` of the filter takes,
+  which the server does not look at (`foo.>` takes `foo.`). It validates nothing and never throws, so a filter the
+  server accepts but `NatsConnection`'s subject check refuses, such as `foo.*bar`, gets the server's answer.
+
 ### Testing & CI
 
 - `[docs]` `DurableSourcingIntegrationTest`'s class docblock and its `TESTS.md` entry said the fixture stack ran
