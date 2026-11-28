@@ -123,9 +123,10 @@ final class RefusedRequestTest extends TestCase
     /**
      * Every subject nats-server 2.15.3 wrote with Go's %q over 32 published subjects (an NBSP, a soft hyphen, a ZWSP,
      * a BOM, a surrogate, an unassigned code point and more, besides the plain, apostrophe, backslash and double-quote
-     * forms already covered above), each row holding the published subject and the -ERR text as the parser hands it
-     * over (`trim(substr($line, 4))` in `src/Protocol/ProtocolParser.php`). A bin2hex() of both sides makes a mismatch
-     * readable.
+     * forms already covered above), plus three more rows for TAB/LF/CR: Go's %q rule for them, not measured against
+     * a live server, since `validateSubject()` refuses a subject with whitespace before publish. Each row holds the
+     * published subject and the -ERR text as the parser hands it over (`trim(substr($line, 4))` in
+     * `src/Protocol/ProtocolParser.php`). A bin2hex() of both sides makes a mismatch readable.
      *
      * @return iterable<string, array{string, string}>
      */
@@ -144,6 +145,9 @@ final class RefusedRequestTest extends TestCase
         yield 'SOH 0x01' => ["svc.a\x01b", "'Permissions Violation for Publish to \"svc.a\\x01b\"'"];
         yield 'BEL 0x07' => ["svc.a\x07b", "'Permissions Violation for Publish to \"svc.a\\ab\"'"];
         yield 'BS 0x08' => ["svc.a\x08b", "'Permissions Violation for Publish to \"svc.a\\bb\"'"];
+        yield 'TAB 0x09 (Go rule, not measured)' => ["svc.a\tb", "'Permissions Violation for Publish to \"svc.a\\tb\"'"];
+        yield 'LF 0x0a (Go rule, not measured)' => ["svc.a\nb", "'Permissions Violation for Publish to \"svc.a\\nb\"'"];
+        yield 'CR 0x0d (Go rule, not measured)' => ["svc.a\rb", "'Permissions Violation for Publish to \"svc.a\\rb\"'"];
         yield 'VT 0x0b' => ["svc.a\x0bb", "'Permissions Violation for Publish to \"svc.a\\vb\"'"];
         yield 'FF 0x0c' => ["svc.a\x0cb", "'Permissions Violation for Publish to \"svc.a\\fb\"'"];
         yield 'ESC 0x1b' => ["svc.a\x1bb", "'Permissions Violation for Publish to \"svc.a\\x1bb\"'"];
@@ -167,8 +171,8 @@ final class RefusedRequestTest extends TestCase
 
     /**
      * subjectOfAPublishViolation() undoes Go's %q over every form it writes, called by reflection since it is
-     * private. Before the fix, stripcslashes() left `\x` escapes right but dropped the backslash of a `\u`/`\U`
-     * escape and of the C letters `\u` does not cover, so 10 of these 32 rows came back wrong.
+     * private. Before the fix, stripcslashes() read every form but `\u` and `\U`, so 10 of these 35 rows came
+     * back wrong.
      */
     #[DataProvider('subjectsGoWritesWithPercentQ')]
     public function testSubjectOfAPublishViolationUndoesGosPercentQ(string $subject, string $error): void
