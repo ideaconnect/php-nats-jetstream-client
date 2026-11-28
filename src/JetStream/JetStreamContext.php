@@ -2600,8 +2600,9 @@ final class JetStreamContext
      * <stream>.<consumer>"') fails at once with a {@see PermissionViolationException} naming that subject, which is not
      * a JetStreamException, instead of ending as an empty pull at the deadline (#260). A pull that has received a
      * message is not refused: the message shows that its own publish got through, so the -ERR answered another publish
-     * to the subject, and the pull goes on to its usual end; one that has received nothing is refused, whichever
-     * publish the -ERR answers (as for requestMany(), #258). Frames that came ahead of the -ERR and another fiber's read
+     * to the subject, and the pull goes on to its usual end; one that has received no message (a heartbeat does not
+     * count) is refused, whichever publish the -ERR answers (as for requestMany(), #258). Frames that came ahead of
+     * the -ERR and another fiber's read
      * had not delivered yet are delivered first: a message among them counts as received, and a terminal status among
      * them decides as it would without the -ERR. A refusal whose subject the client cannot match to the pull's (an
      * account's subject mapping, a name Go writes with \u escapes, #259) is not seen: the pull ends as one nothing

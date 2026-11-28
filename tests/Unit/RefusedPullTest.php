@@ -277,6 +277,73 @@ final class RefusedPullTest extends TestCase
         self::assertNoWatchLeft($client);
     }
 
+    /** @return iterable<string, array{string}> */
+    public static function refusalsAroundAHeartbeat(): iterable
+    {
+        yield "the -ERR behind the heartbeat: another fiber's plain publish to the pull subject, refused" => ['behind'];
+        yield 'the -ERR ahead of the heartbeat, in one chunk' => ['ahead'];
+    }
+
+    /**
+     * Only a message lifts the refusal of a pull: a heartbeat does not. A fetch of 2 with a 1 s `idle_heartbeat` and a
+     * 3 s expiry gets a status-100 heartbeat on its inbox and an -ERR refusing its subject, behind the heartbeat (the
+     * -ERR answers another fiber's plain publish() to the pull subject) or ahead of it in one chunk. It fails with the
+     * PermissionViolationException naming the pull subject within 0.5 s of its 4 s budget and leaves no watch; the
+     * connection stays open. A heartbeat does not show that the pull's latest publish got through, since a fetch whose
+     * publish failed sends it again after the reconnect (fifth review of #264). Fails on a variant that lifts the
+     * refusal on any frame on the inbox: the fetch goes on and ends at 2 s with the missed-heartbeat JetStreamException.
+     */
+    #[DataProvider('refusalsAroundAHeartbeat')]
+    public function testAPullThatHoldsOnlyAHeartbeatIsStillRefused(string $order): void
+    {
+        $refusalsHeard = 0;
+        [$server, , , $client] = $this->connectOverTheScriptedServer(
+            errorListener: static function (\Throwable $error) use (&$refusalsHeard): void {
+                if (str_contains($error->getMessage(), 'Permissions Violation for Publish to')) {
+                    $refusalsHeard++;
+                }
+            },
+        );
+        /** @var list<string> $pulls */
+        $pulls = [];
+        $server->responder = static function (string $subject, ?string $replyTo, string $body) use ($server, $order, &$pulls): array {
+            if ($subject !== self::PULL) {
+                return [];
+            }
+            if ($replyTo === null) {
+                // Another fiber's plain publish to the pull subject: refused.
+                return [self::refusal(self::PULL)];
+            }
+
+            $pulls[] = $body;
+            $heartbeat = ReconnectingTransport::hmsgFrame($replyTo, (int) $server->sidFor($replyTo), "NATS/1.0 100 Idle Heartbeat\r\n\r\n", '');
+
+            return [$order === 'ahead' ? self::refusal(self::PULL) . $heartbeat : $heartbeat];
+        };
+
+        $start = hrtime(true);
+        $fetch = $client->jetStream()->fetchBatch(self::STREAM, 'worker', 2, 3_000, ['idle_heartbeat' => 1_000_000_000]);
+        $fetch->ignore();
+        if ($order === 'behind') {
+            $this->waitUntil(static fn(): bool => $server->controlLinesStartingWith('PUB ' . self::PULL . ' ') !== []);
+            $client->publish(self::PULL, 'not a pull')->await();
+        }
+        [$messages, $failure] = self::settle($fetch);
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        self::assertCount(1, $pulls, 'the fetch published its pull once');
+        $request = json_decode($pulls[0], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($request);
+        self::assertSame(1_000_000_000, $request['idle_heartbeat'] ?? null, 'the pull asked for the heartbeat');
+        self::assertInstanceOf(PermissionViolationException::class, $failure, sprintf('the fetch ended after %.3f s with %s', $elapsed, self::describe($failure)));
+        self::assertSame(self::PULL, $failure->getSubject());
+        self::assertSame([], $messages);
+        self::assertSame(1, $refusalsHeard, 'the error listener heard the -ERR');
+        self::assertLessThan(0.5, $elapsed, sprintf('the fetch failed after %.3f s, with a 4 s budget', $elapsed));
+        self::assertSame(ConnectionState::Open, $client->state(), 'a refused pull leaves the connection open');
+        self::assertNoWatchLeft($client);
+    }
+
     /**
      * A pull nothing refuses still ends as an empty pull at its deadline: the watch changes nothing for it. A guard: it
      * keeps the 408 a caller reads as "nothing to do" from turning into the refusal. On the code before the fix it

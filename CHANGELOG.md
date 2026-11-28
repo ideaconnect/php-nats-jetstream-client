@@ -40,8 +40,9 @@ of the next release that names the release and the entry it corrects.
   `PermissionViolationException` a refused request throws, naming the subject. A pull that has received a message is
   not refused: the message shows that its own publish got through, and the fetch publishes no more once it holds one,
   so an `-ERR` for its subject, before or after that message, answered another publish to it, another fetch of the
-  same consumer or a plain publish, and the pull goes on to its usual end; a pull that has received nothing is still
-  refused, whichever publish the `-ERR` answers, as #258 rules for `requestMany()`. A pull to another subject is left
+  same consumer or a plain publish, and the pull goes on to its usual end; a pull that has received no message (a
+  heartbeat does not count) is still refused, whichever publish the `-ERR` answers, as #258 rules for `requestMany()`.
+  A pull to another subject is left
   alone, the connection stays open, and the error listener still gets the `-ERR`. That holds wherever the fetch waits
   when the `-ERR` is read: in a read, or in its own publish, whose bytes are on the wire while its writer is not
   resumed yet. What the server sent for the pull ahead of the `-ERR` and another fiber's read has not delivered yet,
