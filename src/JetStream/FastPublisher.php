@@ -363,9 +363,10 @@ final class FastPublisher
 
         // An EOB commit stores no message, so the server counts the batch up to the message before it. A PubAck with
         // another count ended the batch before the commit: a gap or a refused message in gap mode `fail`.
+        // A reply rules out a status: onControlMessage() records the first end only.
         $expectedCount = $operation === self::OP_COMMIT_EOB ? $sequence - 1 : $sequence;
         $reply = $this->endReply;
-        if ($this->endStatus === null && $reply !== null && !isset($reply['error'])) {
+        if ($reply !== null && !isset($reply['error'])) {
             $ack = PubAck::fromArray($reply);
             if ($ack->batchCount === $expectedCount) {
                 $this->shutDown('it was committed');
