@@ -18,6 +18,16 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Changed
+
+- Internal: `JetStreamContext::diagnoseNoResponders()`'s question wait and `watchTheConnectionUntil()`'s watch after
+  a refused question shared the same 20 ms connection look in two separate copies; they now share one helper,
+  `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
+  which the helper awaits only until the next look, the same way it already awaited the question. No public API or
+  wire-format change; behavior is unchanged.
+
 ## [2.36.0] - 2026-11-28
 
 ### Added
@@ -35,14 +45,6 @@ of the next release that names the release and the entry it corrects.
   2.12.15, 2.14.10 and 2.15.3, which answer it alike, so there is no version check; the live test runs against the
   2.12 and 2.14 fixtures. README "Stream Message Get" now documents both `getLastMessageForSubject()` and the new
   call, and `examples/stream-message-get.php` walks a subject.
-
-### Changed
-
-- Internal: `JetStreamContext::diagnoseNoResponders()`'s question wait and `watchTheConnectionUntil()`'s watch after
-  a refused question shared the same 20 ms connection look in two separate copies; they now share one helper,
-  `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
-  which the helper awaits only until the next look, the same way it already awaited the question. No public API or
-  wire-format change; behavior is unchanged.
 
 ### Testing & CI
 
