@@ -3039,8 +3039,9 @@ final class JetStreamContext
 
     /**
      * Waits until $wait has completed, $until is over, or the connection that was current at $generation has left,
-     * looking at the connection every 20 ms whatever $wait does. The connection leaving is the only case that
-     * returns early: it is the only one $wait itself may never notice, since $wait does not watch the connection.
+     * looking at the connection every 20 ms whatever $wait does. It returns with $wait still running in two cases:
+     * the connection has left, and $stop is cancelled, which ends $wait; or $until is over, and $wait is the
+     * caller's to end.
      *
      * @param Future<mixed> $wait
      */
@@ -3048,10 +3049,10 @@ final class JetStreamContext
     {
         while (!$wait->isComplete() && !($until?->isRequested() ?? false)) {
             if ($this->connectionLeftSince($generation)) {
-                // $stop is a DeferredCancellation, which cancels itself once the caller lets it go (amphp/amp's own
-                // destructor): no test tells this explicit cancel from that, since none runs long enough for it to
-                // matter. It is kept because it ends $wait at this look instead of whenever the caller is done with
-                // $stop, which for the watch is well after this returns.
+                // No test tells this apart from the callers' own cancel: the watch cancels $stop in its finally
+                // right after this returns, and the diagnosis returns at once and drops it (a DeferredCancellation
+                // cancels in its destructor). It is kept so that the helper ends $wait itself once the connection
+                // has left, whatever its caller does next.
                 $stop->cancel();
 
                 return;

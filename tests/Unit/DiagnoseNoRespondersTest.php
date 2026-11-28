@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
-use Amp\DeferredFuture;
 use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsConnection;
@@ -13,6 +12,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\Tests\Support\FakeTransport;
+use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
 use IDCT\NATS\Tests\Support\SpinBreakingTransport;
@@ -643,24 +643,16 @@ final class DiagnoseNoRespondersTest extends TestCase
      * but a message delivered to a subscription whose handler awaits is read from inside that fiber, so the fiber
      * does not complete until the handler returns, and awaiting it without a bound on the question's own time would
      * run the watch, and the diagnosis, past the question's timeout for as long as the handler holds it (#295
-     * finding 1). The look's wait is bounded by the question's time as well, so the diagnosis still answers at the
-     * timeout, with the handler still held.
+     * finding 1). The helper's loop stops at the question's time as well; the look's own wait does not, so the
+     * diagnosis answers at the first look after the timeout, with the handler still held.
      */
     public function testARefusedQuestionIsNoAnswerAtItsTimeoutWhileTheWatchsReadIsHeldInAHandler(): void
     {
         $transport = new ReconnectingTransport();
         $client = $this->client($transport, reconnect: false);
-        $release = new DeferredFuture();
-        $fallback = EventLoop::delay(3.0, static function () use ($release): void {
-            if (!$release->isComplete()) {
-                $release->complete();
-            }
-        });
-        $delivered = false;
-        $client->subscribe('app.events', static function () use ($release, &$delivered): void {
-            $delivered = true;
-            $release->getFuture()->await();
-        })->await();
+        $hold = new HeldUpDelivery(3.0);
+        $this->resources()->onRelease(static fn() => $hold->end('cleanup'), 'held handler of app.events');
+        $client->subscribe('app.events', $hold->handler())->await();
         $sid = $transport->sidFor('app.events');
         self::assertNotNull($sid);
         $transport->responder = self::refusing();
@@ -673,14 +665,11 @@ final class DiagnoseNoRespondersTest extends TestCase
         $start = hrtime(true);
         $cause = $client->jetStream()->diagnoseNoResponders('ORDERS', 'worker', 300)->await();
         $elapsed = $this->secondsSince($start);
-        $stillHeld = !$release->isComplete();
-        if ($stillHeld) {
-            $release->complete();
-        }
-        EventLoop::cancel($fallback);
+        $stillHeld = $hold->held;
+        $hold->end('the test');
         delay(0.01);
 
-        self::assertTrue($delivered, "the watch's read did not deliver the message");
+        self::assertTrue($hold->began->isComplete(), "the watch's read did not deliver the message");
         self::assertSame(NoRespondersCause::NoAnswer, $cause);
         self::assertTrue($stillHeld, sprintf('the diagnosis returned only once the handler was let go, after %.3f s', $elapsed));
         self::assertGreaterThan(0.25, $elapsed, sprintf('the diagnosis ended after %.3f s, before its 0.3 s timeout', $elapsed));
