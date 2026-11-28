@@ -33,8 +33,12 @@ of the next release that names the release and the entry it corrects.
   control inbox of its own (`<inboxPrefix>.<batch id>.>`), released when the batch ends. In gap mode `fail` (the
   default) a lost message or a failed `Nats-Expected-*` check ends the batch with every earlier message stored in
   order, and the next call throws the new `FastBatchException` carrying the PubAck it ended with; in gap mode `ok`
-  such notices go to `onError` as `FastBatchException`s and the batch goes on. A stream without `allow_batched` fails
-  the first `add()` with err_code 10205, a server older than 2.14 (which stores the message as a plain publish) with an
+  such notices go to `onError` as `FastBatchException`s and the batch goes on. In both modes `onError` also receives
+  a 503 answering an appended message, a control reply that is not JSON and one of an unknown type, none of which
+  ends the batch. A first message or a commit that cannot be sent, or whose wait meets a failed read, closes the
+  publisher; an appended message that cannot be sent uses no batch sequence and leaves the batch open, as does a
+  failed read in a stalled `add()`. A stream without `allow_batched` fails the first `add()` with err_code 10205, a
+  server older than 2.14 (which stores the message as a plain publish) with an
   `UnsupportedFeatureException`; the INFO version is never checked. The behaviour follows the Synadia Orbit Go
   `jetstreamext.FastPublisher` (v0.4.0) and ADR-50 at revision 11; `maxOutstandingAcks` above 3 is refused, as ADR-50
   requires. `publish()`, `batch()` and the Object Store uploads are unchanged.

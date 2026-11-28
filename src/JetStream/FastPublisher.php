@@ -40,6 +40,15 @@ use function Amp\delay;
  * up to the end was stored, in order, and the next call throws a {@see FastBatchException} carrying the PubAck the
  * server ended the batch with. Gap mode `ok` (`continueOnGap: true`) lets the batch go on past them: each gap and
  * each refused message is handed to `onError` as a {@see FastBatchException}, and some messages may be missing.
+ * In both modes `onError` also receives the notices that never end a batch: a status (503) answering an appended
+ * message, a control reply that is not JSON, and one of a type the client does not know.
+ *
+ * A call that fails leaves the batch open or closes it. Closed: the start's or the commit's message could not be
+ * sent, a read failed while the start or the commit waited for the server (its reply may have been lost with the
+ * connection), the server rejected the control inbox, an ack timeout. Open: an appended message could not be sent
+ * (its batch sequence is not used), a read failed while a stalled add() waited (once the connection is back, the
+ * next call goes on), the control inbox could not be subscribed for another reason (nothing was sent; the next
+ * add() or commit() subscribes again).
  *
  * Not safe for concurrent use: await each add(), commit() and close() before the next one (one fiber per
  * publisher). A call made while another is still running fails without sending anything. A batch the server has not
@@ -137,7 +146,9 @@ final class FastPublisher
      * @param int|null $ackTimeoutMs How long one call waits for the server in all, in milliseconds (> 0); null = the
      *        client's {@see \IDCT\NATS\Connection\NatsOptions::$requestTimeoutMs}.
      * @param (\Closure(FastBatchException): void)|null $onError Receives the notices that do not end the batch, in the
-     *        fiber of the next add(), commit() or close(). What it throws goes to the client's error listener.
+     *        fiber of the next add(), commit() or close(): in gap mode `ok` each gap and each refused message, and in
+     *        both modes a 503 answering an appended message, a control reply that is not JSON and one of an unknown
+     *        type. What it throws goes to the client's error listener.
      * @throws JetStreamException When a setting is out of range (nothing is sent).
      */
     public function __construct(
@@ -210,14 +221,18 @@ final class FastPublisher
                     return $this->start($subject, $payload, $headers);
                 }
 
-                $sequence = ++$this->sequence;
+                // The sequence is taken once the message is sent: one the client refused to send (over max_payload, on
+                // a closed connection) leaves no gap for the server to end the batch at.
+                $sequence = $this->sequence + 1;
                 $this->send($subject, $payload, $headers, $sequence, self::OP_APPEND);
+                $this->sequence = $sequence;
 
                 if ($this->mustWaitForAcks()) {
                     $this->waitFor(
                         $this->stallIsOver(...),
                         true,
                         sprintf('message %d waited %d ms for a flow ack', $sequence, $this->ackTimeoutMs),
+                        false,
                     );
                 }
 
@@ -313,6 +328,7 @@ final class FastPublisher
             fn(): bool => $this->started || $this->endingNotice !== null || $this->hasEnded(),
             false,
             sprintf('no reply to its first message within %d ms', $this->ackTimeoutMs),
+            true,
         );
 
         $this->throwIfEnded();
@@ -342,6 +358,7 @@ final class FastPublisher
             fn(): bool => $this->hasEnded(),
             true,
             sprintf('no PubAck for the commit at batch sequence %d within %d ms', $sequence, $this->ackTimeoutMs),
+            true,
         );
 
         // An EOB commit stores no message, so the server counts the batch up to the message before it. A PubAck with
@@ -363,7 +380,8 @@ final class FastPublisher
 
     /**
      * Subscribes the batch's control inbox, `<inbox>.>`: an inbox of its own, not the muxed request inbox, so that
-     * interest is dropped as soon as the batch ends (ADR-50).
+     * interest is dropped as soon as the batch ends (ADR-50). A rejection of the inbox closes the publisher; any other
+     * failure of the subscribe leaves it open, with nothing sent, for the next add() or commit() to subscribe again.
      */
     private function subscribeControlInbox(): void
     {
@@ -427,9 +445,15 @@ final class FastPublisher
      * Reads the connection until $satisfied, within one ack timeout in all. With $ping, pings the batch every third
      * of the timeout. On the timeout the batch is given up: closed, its inbox released.
      *
+     * A read that fails (a fatal -ERR, a connection lost for good) fails the call with its error. With
+     * $readFailureClosesTheBatch (the start, the commit) the batch is given up as well: the server's first reply or
+     * its PubAck may have been lost with the connection, and nothing may be sent after either. Without it (a stalled
+     * add(), the wait for the PubAck of a batch the server is ending) the batch stays open: once the connection is
+     * back, the control inbox subscribed again, the next call goes on with it.
+     *
      * @param \Closure(): bool $satisfied
      */
-    private function waitFor(\Closure $satisfied, bool $ping, string $timeoutWhat): void
+    private function waitFor(\Closure $satisfied, bool $ping, string $timeoutWhat, bool $readFailureClosesTheBatch): void
     {
         $timeoutNs = $this->ackTimeoutMs * 1_000_000;
         $pingIntervalNs = intdiv($timeoutNs, 3);
@@ -471,6 +495,9 @@ final class FastPublisher
             } catch (NatsException $e) {
                 // The read met the -ERR that rejected the control inbox: fail with the rejection, the batch given up.
                 $this->throwIfInboxRejected($e);
+                if ($readFailureClosesTheBatch) {
+                    $this->shutDown('a read failed while it waited for the server', $e);
+                }
 
                 throw $e;
             }
@@ -619,6 +646,7 @@ final class FastPublisher
                 fn(): bool => $this->hasEnded(),
                 true,
                 sprintf('no PubAck within %d ms after the server ended the batch', $this->ackTimeoutMs),
+                false,
             );
         }
 
@@ -643,17 +671,16 @@ final class FastPublisher
     }
 
     /**
-     * Why the batch ended without being committed, from the reply that ended it.
+     * Why the batch ended without being committed, from the reply that ended it. Always a JetStreamException: the
+     * declared type is that of normalizeNoResponders(), which returns one for the no-responders message given here.
      */
-    private function endedException(): JetStreamException
+    private function endedException(): NatsException
     {
         if ($this->endStatus !== null) {
             $subject = $this->commitSubject ?? (string) $this->batchSubject;
             if ($this->endStatus === '503') {
                 // The same failure a JetStream publish to a subject no stream captures gets (#161).
-                $failure = JetStreamRequest::normalizeNoResponders(new NatsException('No responders for subject ' . $subject), $subject);
-
-                return $failure instanceof JetStreamException ? $failure : new JetStreamException($failure->getMessage(), 503, $failure);
+                return JetStreamRequest::normalizeNoResponders(new NatsException('No responders for subject ' . $subject), $subject);
             }
 
             return new JetStreamException(
@@ -716,9 +743,7 @@ final class FastPublisher
     private function assertOpen(): void
     {
         if (!$this->closed) {
-            if ($this->endingNotice !== null || $this->hasEnded()) {
-                $this->throwIfEnded();
-            }
+            $this->throwIfEnded();
 
             return;
         }
@@ -734,14 +759,11 @@ final class FastPublisher
 
     /**
      * Closes the publisher and releases its control inbox, at once: once the batch is over the server's further
-     * replies are of no use, and dropping interest lets the server stop sending them (ADR-50).
+     * replies are of no use, and dropping interest lets the server stop sending them (ADR-50). Called once: every
+     * call that closes the publisher throws or returns right after, and a later call fails in assertOpen().
      */
     private function shutDown(string $reason, ?\Throwable $cause = null): void
     {
-        if ($this->closed) {
-            return;
-        }
-
         $this->closed = true;
         $this->closedReason = $reason;
         $this->closedBy = $cause;

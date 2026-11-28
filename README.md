@@ -2099,19 +2099,33 @@ The gap mode decides what a lost message or a failed per-message check (`Nats-Ex
   sequence stored) and whose previous exception is the gap or error notice; every later call throws the same way
   without sending anything.
 - `ok` (`continueOnGap: true`): the batch goes on, and `onError` receives each gap and each refused message as a
-  `FastBatchException` (`batchSequence`, `getErrCode()`, for instance 10071 for a wrong last sequence), in the fiber of
-  the next `add()`, `commit()` or `close()`. Some messages may be missing.
+  `FastBatchException` (`batchSequence`, `getErrCode()`, for instance 10071 for a wrong last sequence). Some messages
+  may be missing.
+
+In both modes `onError` also receives the notices that never end a batch: a 503 status answering an appended message
+(no stream captures its subject, so that message is lost; in gap mode `fail` the gap at the next message then ends the
+batch), a control reply that is not JSON, and one of a `type` the client does not know. `onError` runs in the fiber of
+the next `add()`, `commit()` or `close()`, also of the one that throws the end of the batch; what it throws goes to the
+client's `errorListener`. Without an `onError` the notices are dropped.
 
 `commit($subject, $payload)` stores a last message and returns the batch's `PubAck`: `batchId` is the batch id, and
-`batchCount` is the batch sequence of the commit, not the number of messages stored (in gap mode `ok`, four messages
-with one refused commit with count 4 and store 3). `close()` ends the batch without storing a message (an EOB commit
-to the subject of the first message), with `batchCount` the sequence of the last message.
+`batchCount` is the batch sequence of the commit, not the number of messages stored (in gap mode `ok`, a batch of four
+whose second message was refused commits with count 4 and stores 3). `close()` ends the batch without storing a
+message (an EOB commit to the subject of the first message), with `batchCount` the sequence of the last message.
 
 - **One fiber per publisher.** Await each `add()`, `commit()` and `close()` before the next one; a call made while
   another is still running fails without sending anything.
 - **End every batch.** A publisher releases its control inbox when the batch ends: `commit()`, `close()`, a failure
   that ends it, or an ack timeout. One left without any of them keeps its inbox subscribed until the connection
   closes.
+- **A call that fails.** It closes the publisher (every later call then fails without sending anything) when the
+  first message or the commit could not be sent, when the connection failed while the first `add()` or the commit
+  waited for the server (a fatal `-ERR`, a connection lost for good: the reply may have been lost with it), when the
+  server rejected the control inbox, and on an ack timeout. It leaves the batch open when an appended message could not
+  be sent (an over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no
+  gap), when the connection failed while a stalled `add()` waited (once the client has reconnected, the next call goes
+  on with the batch), and when the control inbox could not be subscribed for another reason (nothing was sent; the next
+  `add()` or `commit()` subscribes again).
 - **Idle batches.** The server abandons a batch that has had no message for 10 seconds, without a word; what it
   stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
   unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
