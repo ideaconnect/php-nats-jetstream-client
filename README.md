@@ -1012,6 +1012,10 @@ $kv->deleteBucket()->await();
 $client->disconnect()->await();
 ```
 
+`get()` returns `null` for a key with no record. A bucket whose stream does not exist, never created or deleted since the handle was made, is not a missing key: `get()`, `getRevision()`, `getAll()`, `keys()`, `history()`, `watch()`, `getStatus()` and `bind()` fail with a `JetStreamException` with code 404 and err_code 10059 (`ApiErrCode::STREAM_NOT_FOUND`, "stream not found"). `keyValue()` asks the server nothing, so a mistyped bucket name fails at its first read; `bind()` checks the bucket without reading a key.
+
+_Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testGetFallbackFailsWhenTheBucketDoesNotExist`, `testGetRevisionFailsWhenTheBucketDoesNotExist`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueReadsOfABucketThatDoesNotExistFail`)._
+
 #### Mirrored and sourced KV buckets
 
 A bucket can be created with `sources` (copy entries in from other buckets, re-subjected into this
@@ -1097,6 +1101,10 @@ $store->delete('logo.txt')->await();
 $store->deleteBucket()->await();
 $client->disconnect()->await();
 ```
+
+`info()` and `get()` return `null` for an object with no record, and `get()` also for a deleted one. A store whose stream does not exist, never created or deleted since the handle was made, fails `info()`, `get()`, `getToCallback()`, `list()`, `watch()`, `getStatus()`, `updateMeta()` and `addLink()` with a `JetStreamException` with code 404 and err_code 10059 (`ApiErrCode::STREAM_NOT_FOUND`, "stream not found").
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testInfoFallbackFailsWhenTheStoreDoesNotExist`, `testGetFailsWhenTheStoreDoesNotExist`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail`)._
 
 Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID).
 
