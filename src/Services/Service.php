@@ -829,26 +829,27 @@ final class Service
     }
 
     /**
-     * Encodes a $SRV discovery payload for the wire, forcing empty `metadata` maps to serialize as
-     * JSON objects (`{}`) instead of arrays (`[]`): ADR-32 types `metadata` as `map[string]string`,
-     * and Go-based consumers (`nats micro ls`, nats.go micro) hard-fail unmarshalling `[]` into a
-     * map - rejecting the ENTIRE discovery response, so the service is invisible to standard
-     * tooling whenever metadata is empty (the default). Applied at the wire boundary only, so
-     * {@see statsSnapshot()} keeps returning plain arrays to PHP callers. The ObjectStore twin of
-     * this interop class was #109.
+     * Encodes a $SRV discovery payload for the wire, forcing an array `metadata` map to serialize as
+     * a JSON object instead of a list: ADR-32 types `metadata` as `map[string]string`, and
+     * `json_encode()` of an array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
+     * list (`[]`, `["x"]`); Go-based consumers (`nats micro ls`, nats.go micro) hard-fail
+     * unmarshalling a list into that map - rejecting the ENTIRE discovery response, so the service
+     * was invisible to standard tooling whenever metadata was empty (the default, #109) or keyed
+     * 0, 1, ... (#299). Applied at the wire boundary only, so {@see statsSnapshot()} keeps returning
+     * plain arrays to PHP callers. The ObjectStore twin of this interop class was #109 and #299.
      *
      * @param array<string,mixed> $payload
      */
     private function encodeDiscoveryPayload(array $payload): string
     {
-        if (($payload['metadata'] ?? null) === []) {
-            $payload['metadata'] = new \stdClass();
+        if (is_array($payload['metadata'] ?? null)) {
+            $payload['metadata'] = (object) $payload['metadata'];
         }
 
         if (isset($payload['endpoints']) && is_array($payload['endpoints'])) {
             foreach ($payload['endpoints'] as $index => $endpoint) {
-                if (is_array($endpoint) && ($endpoint['metadata'] ?? null) === []) {
-                    $payload['endpoints'][$index]['metadata'] = new \stdClass();
+                if (is_array($endpoint) && is_array($endpoint['metadata'] ?? null)) {
+                    $payload['endpoints'][$index]['metadata'] = (object) $endpoint['metadata'];
                 }
             }
         }

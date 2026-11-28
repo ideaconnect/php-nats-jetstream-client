@@ -320,6 +320,40 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertStringContainsString('"metadata":{"team":"brand"}', $writes);
     }
 
+    public function testPutSerializesMetadataKeyedZeroOneAsJsonObject(): void
+    {
+        // #299: a metadata map keyed 0, 1, ... must serialize as a JSON object too, not just a non-empty one keyed
+        // by strings: json_encode() of ['0' => 'x'] emits a JSON list ("metadata":["x"]) the same way [] does.
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
+            sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($this->pubAck(2)), $this->pubAck(2)),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $this->putWithMetadata($client->jetStream()->objectStore('assets'), 'logo.txt', 'hello', ['0' => 'x']);
+
+        $writes = implode('||', $transport->writes);
+        self::assertStringContainsString('"metadata":{"0":"x"}', $writes);
+    }
+
+    /**
+     * Calls put() with a metadata value typed `mixed`: the literal `['0' => 'x']` is `array<int,string>` to
+     * PHPStan (PHP stores the key '0' as int 0, `#299`'s whole point), while put()'s own docblock says
+     * `array<string,string>` - exactly the caller-side mismatch the bug describes. Routing it through a `mixed`
+     * parameter keeps that mismatch out of the assertion below, without touching put()'s own type.
+     */
+    private function putWithMetadata(ObjectStoreBucket $bucket, string $name, string $data, mixed $metadata): void
+    {
+        $bucket->put($name, $data, $metadata)->await();
+    }
+
     public function testPutStreamReChunksAndComputesDigestIncrementally(): void
     {
         $transport = new FakeTransport([

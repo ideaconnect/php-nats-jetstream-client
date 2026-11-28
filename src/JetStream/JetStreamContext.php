@@ -5452,6 +5452,28 @@ final class JetStreamContext
     }
 
     /**
+     * Returns $config with an array `metadata` cast to a JSON object, so it serializes as `{}` or
+     * `{"0":"x"}` instead of `[]` or `["x"]`: the server's `metadata` is `map[string]string`, and
+     * `json_encode()` of an array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
+     * list, which the server refuses the whole create/update for (#299). Anything that is not an
+     * array, such as a `stdClass` a caller passed through `set('metadata', ...)` (e.g.
+     * symfony-nats-messenger's own `array_is_list()` workaround), is left unchanged. Only the config
+     * sent to {@see requestJson()} is affected; {@see FeatureSupport::assertHonored()} still gets the
+     * $config this returns its argument from, unmodified.
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    private static function withJsonObjectMetadata(array $config): array
+    {
+        if (is_array($config['metadata'] ?? null)) {
+            $config['metadata'] = (object) $config['metadata'];
+        }
+
+        return $config;
+    }
+
+    /**
      * Sends a stream create or update request and returns the server's answer. A server older than a
      * version-gated field of $config does not reject the field by default, it drops it (#266), so the
      * request is refused before it is sent when the connected server's version is too old for such a
@@ -5472,7 +5494,7 @@ final class JetStreamContext
     {
         FeatureSupport::assertSupportedBy($config, $this->serverVersion(), 'stream');
 
-        $response = $this->requestJson($subject, $config);
+        $response = $this->requestJson($subject, self::withJsonObjectMetadata($config));
 
         FeatureSupport::assertHonored(
             $config,
@@ -5494,7 +5516,7 @@ final class JetStreamContext
     {
         FeatureSupport::assertSupportedBy($config, $this->serverVersion(), 'consumer');
 
-        $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => $config]);
+        $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => self::withJsonObjectMetadata($config)]);
 
         // The consumer's name comes from the reply, which describes what exists, else from the request's
         // durable name; an ephemeral consumer whose reply carries no name is described by its stream.

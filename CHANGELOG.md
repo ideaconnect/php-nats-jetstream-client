@@ -20,6 +20,19 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` `StreamConfiguration::metadata()` and `ConsumerConfiguration::metadata()` (and the array-based
+  `createStream()`, `updateStream()`, the KV and Object Store bucket `create()` calls that hand their config on to
+  `createStream()`, `createConsumer()`, `createEphemeralConsumer()` and `createPushConsumer()`) sent an array
+  `metadata` as a JSON list whenever it was empty or keyed `0, 1, 2, ...`: the server's `metadata` is a
+  `map[string]string`, so nats-server 2.10 through 2.15 refused the whole stream or consumer create/update (#299).
+  `JetStreamContext` now casts an array `metadata` to a JSON object before sending the stream or consumer config
+  to the server; a `stdClass` passed through the typed builders' `set('metadata', ...)` escape hatch (e.g.
+  symfony-nats-messenger's own workaround) is sent unchanged. The Object Store meta record (`publishMeta()`, #109)
+  and the service discovery replies (`encodeDiscoveryPayload()`) had the same gap for keys `0, 1, ...` (an empty
+  map was already sent as an object); both now send any array metadata as an object too.
+
 ### Testing & CI
 
 - `[docs]` `DurableSourcingIntegrationTest`'s class docblock and its `TESTS.md` entry said the fixture stack ran

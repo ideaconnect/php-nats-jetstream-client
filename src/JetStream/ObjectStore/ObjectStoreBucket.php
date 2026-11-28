@@ -1216,11 +1216,15 @@ final class ObjectStoreBucket
     private function publishMeta(string $name, array $info): void
     {
         // The official Object Store meta schema declares `metadata` as a map with `omitempty`. PHP's
-        // json_encode([]) emits a JSON array (`"metadata":[]`), which the Go client cannot unmarshal into
+        // json_encode() of an array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
+        // list (`"metadata":[]`, `"metadata":["x"]`), which the Go client cannot unmarshal into
         // map[string]string ("object-store meta information invalid"). Omit an empty map so the record
-        // stays interoperable with the `nats` CLI / nats.go (#109).
+        // stays interoperable with the `nats` CLI / nats.go (#109), and cast any other array metadata to
+        // a JSON object so keys 0, 1, ... survive the round trip too (#299).
         if (($info['metadata'] ?? null) === []) {
             unset($info['metadata']);
+        } elseif (is_array($info['metadata'] ?? null)) {
+            $info['metadata'] = (object) $info['metadata'];
         }
 
         // Normalize a no-responders failure to JetStreamException(503) like jsRequest(), so a

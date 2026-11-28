@@ -122,6 +122,20 @@ The application's own read - processIncoming() or readIncoming() - finding the s
 - `testReadParkedBehindAFailingReadDoesNotWaitOutTheReconnect` - With waitForReconnect off, fiber B's read parked behind fiber A's returns in under 2 s of the drop although A's reconnect is still backing off (dials refused until the test lets them through); A's reconnect then completes. B used to wait for the whole reconnect.
 - `testSingleProcessIncomingLoopKeepsRunningWhileTheHeartbeatReads` - The reported freeze: a single processIncoming() loop, a handler awaiting while the heartbeat sends its PING and reads, the server answering 20 ms later. Both jobs are handled (the loop used to freeze after the first, spinning 100,000 calls).
 
+### tests/Unit/ConfigMetadataJsonTest.php
+- `testArrayMetadataSerializesAsJsonObject` - Data provider over the eleven public paths that build a stream or
+  consumer config (addStream with `metadata()` and with `set()`, createStream, updateStream, KeyValueBucket and
+  ObjectStoreBucket `create()`, addConsumer with `metadata()` and with `set()`, createConsumer,
+  createEphemeralConsumer, createPushConsumer) times five metadata shapes: `[]` and `['0' => 'x']`/`['0' => 'x',
+  '1' => 'y']` must serialize as `{}`/`{"0":"x"}`/`{"0":"x","1":"y"}`, and `['1' => 'x']`/`['k' => 'v']` must stay
+  `{"1":"x"}`/`{"k":"v"}` (#299).
+- `testStreamConfigurationSetWithStdClassMetadataIsSentUnchanged` / `testConsumerConfigurationSetWithStdClassMetadataIsSentUnchanged` -
+  A `stdClass` metadata value passed through the typed builders' `set('metadata', ...)` escape hatch is sent
+  unchanged (`"metadata":{"team":"core"}`), not re-cast.
+- `testStreamConfigurationToArrayKeepsEmptyMetadataAsPhpArray` / `testConsumerConfigurationToArrayKeepsEmptyMetadataAsPhpArray` -
+  `toArray()` after `metadata([])` still returns the plain PHP array `[]`; the cast to a JSON object happens only
+  on the way to the wire, never on the builder's own `toArray()`.
+
 ### tests/Unit/ConfigurationBuildersTest.php
 - `testStreamConfigurationMapsEverySetter` - Chains every StreamConfiguration setter and asserts toArray() emits the correct wire keys, including seconds->ns conversions for max_age (60->60e9) and duplicate_window (120->120e9), boolean flags, compression, metadata, and a raw set('first_seq', 42).
 - `testStreamConfigurationDefaultsToEmptySubjects` - Asserts a freshly created StreamConfiguration('EMPTY') serializes with its name and an empty subjects array by default.
@@ -2344,6 +2358,7 @@ The `UNSUB` a dropped shared reply inbox (mux) owes belongs to the connection it
 - `testPutUsesEncodedMetaSubjectAndNuidChunks` - put() returns ObjectInfo (name/size 5/chunks 1/non-empty nuid/correct digest), publishes chunks under the NUID chunk subject and rollup meta (Nats-Rollup:sub) under the base64url-encoded name subject.
 - `testPutOmitsEmptyMetadataSoOfficialClientsCanRead` - put() with default metadata omits the metadata field entirely (no "metadata":[] array and no "metadata": key) for interop with official clients (#109).
 - `testPutSerializesNonEmptyMetadataAsJsonObject` - put() with a populated metadata map serializes it as a JSON object ("metadata":{"team":"brand"}) (#109).
+- `testPutSerializesMetadataKeyedZeroOneAsJsonObject` - put() with a metadata map keyed `0` serializes it as a JSON object ("metadata":{"0":"x"}), not a JSON list, same as an empty map (#299).
 - `testPutStreamReChunksAndComputesDigestIncrementally` - putStream() with 3-byte chunkSize re-chunks a single 'hello' producer block into 2 chunks, reports size 5/chunks 2/correct digest, and emits exactly two chunk PUBs plus the meta HPUB.
 - `testPutStreamReChunksLargeBlockAcrossManyChunks` - putStream() with 2-byte chunkSize splits one 'abcdef' producer block into 3 ordered chunks, reporting size 6/chunks 3/correct digest and three chunk PUBs.
 - `testConstructorRejectsNonPositiveChunkSize` - constructing ObjectStoreBucket with chunkSize 0 throws JetStreamException mentioning "chunk size".
@@ -3179,6 +3194,7 @@ publishScheduled() and the server version (#267): nats-server 2.12 accepts only 
 - `testInfoIncludesEndpointMetadata` - Asserts the $SRV.INFO discovery response includes per-endpoint metadata (`"metadata":{"team":"core"}`) per the NATS micro spec.
 - `testAddEndpointRejectsNonTokenName` - Asserts an endpoint name that is not a valid NATS token (`my endpoint!`) is rejected at registration with an InvalidArgumentException mentioning ADR-32, so an invalid name is never advertised verbatim through $SRV.INFO/$SRV.STATS.
 - `testDiscoveryEncodesEmptyMetadataAsObject` - Asserts empty metadata maps serialize as JSON objects (`"metadata":{}`) and never as arrays (`[]`) in the PING, INFO, and STATS discovery responses, so ADR-32 conformant Go tooling can unmarshal them.
+- `testDiscoveryEncodesMetadataKeyedZeroOneAsObject` - Asserts a metadata map keyed `0` (service- and endpoint-level) serializes as a JSON object (`"metadata":{"0":"x"}`), never as a list (`["x"]`), same as an empty map (#299).
 - `testInfoIncludesEndpointSchema` - Asserts a declared endpoint schema appears in the standard $SRV.INFO `io.nats.micro.v1.info_response` (`"schema":{"type":"object"...`) (#101).
 - `testInfoOmitsSchemaWhenEndpointHasNone` - Asserts an endpoint without a declared schema emits an info_response that contains no `"schema"` key.
 - `testDiscoveryReplies` - Asserts PING, INFO, and STATS discovery requests each produce a PUB to the reply inbox with the matching `io.nats.micro.v1.{ping,info,stats}_response` type.
@@ -3581,6 +3597,7 @@ Operations issued while a reconnect is in flight wait for it within one budget (
 - `testKeyValueMirrorBucketConfig` - A KV bucket created with `['mirror' => $primary]` produces a `KV_` stream whose config `mirror.name` points at the source bucket's `KV_` stream.
 - `testKeyValueCompareAndDelete` - Compare-and-delete rejects a stale expected revision with `JetStreamException` (key still present) and succeeds with the current revision, leaving a `DEL` tombstone.
 - `testTypedStreamAndConsumerBuilders` - Typed `StreamConfiguration` (workqueue retention, maxBytes) and `ConsumerConfiguration` (explicit ack, maxDeliver 3, ackWait) builders create assets whose fetched config matches the builder settings.
+- `testArrayMetadataRoundTripsThroughTypedBuilders` - `addStream(...->metadata([]))` and `addConsumer(...->metadata(['0' => 'x']))` succeed on a live server, and the consumer's stored metadata contains `0 => 'x'` (#299).
 - `testStreamAndConsumerNames` - `streamNames()` (with and without a subject filter) lists the created stream and `consumerNames($stream)` returns exactly `[$consumer]`.
 - `testGetLastMessageForSubjectLive` - `getLastMessageForSubject` returns the most recent message for a subject (`second-a`) with the matching subject across a wildcard stream.
 - `testCreateOrUpdateStreamUpserts` - `createOrUpdateStream` creates the stream first then upserts it, updating the subject set from `['...one']` to `['...one','...two']` without an "already in use" error.

@@ -336,6 +336,53 @@ final class ServiceTest extends TestCase
         );
     }
 
+    /**
+     * #299: a metadata map keyed 0, 1, ... must serialize as a JSON object too, not just an empty one:
+     * json_encode() of ['0' => 'x'] emits a JSON list ("metadata":["x"]) the same way [] does, and Go-based
+     * tooling rejects the whole discovery response the same way.
+     */
+    public function testDiscoveryEncodesMetadataKeyedZeroOneAsObject(): void
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+            "MSG \$SRV.PING 2 _INBOX.ping 0\r\n\r\n",
+            "MSG \$SRV.INFO 5 _INBOX.info 0\r\n\r\n",
+            "MSG \$SRV.STATS 8 _INBOX.stats 0\r\n\r\n",
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $this->startEchoServiceWithMetadata($client, ['0' => 'x']);
+
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertStringNotContainsString('"metadata":["x"]', $writes, 'ADR-32 metadata is a map; ["x"] breaks Go unmarshalling');
+        self::assertGreaterThanOrEqual(
+            3,
+            substr_count($writes, '"metadata":{"0":"x"}'),
+            'PING (service), INFO (service + endpoint), and STATS replies must all carry the metadata as an object',
+        );
+    }
+
+    /**
+     * Starts the echo service with the same metadata value at service and endpoint level, routed through a
+     * `mixed` parameter: the literal `['0' => 'x']` is `array<int,string>` to PHPStan (PHP stores the key '0' as
+     * int 0, #299's whole point), while service()'s and addEndpoint()'s own docblocks say `array<string,string>`
+     * - exactly the caller-side mismatch the bug describes. This keeps that mismatch out of the test above,
+     * without touching either method's own type.
+     */
+    private function startEchoServiceWithMetadata(NatsClient $client, mixed $metadata): void
+    {
+        $client->service('echo', '1.0.0', null, $metadata)
+            ->addEndpoint('echo', 'svc.echo', static fn(NatsMessage $message): string => $message->payload, metadata: $metadata)
+            ->start()->await();
+    }
+
     public function testInfoIncludesEndpointSchema(): void
     {
         // #101: ADR-32 stabilizes only PING/INFO/STATS, so a spec-conformant consumer reads schema from
