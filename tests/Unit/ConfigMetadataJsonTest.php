@@ -170,8 +170,11 @@ final class ConfigMetadataJsonTest extends TestCase
     }
 
     /**
-     * The five metadata shapes measured against nats-server 2.10 through 2.15 (#299): the first two were refused
-     * on `main`, the last two were already accepted and must serialize unchanged.
+     * The metadata shapes measured against nats-server 2.10 through 2.15 (#299): the first two were refused on
+     * `main`, the rest were already accepted and must serialize unchanged. A name starting with a NUL byte is
+     * never a list key (review on #301, finding 1): `json_encode()` already writes it as part of a JSON object,
+     * escaping the NUL byte as `\u0000`; only the fix's own cast to a `stdClass` would drop it, because
+     * `json_encode()` skips a NUL-leading object property as private or protected.
      *
      * @return iterable<string,array{array<int|string,string>,string}>
      */
@@ -182,6 +185,7 @@ final class ConfigMetadataJsonTest extends TestCase
         yield 'two keys, 0 and 1' => [['0' => 'x', '1' => 'y'], '{"0":"x","1":"y"}'];
         yield 'one key, 1' => [['1' => 'x'], '{"1":"x"}'];
         yield 'one string key' => [['k' => 'v'], '{"k":"v"}'];
+        yield 'a key starting with a NUL byte' => [['a' => 'b', "\0k" => 'v'], '{"a":"b","\u0000k":"v"}'];
     }
 
     /**

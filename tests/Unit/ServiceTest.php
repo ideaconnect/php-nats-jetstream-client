@@ -370,6 +370,40 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * #299 (review on #301, finding 1): a metadata name starting with a NUL byte is never a list key, so it must
+     * reach the wire as `json_encode()` already writes it, with the NUL byte escaped as `\u0000`. Casting the
+     * array to a `stdClass` instead would silently drop that name, because `json_encode()` skips a NUL-leading
+     * object property as private or protected.
+     */
+    public function testDiscoveryEncodesMetadataWithNulLeadingKeyAsObject(): void
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+            "MSG \$SRV.PING 2 _INBOX.ping 0\r\n\r\n",
+            "MSG \$SRV.INFO 5 _INBOX.info 0\r\n\r\n",
+            "MSG \$SRV.STATS 8 _INBOX.stats 0\r\n\r\n",
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $this->startEchoServiceWithMetadata($client, ['a' => 'b', "\0k" => 'v']);
+
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertStringNotContainsString('"metadata":{"a":"b"}', $writes, 'the NUL-leading name must not be dropped');
+        self::assertGreaterThanOrEqual(
+            3,
+            substr_count($writes, '"metadata":{"a":"b","\u0000k":"v"}'),
+            'PING (service), INFO (service + endpoint), and STATS replies must all carry the full metadata',
+        );
+    }
+
+    /**
      * Starts the echo service with the same metadata value at service and endpoint level, routed through a
      * `mixed` parameter: the literal `['0' => 'x']` is `array<int,string>` to PHPStan (PHP stores the key '0' as
      * int 0, #299's whole point), while service()'s and addEndpoint()'s own docblocks say `array<string,string>`

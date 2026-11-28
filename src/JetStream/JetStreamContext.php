@@ -5452,21 +5452,23 @@ final class JetStreamContext
     }
 
     /**
-     * Returns $config with an array `metadata` cast to a JSON object, so it serializes as `{}` or
-     * `{"0":"x"}` instead of `[]` or `["x"]`: the server's `metadata` is `map[string]string`, and
-     * `json_encode()` of an array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
-     * list, which the server refuses the whole create/update for (#299). Anything that is not an
-     * array, such as a `stdClass` a caller passed through `set('metadata', ...)` (e.g.
-     * symfony-nats-messenger's own `array_is_list()` workaround), is left unchanged. Only the config
-     * sent to {@see requestJson()} is affected; {@see FeatureSupport::assertHonored()} still gets the
-     * $config this returns its argument from, unmodified.
+     * Returns $config with a list `metadata` (empty or keyed 0, 1, ...) cast to a JSON object, so it
+     * serializes as `{}` or `{"0":"x"}` instead of `[]` or `["x"]`: the server's `metadata` is
+     * `map[string]string`, and `json_encode()` of such an array always emits a JSON list, which the
+     * server refuses the whole create/update for (#299). An array that is not a list (any non-list key,
+     * including one starting with a NUL byte) already serializes as a JSON object and is left alone:
+     * `json_encode()` of the cast `stdClass` would silently drop a NUL-leading name instead, since it
+     * skips such object properties as private or protected. Anything that is not an array, such as a
+     * `stdClass` a caller passed through `set('metadata', ...)` (e.g. symfony-nats-messenger's own
+     * `array_is_list()` workaround), is left unchanged too. Only the config sent to {@see requestJson()}
+     * is affected; {@see FeatureSupport::assertHonored()} keeps getting the caller's $config, unmodified.
      *
      * @param array<string,mixed> $config
      * @return array<string,mixed>
      */
     private static function withJsonObjectMetadata(array $config): array
     {
-        if (is_array($config['metadata'] ?? null)) {
+        if (is_array($config['metadata'] ?? null) && array_is_list($config['metadata'])) {
             $config['metadata'] = (object) $config['metadata'];
         }
 

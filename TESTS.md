@@ -123,18 +123,9 @@ The application's own read - processIncoming() or readIncoming() - finding the s
 - `testSingleProcessIncomingLoopKeepsRunningWhileTheHeartbeatReads` - The reported freeze: a single processIncoming() loop, a handler awaiting while the heartbeat sends its PING and reads, the server answering 20 ms later. Both jobs are handled (the loop used to freeze after the first, spinning 100,000 calls).
 
 ### tests/Unit/ConfigMetadataJsonTest.php
-- `testArrayMetadataSerializesAsJsonObject` - Data provider over the eleven public paths that build a stream or
-  consumer config (addStream with `metadata()` and with `set()`, createStream, updateStream, KeyValueBucket and
-  ObjectStoreBucket `create()`, addConsumer with `metadata()` and with `set()`, createConsumer,
-  createEphemeralConsumer, createPushConsumer) times five metadata shapes: `[]` and `['0' => 'x']`/`['0' => 'x',
-  '1' => 'y']` must serialize as `{}`/`{"0":"x"}`/`{"0":"x","1":"y"}`, and `['1' => 'x']`/`['k' => 'v']` must stay
-  `{"1":"x"}`/`{"k":"v"}` (#299).
-- `testStreamConfigurationSetWithStdClassMetadataIsSentUnchanged` / `testConsumerConfigurationSetWithStdClassMetadataIsSentUnchanged` -
-  A `stdClass` metadata value passed through the typed builders' `set('metadata', ...)` escape hatch is sent
-  unchanged (`"metadata":{"team":"core"}`), not re-cast.
-- `testStreamConfigurationToArrayKeepsEmptyMetadataAsPhpArray` / `testConsumerConfigurationToArrayKeepsEmptyMetadataAsPhpArray` -
-  `toArray()` after `metadata([])` still returns the plain PHP array `[]`; the cast to a JSON object happens only
-  on the way to the wire, never on the builder's own `toArray()`.
+- `testArrayMetadataSerializesAsJsonObject` - Data provider over the eleven public paths that build a stream or consumer config (addStream with `metadata()` and with `set()`, createStream, updateStream, KeyValueBucket and ObjectStoreBucket `create()`, addConsumer with `metadata()` and with `set()`, createConsumer, createEphemeralConsumer, createPushConsumer) times six metadata shapes: `[]` and `['0' => 'x']`/`['0' => 'x', '1' => 'y']` must serialize as `{}`/`{"0":"x"}`/`{"0":"x","1":"y"}`, `['1' => 'x']`/`['k' => 'v']` must stay `{"1":"x"}`/`{"k":"v"}`, and a metadata name starting with a NUL byte must reach the wire with the NUL byte escaped as `\u0000`, never dropped (#299).
+- `testStreamConfigurationSetWithStdClassMetadataIsSentUnchanged` / `testConsumerConfigurationSetWithStdClassMetadataIsSentUnchanged` - A `stdClass` metadata value passed through the typed builders' `set('metadata', ...)` escape hatch is sent unchanged (`"metadata":{"team":"core"}`), not re-cast.
+- `testStreamConfigurationToArrayKeepsEmptyMetadataAsPhpArray` / `testConsumerConfigurationToArrayKeepsEmptyMetadataAsPhpArray` - `toArray()` after `metadata([])` still returns the plain PHP array `[]`; the cast to a JSON object happens only on the way to the wire, never on the builder's own `toArray()`.
 
 ### tests/Unit/ConfigurationBuildersTest.php
 - `testStreamConfigurationMapsEverySetter` - Chains every StreamConfiguration setter and asserts toArray() emits the correct wire keys, including seconds->ns conversions for max_age (60->60e9) and duplicate_window (120->120e9), boolean flags, compression, metadata, and a raw set('first_seq', 42).
@@ -2359,6 +2350,7 @@ The `UNSUB` a dropped shared reply inbox (mux) owes belongs to the connection it
 - `testPutOmitsEmptyMetadataSoOfficialClientsCanRead` - put() with default metadata omits the metadata field entirely (no "metadata":[] array and no "metadata": key) for interop with official clients (#109).
 - `testPutSerializesNonEmptyMetadataAsJsonObject` - put() with a populated metadata map serializes it as a JSON object ("metadata":{"team":"brand"}) (#109).
 - `testPutSerializesMetadataKeyedZeroOneAsJsonObject` - put() with a metadata map keyed `0` serializes it as a JSON object ("metadata":{"0":"x"}), not a JSON list, same as an empty map (#299).
+- `testPutSerializesMetadataWithNulLeadingKeyAsJsonObject` - put() with a metadata name starting with a NUL byte serializes it with the NUL byte escaped ("metadata":{"a":"b","\u0000k":"v"}), never dropping that name (review on #301, finding 1).
 - `testPutStreamReChunksAndComputesDigestIncrementally` - putStream() with 3-byte chunkSize re-chunks a single 'hello' producer block into 2 chunks, reports size 5/chunks 2/correct digest, and emits exactly two chunk PUBs plus the meta HPUB.
 - `testPutStreamReChunksLargeBlockAcrossManyChunks` - putStream() with 2-byte chunkSize splits one 'abcdef' producer block into 3 ordered chunks, reporting size 6/chunks 3/correct digest and three chunk PUBs.
 - `testConstructorRejectsNonPositiveChunkSize` - constructing ObjectStoreBucket with chunkSize 0 throws JetStreamException mentioning "chunk size".
@@ -3195,6 +3187,7 @@ publishScheduled() and the server version (#267): nats-server 2.12 accepts only 
 - `testAddEndpointRejectsNonTokenName` - Asserts an endpoint name that is not a valid NATS token (`my endpoint!`) is rejected at registration with an InvalidArgumentException mentioning ADR-32, so an invalid name is never advertised verbatim through $SRV.INFO/$SRV.STATS.
 - `testDiscoveryEncodesEmptyMetadataAsObject` - Asserts empty metadata maps serialize as JSON objects (`"metadata":{}`) and never as arrays (`[]`) in the PING, INFO, and STATS discovery responses, so ADR-32 conformant Go tooling can unmarshal them.
 - `testDiscoveryEncodesMetadataKeyedZeroOneAsObject` - Asserts a metadata map keyed `0` (service- and endpoint-level) serializes as a JSON object (`"metadata":{"0":"x"}`), never as a list (`["x"]`), same as an empty map (#299).
+- `testDiscoveryEncodesMetadataWithNulLeadingKeyAsObject` - Asserts a metadata name starting with a NUL byte (service- and endpoint-level) serializes with the NUL byte escaped (`"metadata":{"a":"b","\u0000k":"v"}`), never dropping that name (review on #301, finding 1).
 - `testInfoIncludesEndpointSchema` - Asserts a declared endpoint schema appears in the standard $SRV.INFO `io.nats.micro.v1.info_response` (`"schema":{"type":"object"...`) (#101).
 - `testInfoOmitsSchemaWhenEndpointHasNone` - Asserts an endpoint without a declared schema emits an info_response that contains no `"schema"` key.
 - `testDiscoveryReplies` - Asserts PING, INFO, and STATS discovery requests each produce a PUB to the reply inbox with the matching `io.nats.micro.v1.{ping,info,stats}_response` type.

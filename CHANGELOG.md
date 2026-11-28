@@ -27,11 +27,13 @@ of the next release that names the release and the entry it corrects.
   `createStream()`, `createConsumer()`, `createEphemeralConsumer()` and `createPushConsumer()`) sent an array
   `metadata` as a JSON list whenever it was empty or keyed `0, 1, 2, ...`: the server's `metadata` is a
   `map[string]string`, so nats-server 2.10 through 2.15 refused the whole stream or consumer create/update (#299).
-  `JetStreamContext` now casts an array `metadata` to a JSON object before sending the stream or consumer config
-  to the server; a `stdClass` passed through the typed builders' `set('metadata', ...)` escape hatch (e.g.
-  symfony-nats-messenger's own workaround) is sent unchanged. The Object Store meta record (`publishMeta()`, #109)
-  and the service discovery replies (`encodeDiscoveryPayload()`) had the same gap for keys `0, 1, ...` (an empty
-  map was already sent as an object); both now send any array metadata as an object too.
+  `JetStreamContext` now casts a list `metadata` (empty or keyed `0, 1, ...`) to a JSON object before sending the
+  stream or consumer config to the server; a `stdClass` passed through the typed builders' `set('metadata', ...)`
+  escape hatch (e.g. symfony-nats-messenger's own workaround) is sent unchanged, and so is an array that is not a
+  list (any other key, including one starting with a NUL byte), which `json_encode()` already sends as an object.
+  The Object Store meta record (`publishMeta()`, #109) and the service discovery replies
+  (`encodeDiscoveryPayload()`) had the same gap for keys `0, 1, ...` (an empty map was already sent as an object);
+  both now send any list metadata as an object too.
 
 ### Testing & CI
 

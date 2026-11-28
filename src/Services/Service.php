@@ -829,26 +829,29 @@ final class Service
     }
 
     /**
-     * Encodes a $SRV discovery payload for the wire, forcing an array `metadata` map to serialize as
-     * a JSON object instead of a list: ADR-32 types `metadata` as `map[string]string`, and
-     * `json_encode()` of an array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
-     * list (`[]`, `["x"]`); Go-based consumers (`nats micro ls`, nats.go micro) hard-fail
-     * unmarshalling a list into that map - rejecting the ENTIRE discovery response, so the service
-     * was invisible to standard tooling whenever metadata was empty (the default, #109) or keyed
-     * 0, 1, ... (#299). Applied at the wire boundary only, so {@see statsSnapshot()} keeps returning
-     * plain arrays to PHP callers. The ObjectStore twin of this interop class was #109 and #299.
+     * Encodes a $SRV discovery payload for the wire, forcing a list `metadata` map (empty or keyed
+     * 0, 1, ...) to serialize as a JSON object instead of a list: ADR-32 types `metadata` as
+     * `map[string]string`, and `json_encode()` of such an array always emits a JSON list (`[]`,
+     * `["x"]`); Go-based consumers (`nats micro ls`, nats.go micro) hard-fail unmarshalling a list
+     * into that map - rejecting the ENTIRE discovery response, so the service was invisible to
+     * standard tooling whenever metadata was empty (the default, #109) or keyed 0, 1, ... (#299). A
+     * non-list array (any other key, including one starting with a NUL byte) already serializes as a
+     * JSON object and is left alone: casting it to a stdClass would silently drop a NUL-leading name
+     * instead, since json_encode() skips such object properties as private or protected. Applied at
+     * the wire boundary only, so {@see statsSnapshot()} keeps returning plain arrays to PHP callers.
+     * The ObjectStore twin of this interop class was #109 and #299.
      *
      * @param array<string,mixed> $payload
      */
     private function encodeDiscoveryPayload(array $payload): string
     {
-        if (is_array($payload['metadata'] ?? null)) {
+        if (is_array($payload['metadata'] ?? null) && array_is_list($payload['metadata'])) {
             $payload['metadata'] = (object) $payload['metadata'];
         }
 
         if (isset($payload['endpoints']) && is_array($payload['endpoints'])) {
             foreach ($payload['endpoints'] as $index => $endpoint) {
-                if (is_array($endpoint) && is_array($endpoint['metadata'] ?? null)) {
+                if (is_array($endpoint) && is_array($endpoint['metadata'] ?? null) && array_is_list($endpoint['metadata'])) {
                     $payload['endpoints'][$index]['metadata'] = (object) $endpoint['metadata'];
                 }
             }
