@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use Amp\DeferredFuture;
 use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsConnection;
@@ -453,8 +454,8 @@ final class DiagnoseNoRespondersTest extends TestCase
      * The reconnect that the watch's read runs gives up once the watch has returned: the dial of the next server is
      * refused when it is let go, and the client has one attempt. The read then fails ("Reconnect attempts exhausted")
      * with no one awaiting it any more, and the failure is not reported as an unhandled one: the client is Closed, and
-     * nothing reaches the event loop. A guard: it passes without the watch's explicit ignore() of that read too, since
-     * Amp counts a future awaited once as handled, and the watch awaits each read it starts.
+     * nothing reaches the event loop. A guard: it passes without the watch's explicit ignore() of the reads' fiber
+     * too, since Amp counts a future awaited once as handled, and the fiber awaits each read it starts.
      */
     public function testAReconnectThatTheWatchsReadStartedMayFailAfterTheWatchHasReturned(): void
     {
@@ -635,6 +636,55 @@ final class DiagnoseNoRespondersTest extends TestCase
         }
 
         self::assertSame([], $transport->controlLinesStartingWith('PUB $JS.API.'));
+    }
+
+    /**
+     * The shared look (#262) moved the watch's reads into a fiber of their own, awaited only until the next look -
+     * but a message delivered to a subscription whose handler awaits is read from inside that fiber, so the fiber
+     * does not complete until the handler returns, and awaiting it without a bound on the question's own time would
+     * run the watch, and the diagnosis, past the question's timeout for as long as the handler holds it (#295
+     * finding 1). The look's wait is bounded by the question's time as well, so the diagnosis still answers at the
+     * timeout, with the handler still held.
+     */
+    public function testARefusedQuestionIsNoAnswerAtItsTimeoutWhileTheWatchsReadIsHeldInAHandler(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, reconnect: false);
+        $release = new DeferredFuture();
+        $fallback = EventLoop::delay(3.0, static function () use ($release): void {
+            if (!$release->isComplete()) {
+                $release->complete();
+            }
+        });
+        $delivered = false;
+        $client->subscribe('app.events', static function () use ($release, &$delivered): void {
+            $delivered = true;
+            $release->getFuture()->await();
+        })->await();
+        $sid = $transport->sidFor('app.events');
+        self::assertNotNull($sid);
+        $transport->responder = self::refusing();
+        $transport->afterWrite = static function (string $bytes) use ($transport, $sid): void {
+            if (str_contains($bytes, ' ' . self::QUESTION . ' ')) {
+                EventLoop::delay(0.1, static fn() => $transport->pushFrame(ReconnectingTransport::msgFrame('app.events', $sid, 'hi')));
+            }
+        };
+
+        $start = hrtime(true);
+        $cause = $client->jetStream()->diagnoseNoResponders('ORDERS', 'worker', 300)->await();
+        $elapsed = $this->secondsSince($start);
+        $stillHeld = !$release->isComplete();
+        if ($stillHeld) {
+            $release->complete();
+        }
+        EventLoop::cancel($fallback);
+        delay(0.01);
+
+        self::assertTrue($delivered, "the watch's read did not deliver the message");
+        self::assertSame(NoRespondersCause::NoAnswer, $cause);
+        self::assertTrue($stillHeld, sprintf('the diagnosis returned only once the handler was let go, after %.3f s', $elapsed));
+        self::assertGreaterThan(0.25, $elapsed, sprintf('the diagnosis ended after %.3f s, before its 0.3 s timeout', $elapsed));
+        self::assertSame(ConnectionState::Open, $client->state());
     }
 
     /**

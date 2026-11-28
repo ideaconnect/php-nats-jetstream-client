@@ -2935,7 +2935,9 @@ final class JetStreamContext
             $questionTime = new TimeoutCancellation(($timeoutMs ?? $this->client->options()->requestTimeoutMs) / 1000);
             $question = $this->client->request($subject, '{}', $timeoutMs, $giveUp->getCancellation());
 
-            if (!$this->awaitWhileTheConnectionStays($generation, $question, $giveUp) || $this->connectionLeftSince($generation)) {
+            $this->awaitWhileTheConnectionStays($generation, $question, $giveUp);
+
+            if ($this->connectionLeftSince($generation)) {
                 return NoRespondersCause::ServerGoingAway;
             }
 
@@ -2990,8 +2992,10 @@ final class JetStreamContext
      * ServerGoingAway, while the fiber keeps running the reconnect on its own (#257). A read that consumed nothing is
      * followed by a 1 ms pause, as in the client's other wait loops: on a transport whose idle read returns at once
      * the fiber would otherwise spin, and no timer of the process, the question's deadline included, would fire
-     * again (#256). Once the watch returns, the fiber is cancelled and let go: whatever it still runs, a reconnect or
-     * a failover included, is nobody's to handle.
+     * again (#256). Once the watch returns, $watchEnd is cancelled, which is $readTime's own end requested: a read of
+     * the fiber still waiting on the socket ends with it ({@see \IDCT\NATS\Connection\NatsConnection::readIncomingForOperation()}'s
+     * own cancellation), while a reconnect or a failover it is running itself goes on, unhandled
+     * (`testTheWatchsReadOfTheSocketEndsWithTheWatch`, `testAReconnectThatTheWatchsReadStartedMayFailAfterTheWatchHasReturned`).
      */
     private function watchTheConnectionUntil(int $generation, Cancellation $questionTime): NoRespondersCause
     {
@@ -3024,7 +3028,7 @@ final class JetStreamContext
         });
 
         try {
-            $this->awaitWhileTheConnectionStays($generation, $reads, $watchEnd);
+            $this->awaitWhileTheConnectionStays($generation, $reads, $watchEnd, $questionTime);
         } finally {
             $watchEnd->cancel();
             $reads->ignore();
@@ -3034,19 +3038,23 @@ final class JetStreamContext
     }
 
     /**
-     * Waits for $wait to complete while the connection that was current at $generation stays, looking at the
-     * connection every 20 ms whatever $wait does: true once $wait has completed (its result or error is the caller's
-     * to read), false as soon as the connection has left, and then $stop is cancelled, which ends $wait.
+     * Waits until $wait has completed, $until is over, or the connection that was current at $generation has left,
+     * looking at the connection every 20 ms whatever $wait does. The connection leaving is the only case that
+     * returns early: it is the only one $wait itself may never notice, since $wait does not watch the connection.
      *
      * @param Future<mixed> $wait
      */
-    private function awaitWhileTheConnectionStays(int $generation, Future $wait, DeferredCancellation $stop): bool
+    private function awaitWhileTheConnectionStays(int $generation, Future $wait, DeferredCancellation $stop, ?Cancellation $until = null): void
     {
-        while (!$wait->isComplete()) {
+        while (!$wait->isComplete() && !($until?->isRequested() ?? false)) {
             if ($this->connectionLeftSince($generation)) {
+                // $stop is a DeferredCancellation, which cancels itself once the caller lets it go (amphp/amp's own
+                // destructor): no test tells this explicit cancel from that, since none runs long enough for it to
+                // matter. It is kept because it ends $wait at this look instead of whenever the caller is done with
+                // $stop, which for the watch is well after this returns.
                 $stop->cancel();
 
-                return false;
+                return;
             }
 
             try {
@@ -3055,8 +3063,6 @@ final class JetStreamContext
                 // The look came due, or $wait ended with an error, which its caller reads: look again.
             }
         }
-
-        return true;
     }
 
     /**
