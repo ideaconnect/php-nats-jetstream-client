@@ -18,6 +18,16 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Documentation
+
+- `[docs]` 2.36.0's "Stream Message Get" README snippet and `examples/stream-message-get.php` ended their walk on
+  any 404, so a stream that does not exist (err_code 10059, "stream not found") looked like the end of the
+  subject (err_code 10037, "no message found"). Both now check `getErrCode() !== 10037` and rethrow every other
+  error, a missing stream included. `testGetNextMessageForSubjectWalksASubjectLive` gained a live assertion that a
+  stream that does not exist still fails with code 404 and err_code 10059 (#302).
+
 ## [2.36.0] - 2026-11-28
 
 ### Added
