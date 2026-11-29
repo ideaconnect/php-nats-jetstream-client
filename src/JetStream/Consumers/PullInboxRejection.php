@@ -25,6 +25,14 @@ use Amp\DeferredCancellation;
  * of a pull's publication before every attempt to write it, a retry after a recovery included, so that no pull goes
  * out on an inbox the run knows the server rejected.
  *
+ * The server's refusal of the run's pulls for lack of permission is recorded here too ({@see refusePublish()}, #260):
+ * an -ERR 'Permissions Violation for Publish to "<pull subject>"', which the connection matches to the run's watch
+ * ({@see \IDCT\NATS\Core\NatsClient::watchPublishRefusal()}), whichever fiber's read meets it. It ends the run as a
+ * rejection of the inbox does, at every one of the checks above, and only the error the run throws differs
+ * ({@see isPublishRefusal()}): a {@see \IDCT\NATS\Exception\PermissionViolationException} naming the pull subject, where
+ * a rejection of the inbox is a JetStreamException. The permissions are the user's, so the run's next pull on that
+ * subject would be refused too. The first of the two recorded is the one the run fails with.
+ *
  * The error is read through the state of the wake-up, by a method static analysis treats as impure, as the client
  * drain's request is ({@see PullPipelineDrainParticipant::isHandOverRequested()}): another fiber records it during
  * any await of the engine, so the engine's later checks of it are not taken as settled by its earlier ones.
@@ -33,8 +41,11 @@ use Amp\DeferredCancellation;
  */
 final class PullInboxRejection
 {
-    /** The -ERR text the server rejected the inbox with: the first one, kept for the rest of the run. */
+    /** The -ERR text the server rejected the inbox, or refused a pull, with: the first one, kept for the rest of the run. */
     private ?string $error = null;
+
+    /** Whether {@see $error} is the server's refusal of a pull ({@see refusePublish()}) rather than a rejection of the inbox. */
+    private bool $publishRefused = false;
 
     /** Fired once the rejection is recorded, and only then while the run lasts: Amp fires it on destruction, after the run. */
     private readonly DeferredCancellation $wakeUp;
@@ -56,13 +67,38 @@ final class PullInboxRejection
     }
 
     /**
-     * The -ERR text the server rejected the inbox with, or null while it has not.
+     * Records the server's refusal of the run's pulls for lack of permission (#260), $error being the -ERR's text, as
+     * {@see reject()} records a rejection of the inbox: unless one of the two is recorded already, it is kept, and the
+     * run's wake-up fired. Does not suspend, since it runs inside the dispatch of the -ERR.
+     */
+    public function refusePublish(string $error): void
+    {
+        if ($this->error === null) {
+            $this->error = $error;
+            $this->publishRefused = true;
+        }
+        $this->wakeUp->cancel();
+    }
+
+    /**
+     * The -ERR text the server rejected the inbox, or refused a pull, with, or null while it has done neither.
      *
      * @phpstan-impure Another fiber's read records the rejection while the engine awaits.
      */
     public function error(): ?string
     {
         return $this->wakeUp->isCancelled() ? $this->error : null;
+    }
+
+    /**
+     * Whether the error {@see error()} returns is the server's refusal of a pull ({@see refusePublish()}), and not a
+     * rejection of the inbox; false while neither is recorded.
+     *
+     * @phpstan-impure Another fiber's read records the refusal while the engine awaits.
+     */
+    public function isPublishRefusal(): bool
+    {
+        return $this->wakeUp->isCancelled() && $this->publishRefused;
     }
 
     /**

@@ -20,16 +20,22 @@ namespace IDCT\NATS\Exception;
  * Thrown as well by fetchBatch() and fetchNext() (one that has received no message), whose pull to
  * "$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>" the server refused, at once, where they used to end at their expiry
  * with the {@see JetStreamException} (408) of an empty pull (#260). Not a JetStreamException, so a caller that reads a
- * 408 as "nothing to fetch" does not take it for one. The pull consumer and directGetBatch() publish with an inbox of
- * their own and are not covered: a refused pull of theirs still ends at its expiry.
+ * 408 as "nothing to fetch" does not take it for one. Thrown by a pull consumer run (PullConsumerIterator::handle())
+ * whose pulls to that subject the server refused, finite or infinite, once the handler has got what the run's pulls
+ * held, where a finite run used to end at its pull's expiry as if the stream were empty and an infinite one pulled
+ * for ever; the run's onError is not called for it. And by directGetBatch() (one that has received no reply), whose
+ * request to "$JS.API.DIRECT.GET.<stream>" the server refused, and so by KeyValueBucket::getAll() and
+ * ObjectStoreBucket::list(), which read through it on a 2.11+ server, where they used to end with the
+ * JetStreamException of a stalled batch after its no-progress interval.
  * The -ERR names the subject and not the publish: one left unread from an earlier refused publish to the subject
- * refuses a later request, or a pull that has received no message, to it as well, whatever the server did with that
- * request's own publish. A pull that has received a message is not refused: its own publish got through. It is
- * matched as the server writes it, so one the client cannot match to the subject it published to - one the account
+ * refuses a later request, a pull that has received no message, or a Direct Get batch that has received no reply, to
+ * it as well, whatever the server did with that request's own publish, and a pull consumer run whatever its pulls
+ * received. A pull, or a Direct Get batch, that has received a message is not refused: its own publish got through. It
+ * is matched as the server writes it, so one the client cannot match to the subject it published to - one the account
  * maps to another subject, or one with a character Go writes as a \u escape (#259) - throws nothing: the request ends
- * with its TimeoutException, and the pull as one nothing answers, by default with its 408 at its expiry, or, with an
+ * with its TimeoutException, the pull as one nothing answers, by default with its 408 at its expiry, or, with an
  * idle_heartbeat, with the missed-heartbeat JetStreamException (code 0) once two heartbeat intervals pass with
- * nothing, as before.
+ * nothing, as before, the pull consumer run goes on pulling, and the Direct Get batch stalls.
  */
 final class PermissionViolationException extends NatsException
 {
