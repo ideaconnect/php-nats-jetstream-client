@@ -18,6 +18,14 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` CI's Mutation job (about 84 minutes) runs on `main` after a merge and on `workflow_dispatch`, not on pull
+  requests; `push` starts CI on `main` only, and a newer commit of a pull request cancels its older run (#308).
+  Before pushing, run Infection on your changed lines: `INFECTION_DIFF_BASE=origin/main composer infection`.
+
 ## [2.36.1] - 2026-11-28
 
 ### Upgrade notes
