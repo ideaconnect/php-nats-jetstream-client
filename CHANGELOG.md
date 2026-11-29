@@ -18,23 +18,7 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [2.36.0] - 2026-11-28
-
-### Added
-
-- `[feature]` `JetStreamContext::getNextMessageForSubject($stream, $subject, $startSequence = 0)` reads the first
-  message stored on a subject at or after a stream sequence over the leader `$JS.API.STREAM.MSG.GET` API
-  (`next_by_subj`, with `seq` when the start is above 0), so it works on a stream without `allow_direct`: nats.go
-  `Stream.GetMsg(ctx, seq, WithGetMsgSubject(subject))`, nats.java `getNextMessage(stream, seq, subject)`. This is
-  the "next" half of #36, which shipped only `getLastMessageForSubject()` (#15). The subject may be a wildcard. It
-  returns the new `Models\StoredMessage` (`subject`, `sequence`, `time` as the server's RFC 3339 string, `payload`,
-  `rawHeaders`, decoded as `getStreamMessage()` decodes them), so a subject is walked by asking again from
-  `sequence + 1` until the server's 404 (err_code 10037, "no message found"). An empty subject (which the server
-  would ignore, answering with the message at the start sequence on any subject) and a negative start sequence
-  are refused with a `JetStreamException` before anything is sent. Measured against nats-server 2.10.29, 2.11.17,
-  2.12.15, 2.14.10 and 2.15.3, which answer it alike, so there is no version check; the live test runs against the
-  2.12 and 2.14 fixtures. README "Stream Message Get" now documents both `getLastMessageForSubject()` and the new
-  call, and `examples/stream-message-get.php` walks a subject.
+## [Unreleased]
 
 ### Upgrade notes
 
@@ -75,8 +59,10 @@ of the next release that names the release and the entry it corrects.
     does on 2.14; 2.33.0 to 2.35.0 refused it with an `UnsupportedFeatureException` (`consumer_reset`,
     `... nothing was sent`) when INFO reported a version before 2.14 (#274). A consumer hosted on a 2.14 server
     behind a connected older one, such as a 2.14 hub behind a 2.12 leaf node, is reset now.
+
 - `UnsupportedFeatureException::$serverVersion` is the version the connected server reports, for information only:
   the server that answered may run another release.
+
 - Removed internal API: `FeatureSupport::assertSupportedBy()` (the stream/consumer pre-flight),
   `NatsClient::requestWithHeadersGuarded()` and `NatsConnection::requestWithHeadersGuarded()` (used only by the
   `publishScheduled()` check), all three `@internal`.
@@ -87,6 +73,7 @@ of the next release that names the release and the entry it corrects.
   servers before 2.11, which report none; 1 on 2.11.17, 3 on 2.12.15, 4 on 2.14.10), answered by the meta leader.
   ADR-44 has clients check this level, not the server version, where an ADR asks for a feature check (ADR-8 and
   ADR-48 for limit markers), as nats.go does with `AccountInfo.API.Level` (#272).
+
 - `[feature]` The `direct_get_batch` key of `FeatureSupport::REQUIREMENTS` (2.11): `requiredVersion()` now answers for
   every feature name an `UnsupportedFeatureException` of the library carries, and the batched Direct Get's exception
   reads its version from there (#272). Like `consumer_reset` it is a JetStream API feature, not a config field.
@@ -135,6 +122,27 @@ of the next release that names the release and the entry it corrects.
   `DurableSourcingIntegrationTest` picks its tests that way too. `JetStreamDomainTest` sends `resetConsumer()` under
   each prefix on the scripted leaf node's 2.12.0 INFO, as every other call; 2.34.0 and 2.35.0 refused it there, so
   that case advertised 2.14.0.
+
+## [2.36.0] - 2026-11-28
+
+### Added
+
+- `[feature]` `JetStreamContext::getNextMessageForSubject($stream, $subject, $startSequence = 0)` reads the first
+  message stored on a subject at or after a stream sequence over the leader `$JS.API.STREAM.MSG.GET` API
+  (`next_by_subj`, with `seq` when the start is above 0), so it works on a stream without `allow_direct`: nats.go
+  `Stream.GetMsg(ctx, seq, WithGetMsgSubject(subject))`, nats.java `getNextMessage(stream, seq, subject)`. This is
+  the "next" half of #36, which shipped only `getLastMessageForSubject()` (#15). The subject may be a wildcard. It
+  returns the new `Models\StoredMessage` (`subject`, `sequence`, `time` as the server's RFC 3339 string, `payload`,
+  `rawHeaders`, decoded as `getStreamMessage()` decodes them), so a subject is walked by asking again from
+  `sequence + 1` until the server's 404 (err_code 10037, "no message found"). An empty subject (which the server
+  would ignore, answering with the message at the start sequence on any subject) and a negative start sequence
+  are refused with a `JetStreamException` before anything is sent. Measured against nats-server 2.10.29, 2.11.17,
+  2.12.15, 2.14.10 and 2.15.3, which answer it alike, so there is no version check; the live test runs against the
+  2.12 and 2.14 fixtures. README "Stream Message Get" now documents both `getLastMessageForSubject()` and the new
+  call, and `examples/stream-message-get.php` walks a subject.
+
+### Testing & CI
+
 - `[docs]` `DurableSourcingIntegrationTest`'s class docblock and its `TESTS.md` entry said the fixture stack ran
   nats-server 2.12, stale since #286 (#279) added the second `composer test:e2e` integration stage against the
   `nats-214` fixture. Both now say which test runs against which fixture, as the consumer reset texts do, and the
