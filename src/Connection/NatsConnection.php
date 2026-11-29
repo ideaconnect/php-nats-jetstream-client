@@ -5773,7 +5773,8 @@ final class NatsConnection
      * publish() to it included: every request in flight to it is refused, and a later -ERR finds none to refuse. A
      * request to another subject is left alone. "In flight" leaves out a requestMany() that has already collected a
      * reply on its inbox (#258): that reply is proof its own publish got through, so it stops being tracked here at
-     * its first reply, well before this is called. Called from the dispatch of the -ERR, so it must not suspend.
+     * its first reply, and that reply's waiter drops a mark set here by an -ERR read ahead of it in the same chunk.
+     * Called from the dispatch of the -ERR, so it must not suspend.
      */
     private function refuseRequestsTo(string $subject, string $error): void
     {

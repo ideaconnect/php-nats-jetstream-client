@@ -703,9 +703,11 @@ final class NatsClient
      * reconnect is in flight it first waits for it within the total timeout
      * ({@see NatsOptions::$waitForReconnect}).
      *
-     * A publish the server refuses for lack of permission ends the collection: with the replies collected
-     * so far, or, with none, with a {@see \IDCT\NATS\Exception\PermissionViolationException}, as
-     * nats.js ends such a request (2.30.0; it returned an empty list at the timeout before).
+     * A publish the server refuses for lack of permission ends the collection only while it has received no
+     * reply, with a {@see \IDCT\NATS\Exception\PermissionViolationException}, as nats.js ends such a request
+     * (2.30.0; it returned an empty list at the timeout before). One that has already received a reply is not
+     * ended by it: the reply is proof its own publish got through, so the refusal answered another, and the
+     * collection goes on to its usual end (#258).
      *
      * @param array<string,string>|null $headers Optional request headers (null = plain request).
      * @param int|null $maxResponses Stop after this many replies (null = time-bounded only).
