@@ -934,6 +934,41 @@ final class RefusedPullTest extends TestCase
         self::assertNoWatchLeft($client);
     }
 
+    /** @return iterable<string, array{string, string, string}> */
+    public static function consumersGoWritesWithAnEscape(): iterable
+    {
+        foreach (['fetchBatch', 'fetchNext'] as $fetch) {
+            yield "$fetch(), NBSP U+00A0, written \\u00a0" => [$fetch, "work\u{a0}er", 'work\\u00a0er'];
+            yield "$fetch(), U+E0001, written \\U000e0001" => [$fetch, "work\u{e0001}er", 'work\\U000e0001er'];
+        }
+    }
+
+    /**
+     * The same decoding reaches pulls: a consumer name Go's %q writes with `\u` or `\U` is decoded by
+     * {@see NatsConnection::subjectOfAPublishViolation()} and matched to the pull's own (real) subject, so the pull
+     * fails at once with a PermissionViolationException naming the subject as published (#259), rather than ending
+     * as one nothing answers, which is what testAPullWhoseRefusalTheClientCannotMatchEndsByItsUsualRules covers for
+     * a subject the client cannot match at all. Fails on the code before the fix, the pull ending only at its
+     * deadline.
+     */
+    #[DataProvider('consumersGoWritesWithAnEscape')]
+    public function testAPullToAConsumerWhoseNameGoWritesWithAnEscapeIsRefusedAtOnce(string $fetch, string $consumer, string $quoted): void
+    {
+        $subject = '$JS.API.CONSUMER.MSG.NEXT.ORDERS.' . $consumer;
+        $transport = self::server([], errorsBefore: [$subject => ['$JS.API.CONSUMER.MSG.NEXT.ORDERS.' . $quoted]]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        $start = hrtime(true);
+        $failure = self::failureOf(self::fetch($fetch, $client->jetStream(), $consumer));
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        self::assertInstanceOf(PermissionViolationException::class, $failure, sprintf('%s: %s', $fetch, self::describe($failure)));
+        self::assertSame(bin2hex($subject), bin2hex($failure->getSubject()));
+        self::assertLessThan(2.5, $elapsed, sprintf('the pull failed after %.3f s, with a 6 s budget', $elapsed));
+        self::assertNoWatchLeft($client);
+    }
+
     /**
      * Guard of the watch itself: the first -ERR refusing the watched subject, bare here, is the one recorded, and the
      * callback is called once, however many refusals of the subject follow; an -ERR refusing another subject marks

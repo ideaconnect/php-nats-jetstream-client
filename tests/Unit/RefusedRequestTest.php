@@ -236,11 +236,13 @@ final class RefusedRequestTest extends TestCase
     public static function codePointsAcrossUtf8LengthClasses(): iterable
     {
         yield '1 byte, below 0x80' => [0x41, 'A'];
+        yield '2 bytes, bottom of the range, U+0080' => [0x80, "\u{80}"];
         yield '2 bytes, NBSP U+00A0' => [0xa0, "\u{a0}"];
         yield '2 bytes, top of the range, U+07FF' => [0x7ff, "\u{7ff}"];
         yield '3 bytes, bottom of the range, U+0800' => [0x800, "\u{800}"];
         yield '3 bytes, BOM U+FEFF' => [0xfeff, "\u{feff}"];
         yield '4 bytes, bottom of the range, U+10000' => [0x10000, "\u{10000}"];
+        yield '4 bytes, tag LATIN CAPITAL LETTER A U+E0041' => [0xe0041, "\u{e0041}"];
         yield '4 bytes, max U+10FFFF' => [0x10ffff, "\u{10ffff}"];
     }
 
