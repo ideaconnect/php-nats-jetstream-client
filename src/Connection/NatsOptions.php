@@ -23,7 +23,11 @@ final class NatsOptions
       * @param list<string> $servers Ordered list of NATS server URLs. The client dials the first server and rotates
       *                              through the list on reconnect attempts.
       * @param string $name Logical client name sent in CONNECT; visible in server monitoring and logs.
-      * @param string $inboxPrefix Prefix used to generate request/reply inbox subjects (for example `_INBOX`).
+      * @param string $inboxPrefix Prefix of every inbox the client subscribes to (for example `_INBOX`): the request
+      *                            inbox (`<prefix>.<id>.*`) and JetStream's reply and delivery inboxes
+      *                            (`<prefix>.JS.FETCH.<id>`, `<prefix>.JS.PULL.<id>.*`, `<prefix>.JS.DGET.<id>`,
+      *                            `<prefix>.JS.PUSH.<id>`, `<prefix>.JS.ORD.<id>`, `<prefix>.KV.KEYS.<id>`,
+      *                            `<prefix>.KV.HIST.<id>`), so a subscribe grant of `<prefix>.>` covers them all.
       * @param int $connectTimeoutMs Socket dial timeout in milliseconds for initial and reconnect connection attempts.
       * @param int $requestTimeoutMs Default request/reply timeout in milliseconds when no per-request timeout is provided.
       * @param bool $reconnectEnabled Enables automatic reconnect and subscription replay after transport loss.
