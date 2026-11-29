@@ -31,6 +31,14 @@ of the next release that names the release and the entry it corrects.
   after its expiry plus a second. Code that catches `JetStreamException` around them no longer sees the refusal
   there: catch `PermissionViolationException`, or `NatsException`, as well.
 
+### Changed
+
+- Internal: `JetStreamContext::diagnoseNoResponders()`'s question wait and `watchTheConnectionUntil()`'s watch after
+  a refused question shared the same 20 ms connection look in two separate copies; they now share one helper,
+  `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
+  which the helper awaits only until the next look, the same way it already awaited the question. No public API or
+  wire-format change; behavior is unchanged.
+
 ### Fixed
 
 - `[bugfix]` A pull consumer run and a batched Direct Get whose publish the server refuses for lack of permission end
