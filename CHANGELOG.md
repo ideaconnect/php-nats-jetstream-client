@@ -15,6 +15,9 @@ Each entry is tagged so the version impact is clear:
 Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 `[bugfix]`, not a real break, even though observable behavior changes.
 
+A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
+of the next release that names the release and the entry it corrects.
+
 ## [Unreleased]
 
 ### Fixed
@@ -33,12 +36,99 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
   been received, so that case now also returns `[]` without throwing, rather than the exception the mark would
   otherwise have produced (#258).
 
+### Changed
+
+- Internal: `JetStreamContext::diagnoseNoResponders()`'s question wait and `watchTheConnectionUntil()`'s watch after
+  a refused question shared the same 20 ms connection look in two separate copies; they now share one helper,
+  `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
+  which the helper awaits only until the next look, the same way it already awaited the question. No public API or
+  wire-format change; behavior is unchanged.
+
+## [2.36.1] - 2026-11-28
+
+### Upgrade notes
+
+- A refused `fetchBatch()` or `fetchNext()` throws `PermissionViolationException`, a `NatsException` and not a
+  `JetStreamException`. Code that catches `JetStreamException` around a pull to tell an empty pull (408) from other
+  outcomes no longer sees the refusal there: catch `PermissionViolationException`, or `NatsException`, as well.
+
+### Fixed
+
+- `[bugfix]` A pull whose publish the server refuses for lack of permission fails at once (#260). nats-server answers
+  a pull to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` by a user who may not publish there with
+  `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open, and no message or status
+  ever comes for it. `fetchBatch()` and `fetchNext()` publish with an inbox of their own, not through `request()`, so
+  2.30.0's refusal of requests did not reach them: they waited out their expiry plus a second and threw the
+  `JetStreamException` (408) of an empty pull, 2.003 s for a 1 s expiry on nats-server 2.14.2. A worker pulling in a
+  loop stayed idle for ever without an error: ideaconnect/symfony-nats-messenger reads that 408 as an empty batch, so
+  `messenger:consume` ran on (ideaconnect/symfony-nats-messenger#130). The connection now watches the pull's subject
+  while the fetch runs, and the fetch fails as soon as the `-ERR` is read, whichever fiber's read meets it, with the
+  `PermissionViolationException` a refused request throws, naming the subject. A pull that has received a message is
+  not refused: the message shows that its own publish got through, and the fetch publishes no more once it holds one,
+  so an `-ERR` for its subject, before or after that message, answered another publish to it, another fetch of the
+  same consumer or a plain publish, and the pull goes on to its usual end; a pull that has received no message (a
+  heartbeat does not count) is still refused, whichever publish the `-ERR` answers, as #258 rules for `requestMany()`. A
+  pull to another subject is left alone, the connection stays open, and the error listener still gets the `-ERR`. That
+  holds wherever the fetch waits when the `-ERR` is read: in a read, or in its own publish, whose bytes are on the wire
+  while its writer is not resumed yet. What the server sent for the pull ahead of the `-ERR` and another fiber's read
+  has not delivered yet, held up behind an earlier subscription's handler, is delivered first: a message there counts as
+  received, and a terminal status such as `409 Consumer Deleted` is the pull's result, as without the refusal. Once the
+  refusal is known, the fetch releases its inbox without waiting for the `UNSUB` to complete. Nor does it wait for the
+  `PONG` its own read owes the server: a fetch whose read brings in a chunk with a server `PING` answers it in wire
+  order, queues the rest of the chunk, and waits for the `PONG`'s write only until its deadline or the refusal, which
+  another fiber's read may bring meanwhile; the messages and the terminal status behind the `PING` are its result as
+  usual. So does a fetch whose read meets a server `PING` while `drain()` runs: the `PONG` stays bounded by the drain's
+  budget and is the drain's to finish, and the fetch no longer waits for it past its own deadline. A read that has no
+  operation of its own, your `processIncoming()`, a serving loop's or the heartbeat's, and whose chunk carries a message
+  or a status for a pull in flight, answers a `PING` among them in wire order too and queues the rest of the chunk
+  before it waits for the `PONG`, so a pull refused meanwhile by an `-ERR` the fetch's read brings still gets that
+  message or that status, where it lost the message, and never reported the status, while that `PONG`'s completion was
+  held. A `PONG` the socket then fails to take ends the connection, as one that fails while the read waits does: the
+  error listener hears of it and the connection recovers, or closes with reconnect off; not once the connection has
+  closed meanwhile, on its own (an EOF, a fatal `-ERR`) or by `disconnect()`, whose close is announced once. A chunk
+  with both a failed `PONG` and a fatal `-ERR` still fails the read with the one that came first, the other reported. A
+  fetch whose read waited for a `PONG` whose completion was held stayed pending past its deadline. The deferred `PONG`
+  is not the fetch's alone: every read that waits for an operation's own result, that of `request()`, `requestMany()`,
+  `flush()`, `rtt()` or one of the library's operations reading for its own subscription, such as a pull or a
+  `SubscriptionQueue` poll, no longer waits past its deadline for a `PONG` whose write has not completed, and a `PONG`
+  that fails after it stopped waiting is the connection's to handle, as above.
+
+  The pull consumer and `directGetBatch()` are not covered yet (#260): a refused pull of theirs still ends at its
+  expiry. The refusal is matched by subject, as for requests, and the limit of #259 holds for pulls too: an `-ERR`
+  naming a subject the client cannot match to the pull's, one the account maps to another subject, or a stream or
+  consumer name Go writes with `\u` escapes, refuses nothing, and the pull ends as one nothing answers: at its expiry
+  as an empty one (408) by default, or, with an `idle_heartbeat`, with the missed-heartbeat `JetStreamException`
+  (code 0) once two heartbeat intervals pass with nothing, about 200 ms for a 100 ms `idle_heartbeat`.
+
+## [2.36.0] - 2026-11-28
+
+### Added
+
+- `[feature]` `JetStreamContext::getNextMessageForSubject($stream, $subject, $startSequence = 0)` reads the first
+  message stored on a subject at or after a stream sequence over the leader `$JS.API.STREAM.MSG.GET` API
+  (`next_by_subj`, with `seq` when the start is above 0), so it works on a stream without `allow_direct`: nats.go
+  `Stream.GetMsg(ctx, seq, WithGetMsgSubject(subject))`, nats.java `getNextMessage(stream, seq, subject)`. This is
+  the "next" half of #36, which shipped only `getLastMessageForSubject()` (#15). The subject may be a wildcard. It
+  returns the new `Models\StoredMessage` (`subject`, `sequence`, `time` as the server's RFC 3339 string, `payload`,
+  `rawHeaders`, decoded as `getStreamMessage()` decodes them), so a subject is walked by asking again from
+  `sequence + 1` until the server's 404 (err_code 10037, "no message found"). An empty subject (which the server
+  would ignore, answering with the message at the start sequence on any subject) and a negative start sequence
+  are refused with a `JetStreamException` before anything is sent. Measured against nats-server 2.10.29, 2.11.17,
+  2.12.15, 2.14.10 and 2.15.3, which answer it alike, so there is no version check; the live test runs against the
+  2.12 and 2.14 fixtures. README "Stream Message Get" now documents both `getLastMessageForSubject()` and the new
+  call, and `examples/stream-message-get.php` walks a subject.
+
 ### Testing & CI
 
 - `[docs]` `DurableSourcingIntegrationTest`'s class docblock and its `TESTS.md` entry said the fixture stack ran
   nats-server 2.12, stale since #286 (#279) added the second `composer test:e2e` integration stage against the
   `nats-214` fixture. Both now say which test runs against which fixture, as the consumer reset texts do, and the
   README's "Stream Mirroring and Sourcing" `Verified by` line names the second stage (#287).
+- `[docs]` `TESTS.md` no longer gives totals (#261). Its "Indicative totals" line said 3795 unit tests, 171
+  integration tests and 49 Behat scenarios, where the suite had 4213, 175 and 51 when the line was removed (PHPUnit's
+  `--list-tests`, each data set one test, and `behat --dry-run`). The pull requests that added tests raised it by
+  their own count, from a figure already below the real one at 2.29.0 (3762, against the 3822 unit tests of its
+  release notes). "How to run" now says how to count them.
 
 ### Documentation
 
@@ -57,6 +147,28 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
   it, and that a stream export covering one of the prefixes hands the importing account everything published on it,
   not only what one import's calls deliver. Measured once against nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and
   2.15.3 with this client at 2.34.0; not covered by a test of this repository.
+- `[docs]` Four corrections to the 2.30.0 section, which stays as released (#261):
+  - The `requestMany()` entry is tagged `[behavior]`, a tag this file does not define. The change gives a caller an
+    exception where an empty list came, and it corrects an evident bug, a refusal reported as "nobody answered": a
+    `[bc-break]` that the note on flags treats as a `[bugfix]`, so 2.30.0 needed no major version.
+  - The `[bugfix]` entry on `diagnoseNoResponders()` describes no defect of a release: 2.29.0 did not have it. It is
+    part of the first entry's change, and says what that change does for a user who may pull but not ask for consumer
+    info: the server's refusal of the diagnosis's question does not end it, the connection is watched for the rest of
+    the question's time, `ServerGoingAway` when the server closes it or announces lame duck mode, `NoAnswer` at the
+    timeout. 2.30.1 fixed two defects of that watch: with reconnect on it returned only once the reconnect was over
+    (#257), and over a transport whose idle read returns at once it never returned (#256).
+  - The paragraph on what is not covered names `fetchBatch()` and the pull consumer. In 2.30.0 three more cases waited
+    out their time, measured on nats-server 2.14.2: a refused `directGetBatch()` (2.002 s with `expiresMs` 1000,
+    #260), a refused request to a subject with a character Go writes as a `\u` escape, such as U+00A0, and one to a
+    subject the account maps to another, since the `-ERR` names the mapped subject (#259). The first entry's "the
+    subject is read as nats-server quotes it" holds for the apostrophe, the backslash and the double quote it names,
+    not for Go's `\u` escapes.
+  - The `requestMany()` entry cites nats.js as doing the same. The clients differ: nats.js fails one request for each
+    `-ERR`, the first in flight to the named subject
+    ([`handleError()`](https://github.com/nats-io/nats.js/blob/343dfe5fa81fd5bd44fd236747f94b8eb6370a86/core/src/muxsubscription.ts#L65-L86));
+    nats.go fails none, hands the error to its async error callback, and the request ends at its timeout
+    ([`processTransientError()`](https://github.com/nats-io/nats.go/blob/792e440f256cdc41dd7e9e7d5b1595bcc3c2ea02/nats.go#L4334-L4364));
+    2.30.0 fails every request in flight to the subject.
 
 ## [2.35.0] - 2026-11-28
 

@@ -105,7 +105,7 @@ Current functionality includes:
 - JetStream consumer pause/resume
 - JetStream consumer delivery state reset (`resetConsumer()`, ADR-60, NATS 2.14+), and consumes that carry on when another client resets their consumer
 - JetStream publish ACK
-- JetStream stream message get by sequence - both the regular `STREAM.MSG.GET` request and the Direct Get API (`directGetStreamMessage()` / `directGetLastMessageForSubject()`)
+- JetStream stream message get by sequence - both the regular `STREAM.MSG.GET` request and the Direct Get API (`directGetStreamMessage()` / `directGetLastMessageForSubject()`) - and by subject over `STREAM.MSG.GET` (`getLastMessageForSubject()`, and `getNextMessageForSubject()` to walk a subject by sequence)
 - JetStream atomic (all-or-nothing) batch publish (`batch()` -> `BatchPublisher`, ADR-50; requires `allow_atomic`, NATS 2.12+)
 - Scheduled publish (`@at` support)
 - Distributed counter CRDT (atomic `incrementCounter()` / `counterValue()`, arbitrary-precision values)
@@ -399,7 +399,7 @@ $client->disconnect()->await();
 
 A reconnect whose replay of the inbox is rejected is handled the same way, and an inbox the server has taken stays in place when another subscription is rejected. Another subscription's `-ERR` that arrives while the inbox's SUB is still on its way, or before its PONG, drops an inbox the server takes after all; the next request's write unsubscribes it, so the slot is not lost. A `drain()` keeps the inbox subscribed while it delivers, for the requests your handlers make then, and unsubscribes it once its delivery phase is over (#213, see [Graceful Drain](#graceful-drain)): a request whose set-up the drain overtakes, while the inbox's SUB is on its way or while the request waits for the server to take it, is sent once its set-up is over and gets its reply, and one whose set-up is still under way when that phase ends fails with `Connection is not open`, without being sent.
 
-A request whose publish the server refuses for lack of permission fails at once too. The server answers a PUB to a subject the connection's user may not publish to with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open; no responder gets the request. Every request in flight to that subject then fails with a `PermissionViolationException` whose `getSubject()` names it, as soon as the `-ERR` is read, whichever fiber's read meets it, and the error listener still hears of the `-ERR`; a `requestMany()` that has collected no reply throws it too, where it returned an empty list. One that has already collected a reply is not refused by a later `-ERR` for its subject: the reply is proof its own publish got through, so the `-ERR` answered another, and the collection goes on to its usual end (`maxResponses`, the stall interval, the total timeout, a 503, or a close) rather than stopping early; the error listener still hears the `-ERR`. A `requestMany()` that has collected nothing yet is still refused by it, as above. Before, such a request waited out its timeout and failed with a `TimeoutException`: a JetStream call made by a user who may not use that API, such as `getConsumer()` without the right to publish to `$JS.API.CONSUMER.INFO.>`, took the whole `requestTimeoutMs`, and a refused JetStream `publish()` looked like one whose acknowledgement was late and might still be stored, where it was never stored. The exception is not a `ConnectionException`: the connection stays open and requests to other subjects go on. Permissions belong to the user, so a request to the same subject is refused again until they change. `fetchBatch()` and the pull consumer publish with an inbox of their own and are not covered: a refused pull still ends at its expiry, as an empty one. The `-ERR` names the subject and not the publish, so one left unread from an earlier refused publish refuses a later request to the same subject too.
+A request whose publish the server refuses for lack of permission fails at once too. The server answers a PUB to a subject the connection's user may not publish to with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open; no responder gets the request. Every request in flight to that subject then fails with a `PermissionViolationException` whose `getSubject()` names it, as soon as the `-ERR` is read, whichever fiber's read meets it, and the error listener still hears of the `-ERR`; a `requestMany()` that has collected no reply throws it too, where it returned an empty list. One that has already collected a reply is not refused by a later `-ERR` for its subject: the reply is proof its own publish got through, so the `-ERR` answered another, and the collection goes on to its usual end (`maxResponses`, the stall interval, the total timeout, a 503, or a close) rather than stopping early; the error listener still hears the `-ERR`. A `requestMany()` that has collected nothing yet is still refused by it, as above. Before, such a request waited out its timeout and failed with a `TimeoutException`: a JetStream call made by a user who may not use that API, such as `getConsumer()` without the right to publish to `$JS.API.CONSUMER.INFO.>`, took the whole `requestTimeoutMs`, and a refused JetStream `publish()` looked like one whose acknowledgement was late and might still be stored, where it was never stored. The exception is not a `ConnectionException`: the connection stays open and requests to other subjects go on. Permissions belong to the user, so a request to the same subject is refused again until they change. A pull is refused the same way (#260): `fetchBatch()` and `fetchNext()`, which publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with an inbox of their own, fail with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, whichever fiber's read meets it, instead of ending at their expiry plus a second with the `JetStreamException` (408) of an empty pull. A pull that has received a message is not refused: the message is proof its own publish got through, and the fetch publishes no more once it holds one, so an `-ERR` for its subject, before or after that message, answered another publish, another fetch of the same consumer or a plain publish, and the pull goes on to its usual end (its batch, its expiry, a terminal status, a lost connection) rather than stopping early; the error listener still hears the `-ERR`. A pull that has received no message (a heartbeat does not count) is still refused, whichever publish the `-ERR` answers. The exception is not a `JetStreamException`, so code that reads a 408 as "nothing to fetch" does not take the refusal for one. The pull consumer and `directGetBatch()` are not covered yet: a refused pull of theirs still ends at its expiry. The `-ERR` names the subject and not the publish, so one left unread from an earlier refused publish refuses a later request, or a pull that has received no message, to the same subject too. The subject is matched as the `-ERR` gives it, so one the client cannot match to the subject it published to still waits (#259): a request then fails with a `TimeoutException` at its timeout, and a pull ends as one nothing answers: at its expiry as an empty one (408) by default, or, with an `idle_heartbeat`, with the missed-heartbeat `JetStreamException` (code 0) once two heartbeat intervals pass with nothing, before its expiry. That is so for a subject the account maps to another one, since the server names the mapped subject, and for one with a character Go writes as a `\u` escape, such as a no-break space in a consumer's name.
 
 The request that subscribes the inbox does so within its own budget - its timeout and its caller's cancellation - like the rest of the request: a SUB held up by backpressure on the socket, or the reconnect its failed write starts, no longer keeps it waiting past either (#194, #213). Requests that join its set-up wait within their own budgets too, and when the request that writes the SUB stops waiting for it, its SUB, if already out, is followed by an UNSUB, and a request that joined it subscribes the inbox itself rather than fail with the other request's timeout; a rejection or a closed connection still fails them all. _Verified by: [MuxInboxRejectionTest](tests/Unit/MuxInboxRejectionTest.php), [MuxReleaseAcrossReconnectTest](tests/Unit/MuxReleaseAcrossReconnectTest.php), [MuxInboxSetUpBudgetTest](tests/Unit/MuxInboxSetUpBudgetTest.php), [MuxInboxDropWakeupTest](tests/Unit/MuxInboxDropWakeupTest.php), [NatsConnectionTest::testRequestSurfacesMuxInboxPermissionRejection](tests/Unit/NatsConnectionTest.php)._
 
@@ -1873,11 +1873,26 @@ $client->disconnect()->await();
 
 > 📄 **Runnable example:** [`examples/stream-message-get.php`](examples/stream-message-get.php)
 
-_Verified by: [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testGetStreamMessage`, `testGetStreamMessagePreservesZeroPayload`, `testGetStreamMessageDecodesHeaders`); [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamGetStreamMessage`, `testJetStreamGetStreamMessagePreservesZeroAndHeaders`)._
+_Verified by: [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testGetStreamMessage`, `testGetStreamMessagePreservesZeroPayload`, `testGetStreamMessageDecodesHeaders`, `testGetLastMessageForSubject`, `testGetNextMessageForSubjectSendsNextBySubj`, `testGetNextMessageForSubjectParsesTheStoredMessage`, `testGetNextMessageForSubjectSurfacesNoMessageFoundAs404`); [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamGetStreamMessage`, `testJetStreamGetStreamMessagePreservesZeroAndHeaders`); [ClientParityIntegrationTest](tests/Integration/ClientParityIntegrationTest.php) (`testGetLastMessageForSubjectLive`, `testGetNextMessageForSubjectWalksASubjectLive`)._
 
 `getStreamMessage()` fetches a stored message by sequence using the standard JetStream
 `$JS.API.STREAM.MSG.GET` API. The returned `NatsMessage` preserves the stored subject, payload
 (including a body that is exactly `"0"`), and any stored headers on `rawHeaders`.
+
+The same API, served by the stream leader, also reads by subject, on any stream (no `allow_direct`
+needed):
+
+- `getLastMessageForSubject($stream, $subject)` returns the last message stored on a subject as a
+  `NatsMessage` (`last_by_subj`; nats.go `GetLastMsgForSubject`, nats.java `getLastMessage`). The subject must be
+  concrete: a wildcard is refused. A subject with no message fails with a `JetStreamException` with code 404.
+- `getNextMessageForSubject($stream, $subject, $startSequence = 0)` returns the first message stored on
+  the subject at or after `$startSequence` (`next_by_subj`; nats.go `GetMsg` with `WithGetMsgSubject`,
+  nats.java `getNextMessage`). The subject may be a wildcard (`events.*`, `events.>`). The result is a
+  `StoredMessage` with `subject`, `sequence`, `time` (the server's RFC 3339 store time, as sent),
+  `payload` and `rawHeaders` (the stored headers), so a subject is walked by asking again from
+  `sequence + 1`. When nothing is stored there at or after the start, the call fails with a
+  `JetStreamException` with code 404 (err_code 10037, "no message found"). An empty subject and a negative
+  start sequence are refused before anything is sent.
 
 ```php
 <?php
@@ -1886,6 +1901,7 @@ declare(strict_types=1);
 
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Exception\JetStreamException;
 
 $client = new NatsClient(new NatsOptions());
 $client->connect()->await();
@@ -1893,10 +1909,30 @@ $client->connect()->await();
 $js = $client->jetStream();
 $js->createStream('EVENTS', ['events.>'])->await();
 $js->publish('events.order', '{"id":1}')->await();
+$js->publish('events.invoice', '{"id":2}')->await();
+$js->publish('events.order', '{"id":3}')->await();
 
 // Fetch message by stream sequence number.
 $message = $js->getStreamMessage('EVENTS', 1)->await();
 echo $message->payload . PHP_EOL;
+
+// The last message stored on a subject.
+$last = $js->getLastMessageForSubject('EVENTS', 'events.order')->await();
+echo $last->payload . PHP_EOL; // {"id":3}
+
+// Walk a subject: every answer carries its stream sequence, and a 404 ends the walk.
+$next = 0;
+try {
+    while (true) {
+        $stored = $js->getNextMessageForSubject('EVENTS', 'events.order', $next)->await();
+        echo $stored->sequence . ' ' . $stored->payload . PHP_EOL; // 1 {"id":1}, then 3 {"id":3}
+        $next = $stored->sequence + 1;
+    }
+} catch (JetStreamException $e) {
+    if ($e->getCode() !== 404) {
+        throw $e;
+    }
+}
 
 $js->deleteStream('EVENTS')->await();
 $client->disconnect()->await();
