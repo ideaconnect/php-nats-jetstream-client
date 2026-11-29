@@ -25,7 +25,7 @@ of the next release that names the release and the entry it corrects.
 - No call is refused, changed or sent elsewhere any more because of the `version` the connected server reports in
   INFO (#272, [ADR-44](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-44.md) revision 4).
   A JetStream request is answered by the meta leader or by the server that hosts the stream, which may run another
-  release than the server the client is connected to; in a cluster under a rolling upgrade, 2.31.0 to 2.36.0
+  release than the server the client is connected to; in a cluster under a rolling upgrade, 2.31.0 to 2.36.1
   refused calls the cluster accepts. Every request now goes out, and the server's answer decides. This replaces the
   pre-flight parts of the 2.31.0 and 2.32.0 upgrade notes, the 2.33.0 consumer reset refusal and 2.34.0's note that
   the version checks read the INFO of a leaf node the client is connected to (through a 2.12 leaf node
@@ -40,7 +40,7 @@ of the next release that names the release and the entry it corrects.
     which drop the field: the reply check's `UnsupportedFeatureException` (`... exists without it ...`), after the
     server set up the stream or consumer without the field; it was refused with `nothing was sent`. The stream or
     consumer exists then: inspect it before you change or delete it. A strict 2.11 or a 2.12+ server rejects an
-    unknown field itself, mapped as before with code 400 (on a strict 2.11 the pre-flight of 2.32.0 to 2.36.0
+    unknown field itself, mapped as before with code 400 (on a strict 2.11 the pre-flight of 2.32.0 to 2.36.1
     answered first, with code 0).
   - An atomic batch on a server before 2.12: the start message is stored as a plain publish, then the reply-shape
     detection throws `UnsupportedFeatureException` (`allow_atomic`) before the rest of the batch is sent; it was
@@ -56,7 +56,7 @@ of the next release that names the release and the entry it corrects.
     per-subject fan-out on that exception: one extra request on a server without batched Direct Get.
   - `resetConsumer()` on a server before 2.14, which does not answer `$JS.API.CONSUMER.RESET`: the request is sent,
     and the call fails with the request timeout (a `TimeoutException`), as a reset of a consumer that does not exist
-    does on 2.14; 2.33.0 to 2.36.0 refused it with an `UnsupportedFeatureException` (`consumer_reset`,
+    does on 2.14; 2.33.0 to 2.36.1 refused it with an `UnsupportedFeatureException` (`consumer_reset`,
     `... nothing was sent`) when INFO reported a version before 2.14 (#274). A consumer hosted on a 2.14 server
     behind a connected older one, such as a 2.14 hub behind a 2.12 leaf node, is reset now.
 
@@ -106,10 +106,10 @@ of the next release that names the release and the entry it corrects.
   stream and consumer call with each gated field, a recurring schedule, a schedule with `source` and with `rollup`,
   an atomic batch commit, a consumer reset) on servers whose INFO reports 2.10.29, 2.11.17 and 2.14.10 while the
   JetStream API answers as a newer server: each is sent once, with the same bytes whatever the version, and
-  succeeds; 15 of the 19 fail on 2.36.0. `testBatchedDirectGetLearnsFromTheReplyWhetherTheServerServesIt` pins the
+  succeeds; 15 of the 19 fail on 2.36.1. `testBatchedDirectGetLearnsFromTheReplyWhetherTheServerServesIt` pins the
   replies that mean "no batched Direct Get" and the 2.11+ replies (408 to a batch without a start, 404 No Results)
   that do not, as the live servers answered them. New `KeyValueBucketTest` / `ObjectStoreBucketTest` cases fall
-  back to the fan-out on a batched reply without `Nats-Num-Pending` behind a 2.14.10 INFO (both fail on 2.36.0), and
+  back to the fan-out on a batched reply without `Nats-Num-Pending` behind a 2.14.10 INFO (both fail on 2.36.1), and
   the fan-out tests run over `tests/Support/ServerWithoutBatchedDirectGet.php`, which answers the batched request as
   2.10.29 does. `ConsumerResetTest::testTheResetIsSentWhateverVersionInfoReports` and
   `testAServerBefore214LetsTheResetTimeOut` replace the two tests of the 2.33.0 refusal and fail on it, and
@@ -120,7 +120,7 @@ of the next release that names the release and the entry it corrects.
   `testJetStreamScheduledPublishNeeds214ForRecurringSchedulesAndNewHeaders` and `ConsumerResetIntegrationTest` read
   the expected answers, and which tests run, from the API level instead of the INFO version;
   `DurableSourcingIntegrationTest` picks its tests that way too. `JetStreamDomainTest` sends `resetConsumer()` under
-  each prefix on the scripted leaf node's 2.12.0 INFO, as every other call; 2.34.0 to 2.36.0 refused it there, so
+  each prefix on the scripted leaf node's 2.12.0 INFO, as every other call; 2.34.0 to 2.36.1 refused it there, so
   that case advertised 2.14.0.
 
 ## [2.36.1] - 2026-11-28
