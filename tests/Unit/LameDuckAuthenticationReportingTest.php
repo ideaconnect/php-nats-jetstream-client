@@ -19,7 +19,7 @@ use Psr\Log\AbstractLogger;
 
 /**
  * A reconnect that is refused authentication reports the refusal once through the error listener and the error log
- * (#201): performRecovery() reports the refusal before it rethrows it, also to a recovery's joiners. Up to 2.35.0 a
+ * (#201): performRecovery() reports the refusal before it rethrows it, also to a recovery's joiners. Up to 2.36.1 a
  * lame-duck notice failed the connection over, and this class pinned that its failover reported the refusal only once
  * as well, inline and in a fiber of its own; those tests went with the failover (#265). What is left is the guard of
  * the recovery of a failed read. Over the scripted ReconnectingTransport: after a warm-up request, the connection

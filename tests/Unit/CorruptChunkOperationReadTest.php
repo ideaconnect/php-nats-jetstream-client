@@ -157,7 +157,7 @@ final class CorruptChunkOperationReadTest extends TestCase
      * A lame-duck INFO and bad bytes behind it in one chunk: the INFO, dispatched ahead of the bad bytes, moves nothing
      * (#265) and adds the server it names to the pool, and the parse error's recovery runs in a fiber of its own, as
      * for any corrupt chunk, within the poll's wait. The poll returns at its deadline, the recovery's dial to the server
-     * the INFO names still held. Up to 2.35.0 the INFO started a failover in a fiber of its own, which the recovery
+     * the INFO names still held. Up to 2.36.1 the INFO started a failover in a fiber of its own, which the recovery
      * joined (#191, #195); before that the read ran the failover inline, past the poll's deadline.
      */
     public function testALameDuckInfoAheadOfTheBadBytesLeavesOneRecoveryInAFiberOfItsOwn(): void

@@ -777,7 +777,7 @@ final class ReconnectedListenerTest extends TestCase
      * whose failed write runs the reconnect, whose listener returns while the next reconnect, which the new
      * connection's loss started, holds its dial: the publish is buffered behind that reconnect and sent on the
      * connection it opens. A plain publish hands its frame to the first reconnect instead
-     * ({@see FailedPublishWriteTest}). Started with a lame-duck failover up to 2.35.0, which no longer exists (#265).
+     * ({@see FailedPublishWriteTest}). Started with a lame-duck failover up to 2.36.1, which no longer exists (#265).
      */
     public function testGuardedPublishWhoseListenerLeavesAReconnectWithItsDialHeldIsSentOnTheConnectionItOpens(): void
     {
@@ -861,7 +861,7 @@ final class ReconnectedListenerTest extends TestCase
 
     /**
      * A request whose publish runs the reconnect, whose listener returns while the next reconnect holds its dial,
-     * gets its reply on the connection that reconnect opens. Started with a lame-duck failover up to 2.35.0 (#265).
+     * gets its reply on the connection that reconnect opens. Started with a lame-duck failover up to 2.36.1 (#265).
      */
     public function testRequestWhoseListenerLeavesAReconnectWithItsDialHeldGetsItsReply(): void
     {
