@@ -3821,7 +3821,7 @@ final class ObjectStoreBucketTest extends TestCase
 
     /**
      * The upload pipeline window is a hard in-flight bound: when the flush of a FULL window
-     * (exactly UPLOAD_PIPELINE_DEPTH = 16 chunks) fails, NO further chunk is published - the 17th
+     * (exactly DEFAULT_UPLOAD_WINDOW = 16 chunks) fails, NO further chunk is published - the 17th
      * chunk must never reach the wire past the failed window.
      */
     public function testPutStopsPublishingChunksWhenAWindowFlushFails(): void
@@ -3905,6 +3905,245 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertSame(16, substr_count($writes, 'PUB $O.assets.C.'), 'the streaming path must gate chunk 17 on the full window\'s flush too');
         self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
         self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /** @return iterable<string, array{string, int}> */
+    public static function setUploadWindows(): iterable
+    {
+        foreach (['put', 'putStream'] as $method) {
+            // No multiple of the default 16: such a window cannot tell a set window from the default.
+            foreach ([1, 4, 40] as $window) {
+                yield $method . '() at window ' . $window => [$method, $window];
+            }
+        }
+    }
+
+    /**
+     * A window set through the constructor is the in-flight bound of put() and putStream() (#328): when
+     * the flush of the first full window fails, exactly that many chunk PUBs have reached the wire, the
+     * partial NUID is purged and no meta record is published.
+     */
+    #[DataProvider('setUploadWindows')]
+    public function testASetUploadWindowStopsPublishingChunksWhenItsFlushFails(string $method, int $window): void
+    {
+        $transport = $this->transportFailingTheFirstWindowFlush($window);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 1, $window);
+
+        try {
+            $this->uploadWith($method, $bucket, 'many.bin', str_repeat('x', $window + 1));
+            self::fail('the failed flush of the first full window must abort the upload');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('window flush rejected', $e->getMessage());
+        }
+
+        $writes = implode('', $transport->writes);
+        self::assertSame($window, substr_count($writes, 'PUB $O.assets.C.'), 'exactly one full window may reach the wire before its flush');
+        self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
+        self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function uploadMethods(): iterable
+    {
+        yield 'put()' => ['put'];
+        yield 'putStream()' => ['putStream'];
+    }
+
+    /**
+     * objectStore() hands its upload window to the handle it builds (#328): through
+     * `objectStore('assets', 4)` an upload of five 128 KiB chunks (the default chunk size) stops after the
+     * fourth PUB when the first window's flush fails. With the default window all five would be published.
+     */
+    #[DataProvider('uploadMethods')]
+    public function testObjectStoreHandsItsUploadWindowToTheHandle(string $method): void
+    {
+        $transport = $this->transportFailingTheFirstWindowFlush(4);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        $bucket = $client->jetStream()->objectStore('assets', 4);
+
+        try {
+            $this->uploadWith($method, $bucket, 'large.bin', str_repeat('z', 5 * 131072));
+            self::fail('the failed flush of the first full window must abort the upload');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('window flush rejected', $e->getMessage());
+        }
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(4, substr_count($writes, 'PUB $O.assets.C.'), 'the window of 4 given to objectStore() must bound the upload');
+        self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
+        self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function uploadWindowsOutOfRange(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'negative' => [-1];
+        yield 'one above the maximum' => [65];
+    }
+
+    /**
+     * An upload window outside 1 to 64 is refused by the constructor with a JetStreamException that names
+     * the range and the value (#328). The constructor sends nothing, so the refusal comes before any upload.
+     */
+    #[DataProvider('uploadWindowsOutOfRange')]
+    public function testTheConstructorRefusesAnUploadWindowOutOfRange(int $window): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        try {
+            new ObjectStoreBucket($client, $client->jetStream(), 'assets', uploadWindow: $window);
+            self::fail('an upload window of ' . $window . ' must be refused');
+        } catch (JetStreamException $e) {
+            self::assertSame(
+                sprintf('Object Store upload window must be between 1 and 64 chunks, got %d', $window),
+                $e->getMessage(),
+            );
+        }
+    }
+
+    /** objectStore() refuses an upload window out of range at the call, with the constructor's message (#328). */
+    public function testObjectStoreRefusesAnUploadWindowOutOfRange(): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        try {
+            $client->jetStream()->objectStore('assets', 65);
+            self::fail('objectStore() must refuse an upload window of 65');
+        } catch (JetStreamException $e) {
+            self::assertSame('Object Store upload window must be between 1 and 64 chunks, got 65', $e->getMessage());
+        }
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function uploadWindowsAtTheEndsOfTheRange(): iterable
+    {
+        yield 'the minimum, 1' => [1];
+        yield 'the maximum, 64' => [ObjectStoreBucket::MAX_UPLOAD_WINDOW];
+    }
+
+    /**
+     * 1 and 64, the two ends of the range, are accepted (#328): objectStore() builds the same handle as
+     * the constructor given that window, and an upload through a handle with it completes.
+     */
+    #[DataProvider('uploadWindowsAtTheEndsOfTheRange')]
+    public function testAnUploadWindowAtEitherEndOfTheRangeIsAccepted(int $window): void
+    {
+        $reads = [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound())];
+        for ($i = 1; $i <= 3; $i++) {
+            $reads[] = sprintf("MSG _INBOX.c%d 1 %d\r\n%s\r\n", $i, strlen($this->pubAck($i)), $this->pubAck($i));
+        }
+        $reads[] = sprintf("MSG _INBOX.m 1 %d\r\n%s\r\n", strlen($this->pubAck(4)), $this->pubAck(4));
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, $reads);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        self::assertEquals(
+            new ObjectStoreBucket($client, $client->jetStream(), 'assets', uploadWindow: $window),
+            $client->jetStream()->objectStore('assets', $window),
+        );
+
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 1, $window);
+        $stored = $bucket->put('three.bin', 'abc')->await();
+
+        self::assertSame(3, $stored->chunks);
+        self::assertSame($this->digestOf('abc'), $stored->digest);
+        self::assertSame(3, substr_count(implode('', $transport->writes), 'PUB $O.assets.C.'));
+    }
+
+    /**
+     * The order check covers the whole upload, not each window on its own (#328): at window 1 every
+     * chunk is its own window, and acks with the sequences 2, 1, 3 still fail the upload as reordered,
+     * purge the partial NUID and publish no meta record.
+     */
+    #[DataProvider('uploadMethods')]
+    public function testTheOrderCheckSpansWindowsAtWindowOne(string $method): void
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($this->pubAck(2)), $this->pubAck(2)),
+            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
+            sprintf("MSG _INBOX.d 1 %d\r\n%s\r\n", strlen($this->pubAck(3)), $this->pubAck(3)),
+            sprintf("MSG _INBOX.p 1 %d\r\n%s\r\n", strlen('{"success":true,"purged":3}'), '{"success":true,"purged":3}'),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 1, 1);
+
+        try {
+            $this->uploadWith($method, $bucket, 'order.bin', 'abc');
+            self::fail('acks reordered across windows must abort the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame(
+                'Object upload for "order.bin" was reordered on the wire (ack sequence 1 after 2): a '
+                . 'retried chunk publish landed out of order, which would corrupt the stored object. '
+                . 'The partial upload is purged - retry the upload.',
+                $e->getMessage(),
+            );
+        }
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(3, substr_count($writes, 'PUB $O.assets.C.'));
+        self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
+        self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /**
+     * A connected-to fake server for an upload whose first full window of `$window` chunks fails its
+     * flush: the previous-revision lookup finds nothing, the first `$window - 1` chunks are acked, the
+     * last chunk of the window is rejected ("window flush rejected") and the purge succeeds.
+     */
+    private function transportFailingTheFirstWindowFlush(int $window): FakeTransport
+    {
+        $windowError = '{"error":{"code":400,"description":"window flush rejected"}}';
+        $purged = sprintf('{"success":true,"purged":%d}', $window);
+
+        $reads = [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound())];
+        for ($i = 1; $i < $window; $i++) {
+            $reads[] = sprintf("MSG _INBOX.c%d 1 %d\r\n%s\r\n", $i, strlen($this->pubAck($i)), $this->pubAck($i));
+        }
+        $reads[] = sprintf("MSG _INBOX.e 1 %d\r\n%s\r\n", strlen($windowError), $windowError);
+        $reads[] = sprintf("MSG _INBOX.p 1 %d\r\n%s\r\n", strlen($purged), $purged);
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, $reads);
+
+        return $transport;
+    }
+
+    /** Uploads `$data` with put(), or with putStream() from a producer that returns it as one block. */
+    private function uploadWith(string $method, ObjectStoreBucket $bucket, string $name, string $data): ObjectInfo
+    {
+        if ($method === 'put') {
+            return $bucket->put($name, $data)->await();
+        }
+
+        $blocks = [$data];
+        $i = 0;
+
+        return $bucket->putStream($name, static function () use (&$i, $blocks): ?string {
+            return $blocks[$i++] ?? null;
+        })->await();
     }
 
     /**

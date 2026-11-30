@@ -43,6 +43,32 @@ of the next release that names the release and the entry it corrects.
   `put()` in 59 of 60. The lookup still starts where it did and overlaps the chunk upload, and is awaited before the
   meta is written; `delete()` pays one round trip for it, as nats.go's `Delete`, which reads first, does.
 
+## [2.40.0] - 2026-11-30
+
+### Added
+
+- `[feature]` An opt-in upload window deeper than 16 for the Object Store's `put()` and `putStream()` (#328): the
+  number of chunk publishes an upload keeps in flight is now a setting of the bucket handle,
+  `JetStreamContext::objectStore(string $bucket, int $uploadWindow = 16)` and the new last constructor parameter
+  `ObjectStoreBucket::__construct(..., int $uploadWindow = ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW)`. It takes 1 to
+  `ObjectStoreBucket::MAX_UPLOAD_WINDOW` (64); any other value is refused with a `JetStreamException` that names the
+  range and the value, before anything is sent. The default stays 16 (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`),
+  so nothing changes for a caller who leaves it alone. A deeper window pays at longer round trips (64 MiB through
+  `putStream()` at +20 ms: 0.950 s at 16, 0.348 s at 64) and is the only upload speed-up on servers before 2.14. Each
+  chunk in flight costs about 4.5 times the chunk size of PHP memory (measured: +9.0 MiB at 16 and +36.1 MiB at 64
+  with 128 KiB chunks); for `put()` that comes on top of the object itself. The README's "Upload window" part has
+  the measured table. `putStream()`'s docblock now gives that measured cost instead of "roughly chunkSize plus the
+  pipeline window".
+
+### Testing & CI
+
+- `[docs]` Two new guard tests in `RefusedDirectGetBatchTest` cover a `LogicalAndAllSubExprNegation` mutant of the
+  publish-wait check in `JetStreamContext::directGetBatch()` that Infection's local run found escaping (#320,
+  review of #310): it passed the whole unit suite, since no test staged a batch whose end-of-batch marker and a
+  refusal of the subject arrive in the same chunk while the call's own PUB write is still held, or a stall while
+  that write is held and nothing answers at all. Both pass on 2.38.0's code as well (before #310): they are guards,
+  not regression tests.
+
 ## [2.39.1] - 2026-11-30
 
 ### Upgrade notes
