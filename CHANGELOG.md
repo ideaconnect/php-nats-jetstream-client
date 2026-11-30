@@ -18,6 +18,36 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.42.0] - 2026-11-30
+
+### Added
+
+- `[feature]` Opt-in fast-ingest uploads for Object Store (#327, step 2 of #321): `ObjectStoreBucket::putFast()` and
+  `putStreamFast()` store an object as `put()` and `putStream()` do, but upload its chunks as one fast-ingest batch
+  (ADR-50, NATS server 2.14+): every chunk but the last is added and the last one commits the batch, in gap mode
+  `fail`. Each takes its twin's parameters, then `fastPublisher()`'s `flow`, `maxOutstandingAcks` and `ackTimeoutMs`
+  with the same names, defaults and ranges; one out of range fails the upload before anything is sent. The handle's
+  upload window does not apply (the batch's flow control sets the pace); `putStreamFast()` holds one chunk back so that
+  the last chunk is the commit, and holds about one chunk besides the producer's block. An empty object sends no batch.
+  The batch's notices go to the client's `errorListener`. A failed upload ends its batch with `FastPublisher::settle()`,
+  then purges the new NUID's chunks once and throws its own error (a producer's exception included); a server that
+  does not answer costs up to twice the ack timeout. A bucket without the flag fails with a `JetStreamException`
+  (400, err_code 10205, the server's error as its previous) that names the bucket and the ways to set the flag; a
+  server before 2.14 fails with an `UnsupportedFeatureException`, and the chunk it stored as a plain publish is purged.
+  The meta step is `put()`'s (#325). The flag: `ObjectStoreConfig::$allowBatched` (new last constructor parameter,
+  default `false`, sent as `allow_batched` only when `true`, since a 2.12 server refuses the field whatever its value)
+  for a new bucket, and `ObjectStoreBucket::enableFastIngest()`, a read-modify-write of the stream config as `seal()`
+  does, for an existing one (`UnsupportedFeatureException` on 2.10 to 2.12, the stream unchanged). New
+  `ApiErrCode::BATCH_PUBLISH_DISABLED` (10205). `put()` and `putStream()` are unchanged. README: a new "Object Store
+  Fast-ingest Uploads" section, a row in the version table; the "Not yet implemented" note is gone.
+
+### Documentation
+
+- `[docs]` `ObjectStoreBucket::lookupExisting()` has one docblock instead of two stacked ones, saying that the lookup is
+  awaited before the new meta record is written (#325) and that every `NatsException` maps to null; the purge docblock
+  that sat above `collectAckSequences()` is on `purgeChunks()`; `fastPublisher()`'s `onError` line names `settle()`
+  beside `add()`, `commit()` and `close()` (#327).
+
 ## [2.41.0] - 2026-11-30
 
 ### Added

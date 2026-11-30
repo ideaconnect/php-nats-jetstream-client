@@ -48,6 +48,7 @@ final class ObjectStoreConfigTest extends TestCase
             compression: 's2',
             description: 'Full config',
             placement: $placement,
+            allowBatched: true,
         );
 
         $result = $config->toStreamConfig();
@@ -59,6 +60,18 @@ final class ObjectStoreConfigTest extends TestCase
         self::assertSame('s2', $result['compression']);
         self::assertSame('Full config', $result['description']);
         self::assertSame($placement, $result['placement']);
+        self::assertTrue($result['allow_batched']);
+    }
+
+    /**
+     * allowBatched maps to allow_batched only when it is true (#327): a 2.12 server refuses the field whatever its
+     * value, so false and the default send no key.
+     */
+    public function testAllowBatchedIsSentOnlyWhenTrue(): void
+    {
+        self::assertSame(['allow_batched' => true], (new ObjectStoreConfig(allowBatched: true))->toStreamConfig());
+        self::assertSame([], (new ObjectStoreConfig(allowBatched: false))->toStreamConfig());
+        self::assertSame([], (new ObjectStoreConfig())->toStreamConfig());
     }
 
     /**
