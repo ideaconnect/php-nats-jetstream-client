@@ -5232,6 +5232,32 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * An empty object name is refused with put()'s JetStreamException ('Invalid object name') before anything is sent.
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadWithAnEmptyNameSendsNothing(string $method): void
+    {
+        $log = [];
+        [$client, , $transport] = $this->fastIngestClient([self::LOOKUP => $this->notFound()], self::startsAndCommits(1), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+        $written = count($transport->writes);
+
+        $upload = $method === 'putFast'
+            ? $bucket->putFast('', 'abc')
+            : $bucket->putStreamFast('', static fn(): ?string => null);
+
+        try {
+            $upload->await();
+            self::fail('an empty name must fail the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame('Invalid object name', $e->getMessage());
+        }
+
+        delay(0.05);
+        self::assertSame($written, count($transport->writes), 'nothing was written: ' . implode(' | ', array_slice($transport->writes, $written)));
+    }
+
+    /**
      * The batch's shape for putFast(): every chunk but the last is added and the last one commits (1.0, 2.1, 3.2),
      * each reply subject asks for gap mode `fail` and the flow given, and the chunks are sliced in order.
      */
@@ -5285,6 +5311,7 @@ final class ObjectStoreBucketTest extends TestCase
     {
         yield 'two blocks on chunk boundaries' => [['abcd', 'efgh'], ['1.0', '2.2'], ['abcd', 'efgh']];
         yield 'one block of a chunk and a half' => [['abcdef'], ['1.0', '2.2'], ['abcd', 'ef']];
+        yield 'one block of two chunks and a half' => [['abcdefghij'], ['1.0', '2.1', '3.2'], ['abcd', 'efgh', 'ij']];
         yield 'an empty block, then a short one' => [['', 'abc'], ['1.2'], ['abc']];
         yield 'only an empty block' => [[''], [], []];
     }
