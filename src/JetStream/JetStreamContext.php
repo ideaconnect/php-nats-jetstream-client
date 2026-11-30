@@ -2653,7 +2653,7 @@ final class JetStreamContext
      * count) is refused, whichever publish the -ERR answers (as for requestMany(), #258). Frames that came ahead of the
      * -ERR and another fiber's read had not delivered yet are delivered first: a message among them counts as received,
      * and a terminal status among them decides as it would without the -ERR. A refusal whose subject the client cannot
-     * match to the pull's (an account's subject mapping, a name Go writes with \u escapes, #259) is not seen: the pull
+     * match to the pull's (an account's subject mapping, #259) is not seen: the pull
      * ends as one nothing answers, as an empty one at the deadline (the 408), or, with an `idle_heartbeat`, with the
      * missed-heartbeat JetStreamException (code 0) once two intervals pass with nothing. A server PING that the fetch's
      * own read brings in is answered without holding the fetch: it waits for the PONG's write only within its deadline,
