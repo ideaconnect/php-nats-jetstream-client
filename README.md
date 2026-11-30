@@ -619,6 +619,38 @@ echo $consumer->name . PHP_EOL;
 $client->disconnect()->await();
 ```
 
+To read back what a stream or a consumer holds, `StreamInfo` and `ConsumerInfo` have readers that compute a typed answer from `raw` at each call, so an object built by hand with `raw` only answers as one hydrated from the server's reply. `StreamInfo` has `retention()` (`Limits` when the field is missing, the server's default; null for a policy this client does not know), `replicas()` (1 when missing), `clusterName()` (null on a single server, which reports no cluster name) and `messages()`. `ConsumerInfo` has `maxDeliver()` (null for no limit, which the server reports as -1), `filterSubjects()` (`filter_subject` and `filter_subjects` in one list, empty for a consumer without a filter), `ackPolicy()`, `deliverPolicy()`, `replayPolicy()`, `description()`, `numPending()` and `numAckPending()`. A missing field, or one of another type, gives the reader's default (null, an empty list, 0 or 1). `IDCT\NATS\Core\Subject::matches($filter, $subject)` tells whether a filter takes a subject, or every subject another filter takes (`foo.>` takes `foo.*`), by the rules of nats-server's `isSubsetMatchTokenized()` at v2.14.10 (`server/sublist.go`): `*` takes one token, `>` one token or more, a wildcard inside a longer token (`foo.*bar`) is a literal, and an empty token gives false, except one that a `>` of the filter takes (the server does not look at those: `foo.>` takes `foo.`). It validates nothing and never throws.
+
+_Verified by: [ConsumerInfoTest](tests/Unit/ConsumerInfoTest.php), [StreamInfoTest](tests/Unit/StreamInfoTest.php), [SubjectTest](tests/Unit/SubjectTest.php) (the 18 rows of nats-server's `TestIsSubsetMatch` and more); [ModelReadersIntegrationTest::testTheReadersAnswerWhatTheServerReports](tests/Integration/ModelReadersIntegrationTest.php)._
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Core\Subject;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+$js = $client->jetStream();
+$stream = $js->getStream('ORDERS')->await();
+echo $stream->retention()?->value . ', ' . $stream->replicas() . ' replica(s), ' . $stream->messages() . ' message(s)' . PHP_EOL;
+
+$consumer = $js->getConsumer('ORDERS', 'PROC')->await();
+echo 'max deliveries: ' . ($consumer->maxDeliver() ?? 'no limit') . PHP_EOL;
+foreach ($consumer->filterSubjects() as $filter) {
+	if (Subject::matches($filter, 'orders.created')) {
+		echo "PROC takes orders.created through {$filter}" . PHP_EOL;
+	}
+}
+echo $consumer->numPending() . ' pending, ' . $consumer->numAckPending() . ' waiting for an ack' . PHP_EOL;
+
+$client->disconnect()->await();
+```
+
 ### JetStream Pull Consumer (Fetch + ACK)
 
 > 📄 **Runnable example:** [`examples/pull-consumer-fetch-ack.php`](examples/pull-consumer-fetch-ack.php)
