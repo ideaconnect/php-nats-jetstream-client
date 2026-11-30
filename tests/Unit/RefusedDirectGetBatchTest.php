@@ -17,6 +17,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\PermissionViolationException;
+use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Tests\Support\CompletionHoldingTransport;
 use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
@@ -299,6 +300,92 @@ final class RefusedDirectGetBatchTest extends TestCase
             self::assertLessThan(0.5, $elapsed, sprintf('the call failed after %.3f s, with a 4 s interval', $elapsed));
             self::assertSame(ConnectionState::Open, $client->state(), 'a refused call leaves the connection open');
             self::assertContains('UNSUB ' . self::callSid($server), $server->controlLinesStartingWith('UNSUB '), 'the call unsubscribed its inbox');
+            self::assertNoWatchLeft($client);
+        } finally {
+            $holding->releaseHeldCompletions();
+            $stop->cancel();
+            $loop->await();
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function theEndOfBatchMarkerAndTheRefusalOrders(): iterable
+    {
+        yield 'the end-of-batch marker ahead of the refusal' => ['marker-then-refusal'];
+        yield 'the refusal ahead of the end-of-batch marker' => ['refusal-then-marker'];
+    }
+
+    /**
+     * Guard: a mutant of the check at `src/JetStream/JetStreamContext.php:1091` (review of #310),
+     * `if ($done && !($this->client->publishRefusalOf($sid) === null))`, passes the whole unit suite. The call's own
+     * PUB write reaches the server, but its completion is held, so the wait for it is still pending when the
+     * application's read loop takes one chunk carrying a reply, the end-of-batch marker and a refusal of the
+     * subject, in either order. The reply shows that the call's own publish got through, so the refusal answers
+     * another publish and the batch is not refused: the call returns `['r-1']` and throws nothing, with the PUB's
+     * completion still held and no watch left. The fixed check reads this from inside the publish wait's
+     * TimeoutException handler once `$done` is already true, so `!$done` is false and it does not throw there; the
+     * mutant negates both sides instead and reads "`$done` and a refusal is recorded", which is true here too, so it
+     * throws the stall. A guard: it passes on 2.38.0's code as well (before #310), since no test today stages this
+     * chunk.
+     */
+    #[DataProvider('theEndOfBatchMarkerAndTheRefusalOrders')]
+    public function testADirectGetBatchThatEndsWithAReplyWhileItsOwnPublishIsStillPendingIsNotRefusedByTheSameChunk(string $order): void
+    {
+        [$server, $watched, $holding, $client] = $this->connectOverTheScriptedServer();
+        $server->responder = static function (string $subject, ?string $replyTo) use ($server, $order): array {
+            if ($subject !== self::DIRECT_GET || $replyTo === null) {
+                return [];
+            }
+            $sid = (int) $server->sidFor($replyTo);
+            $reply = self::reply($replyTo, $sid, 1, 'r-1', 1);
+            $end = self::endOfBatch($replyTo, $sid);
+            $refusal = self::refusal(self::DIRECT_GET);
+
+            return [$order === 'marker-then-refusal' ? $reply . $end . $refusal : $refusal . $reply . $end];
+        };
+        [$stop, $loop] = $this->startReadLoop($client);
+        $this->awaitRead($watched);
+
+        try {
+            $holding->holdCompletionOfNextWriteContaining('PUB ' . self::DIRECT_GET . ' ', 5.0);
+            [$messages, $failure] = self::settle($client->jetStream()->directGetBatch(self::STREAM, ['batch' => 2, 'seq' => 1], 3_000));
+
+            self::assertNull($failure, self::describe($failure));
+            self::assertSame(['r-1'], self::payloads($messages), 'the call went on to its end-of-batch marker');
+            self::assertSame(1, $holding->completionsHeld(), "the PUB's completion was still held when the call returned");
+            self::assertNoWatchLeft($client);
+        } finally {
+            $holding->releaseHeldCompletions();
+            $stop->cancel();
+            $loop->await();
+        }
+    }
+
+    /**
+     * Guard: the same mutant at `src/JetStream/JetStreamContext.php:1091` also passes with nothing answering the
+     * call at all. The PUB's completion is held past the 200 ms `expiresMs` (a 1.2 s no-progress interval), so the
+     * publish wait's own TimeoutException - not a refusal, not an end-of-batch marker - ends the wait, and the fixed
+     * check (`$done` false, no refusal recorded) throws the stall there, with that TimeoutException as its previous.
+     * The mutant's condition is false at that point too, so it falls through to the loop below instead, which throws
+     * the same stall message later, from the spot that passes no previous: the call still fails, so only the
+     * `getPrevious()` assertion tells the two apart (as `testAnUnansweredDirectGetBatchStillStalls` does not stage
+     * this). A guard: it passes on 2.38.0's code as well (before #310).
+     */
+    public function testADirectGetBatchThatStallsWhileItsOwnPublishIsStillPendingCarriesThePublishWaitsTimeout(): void
+    {
+        [$server, $watched, $holding, $client] = $this->connectOverTheScriptedServer();
+        $server->responder = static fn(string $subject, ?string $replyTo): array => [];
+        [$stop, $loop] = $this->startReadLoop($client);
+        $this->awaitRead($watched);
+
+        try {
+            $holding->holdCompletionOfNextWriteContaining('PUB ' . self::DIRECT_GET . ' ', 5.0);
+            [, $failure] = self::settle($client->jetStream()->directGetBatch(self::STREAM, ['batch' => 2, 'seq' => 1], 200));
+
+            self::assertInstanceOf(JetStreamException::class, $failure, self::describe($failure));
+            self::assertStringContainsString('Direct Get batch for stream "ORDERS" stalled: no progress for 1200 ms', $failure->getMessage());
+            self::assertInstanceOf(TimeoutException::class, $failure->getPrevious(), 'the publish wait\'s own timeout is the stall\'s previous');
+            self::assertSame(1, $holding->completionsHeld(), "the PUB's completion was still held when the call failed");
             self::assertNoWatchLeft($client);
         } finally {
             $holding->releaseHeldCompletions();
