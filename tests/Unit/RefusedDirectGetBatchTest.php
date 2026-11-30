@@ -316,7 +316,7 @@ final class RefusedDirectGetBatchTest extends TestCase
     }
 
     /**
-     * Guard: a mutant of the check at `src/JetStream/JetStreamContext.php:1091` (review of #310),
+     * Guard: a mutant of the publish-wait check in `JetStreamContext::directGetBatch()` (review of #310),
      * `if ($done && !($this->client->publishRefusalOf($sid) === null))`, passes the whole unit suite. The call's own
      * PUB write reaches the server, but its completion is held, so the wait for it is still pending when the
      * application's read loop takes one chunk carrying a reply, the end-of-batch marker and a refusal of the
@@ -362,14 +362,15 @@ final class RefusedDirectGetBatchTest extends TestCase
     }
 
     /**
-     * Guard: the same mutant at `src/JetStream/JetStreamContext.php:1091` also passes with nothing answering the
-     * call at all. The PUB's completion is held past the 200 ms `expiresMs` (a 1.2 s no-progress interval), so the
+     * Guard: the same mutant of the publish-wait check in `JetStreamContext::directGetBatch()` also passes with
+     * nothing answering the call at all. The PUB's completion is held past the 200 ms `expiresMs` (a 1.2 s
+     * no-progress interval), so the
      * publish wait's own TimeoutException - not a refusal, not an end-of-batch marker - ends the wait, and the fixed
      * check (`$done` false, no refusal recorded) throws the stall there, with that TimeoutException as its previous.
      * The mutant's condition is false at that point too, so it falls through to the loop below instead, which throws
-     * the same stall message later, from the spot that passes no previous: the call still fails, so only the
-     * `getPrevious()` assertion tells the two apart (as `testAnUnansweredDirectGetBatchStillStalls` does not stage
-     * this). A guard: it passes on 2.38.0's code as well (before #310).
+     * the same stall message at once, from the loop's budget check, which passes no previous: the call still
+     * fails, so only the `getPrevious()` assertion tells the two apart (as `testAnUnansweredDirectGetBatchStillStalls`
+     * does not stage this). A guard: it passes on 2.38.0's code as well (before #310).
      */
     public function testADirectGetBatchThatStallsWhileItsOwnPublishIsStillPendingCarriesThePublishWaitsTimeout(): void
     {
