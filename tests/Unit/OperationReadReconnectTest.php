@@ -769,13 +769,15 @@ final class OperationReadReconnectTest extends TestCase
         }
     }
 
-    /** @return iterable<string, array{string, list<string>}> */
+    /** @return iterable<string, array{string, list<string>, float}> */
     public static function collectionsEndedByTheApplicationsOwnClose(): iterable
     {
         foreach (['disconnect()' => 'disconnect', 'drain()' => 'drain'] as $name => $close) {
-            yield 'requestMany(max 3), two replies collected, then ' . $name => [$close, ['r-1', 'r-2']];
-            yield 'requestMany(max 3), nothing collected, then ' . $name => [$close, []];
+            yield 'requestMany(max 3), two replies collected, then ' . $name => [$close, ['r-1', 'r-2'], 0.0];
+            yield 'requestMany(max 3), nothing collected, then ' . $name => [$close, [], 0.0];
         }
+
+        yield 'requestMany(max 3), nothing collected, then disconnect() with a 50 ms socket close' => ['disconnect', [], 0.05];
     }
 
     /**
@@ -785,12 +787,15 @@ final class OperationReadReconnectTest extends TestCase
      * itself is awaited, so the collection's own read - parked on the socket for the third reply - ends there rather
      * than waiting for the close to finish, and the collection returns the two it already has, as it does when its
      * read fails with the connection going any other way. With nothing collected it fails with "Connection is not
-     * open". Both close well within the collection's 30 s deadline.
+     * open". Both close well within the collection's 30 s deadline. A fifth set gives disconnect() a 50 ms socket
+     * close before it ends: nothing collected, the collection still returns at once, which only the lifetime
+     * cancellation can explain - not the close announcing itself (#213).
      *
      * @param list<string> $received
+     * @param float $closeDelay seconds the transport's close() takes before the session ends; the fifth set's own.
      */
     #[DataProvider('collectionsEndedByTheApplicationsOwnClose')]
-    public function testARequestManyWhoseReadMeetsTheApplicationsOwnCloseReturnsWhatItCollected(string $close, array $received): void
+    public function testARequestManyWhoseReadMeetsTheApplicationsOwnCloseReturnsWhatItCollected(string $close, array $received, float $closeDelay): void
     {
         $watched = new WatchedTransport($transport = new ReconnectingTransport());
         $client = $this->connectWatched($watched);
@@ -821,6 +826,7 @@ final class OperationReadReconnectTest extends TestCase
             $this->pushToCollection($transport, $watched, ReconnectingTransport::msgFrame((string) $inbox->subject, $inbox->sid, $payload));
         }
 
+        $transport->closeDelay = $closeDelay;
         $start = hrtime(true);
         $close === 'disconnect' ? $client->disconnect()->await() : $client->drain()->await();
         [$payloads, $elapsed, $error] = $this->settle($result, $start);

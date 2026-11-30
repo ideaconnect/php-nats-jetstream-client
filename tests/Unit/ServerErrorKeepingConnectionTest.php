@@ -91,7 +91,7 @@ final class ServerErrorKeepingConnectionTest extends TestCase
      * $reportServerErrors, so its default - false - decides: a conforming server sends nothing it could
      * reject ahead of the PONG (#157), so an -ERR there fails the connect attempt even when it is one that
      * keeps the connection open at runtime (#171) - the replay poll, not connect(), reports those instead
-     * (dispatchFrames()'s doc comment above, #144). A true default would report it to the error listener
+     * (connectOnce()'s comment at its trailing-frame dispatch). A true default would report it to the error listener
      * and let connect() succeed Open.
      */
     public function testAnErrCoalescedBehindTheHandshakePongFailsConnectEvenOneThatKeepsTheConnectionOpenAtRuntime(): void

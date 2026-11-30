@@ -33,8 +33,8 @@ of the next release that names the release and the entry it corrects.
   left with a single value, are gone, folded into the three tests they fed; comments elsewhere that still gave the
   failover as a reason are dropped or reworded. New
   `OperationReadReconnectTest::testARequestManyWhoseReadMeetsTheApplicationsOwnCloseReturnsWhatItCollected` covers
-  `requestMany()`'s "connection closed for good" exit (`src/Connection/NatsConnection.php:6734`-6740) with a
-  `disconnect()` and a `drain()`, which lost its only tests with the failover's. New
+  `requestMany()`'s "connection closed for good" exit in `requestManyInternal()` with a `disconnect()` and a
+  `drain()`, which lost its only tests with the failover's. New
   `ServerErrorKeepingConnectionTest::testAnErrCoalescedBehindTheHandshakePongFailsConnectEvenOneThatKeepsTheConnectionOpenAtRuntime`
   covers `dispatchFrames()`'s `$reportServerErrors` default at `connect()`.
 
