@@ -6,7 +6,8 @@
  * Publishes messages on two interleaved subjects, reads the stream sequence from a PubAck, and fetches
  * the stored message back by that sequence with getStreamMessage(). Then reads by subject over the same
  * leader STREAM.MSG.GET API: the last message on a subject with getLastMessageForSubject(), and every
- * message on a subject with getNextMessageForSubject(), walking by `sequence + 1` until the 404.
+ * message on a subject with getNextMessageForSubject(), walking by `sequence + 1` until "no message found"
+ * (err_code 10037). Any other error, a 404 "stream not found" (err_code 10059) included, is rethrown.
  *
  * Mirrors the README "Stream Message Get" example. Run: php examples/stream-message-get.php
  */
@@ -51,7 +52,7 @@ try {
         throw new RuntimeException('expected the last order to be {"id":3}, got ' . $last->payload);
     }
 
-    // Walk a subject: every answer carries its stream sequence, and a 404 ends the walk.
+    // Walk a subject: every answer carries its stream sequence, and "no message found" ends the walk.
     $walked = [];
     $next = 0;
     try {
@@ -61,7 +62,7 @@ try {
             $next = $stored->sequence + 1;
         }
     } catch (JetStreamException $e) {
-        if ($e->getCode() !== 404) {
+        if ($e->getErrCode() !== 10037) { // 10037 is "no message found": the end of the walk
             throw $e;
         }
     }

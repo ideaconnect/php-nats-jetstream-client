@@ -1891,8 +1891,10 @@ needed):
   `StoredMessage` with `subject`, `sequence`, `time` (the server's RFC 3339 store time, as sent),
   `payload` and `rawHeaders` (the stored headers), so a subject is walked by asking again from
   `sequence + 1`. When nothing is stored there at or after the start, the call fails with a
-  `JetStreamException` with code 404 (err_code 10037, "no message found"). An empty subject and a negative
-  start sequence are refused before anything is sent.
+  `JetStreamException` with code 404 (err_code 10037, "no message found"). A stream that does not exist
+  fails with code 404 too, with err_code 10059 ("stream not found"), so the walk below ends on err_code
+  10037 only and rethrows everything else. An empty subject and a negative start sequence are refused
+  before anything is sent.
 
 ```php
 <?php
@@ -1920,7 +1922,7 @@ echo $message->payload . PHP_EOL;
 $last = $js->getLastMessageForSubject('EVENTS', 'events.order')->await();
 echo $last->payload . PHP_EOL; // {"id":3}
 
-// Walk a subject: every answer carries its stream sequence, and a 404 ends the walk.
+// Walk a subject: every answer carries its stream sequence, and "no message found" ends the walk.
 $next = 0;
 try {
     while (true) {
@@ -1929,7 +1931,7 @@ try {
         $next = $stored->sequence + 1;
     }
 } catch (JetStreamException $e) {
-    if ($e->getCode() !== 404) {
+    if ($e->getErrCode() !== 10037) { // 10037 is "no message found": the end of the walk
         throw $e;
     }
 }
