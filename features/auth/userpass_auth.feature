@@ -26,3 +26,15 @@ Feature: Username and password authentication
     When that user pulls from a consumer with a message waiting
     Then it should fail at once with a permission violation for the pull subject
     And the message should still be waiting for a user who may pull
+
+  Scenario: A pull consumer run the server refuses for a publish permission fails at once
+    Given a user who may not publish to "permissions.refused.>" is connected to the username and password server
+    When that user runs a pull consumer on a consumer with a message waiting
+    Then it should fail at once with a permission violation for the pull subject
+    And the message should still be waiting for a user who may pull
+
+  Scenario: A batched Direct Get the server refuses for a publish permission fails at once
+    Given a user who may not publish to "permissions.refused.>" is connected to the username and password server
+    When that user reads a batch of a stream's messages by Direct Get
+    Then it should fail at once with a permission violation for the Direct Get subject
+    And a user who may read by Direct Get should get the batch

@@ -342,7 +342,14 @@ final class PullConsumerIterator
      * of the inbox ends the run whichever fiber's read records it (#206): one recorded while the handler or onError
      * runs, or while a pull is written, ends it as soon as that code returns, a finite run that has delivered its last
      * batch and one a later pull's terminal status would have ended included, and no pull goes out on the inbox once
-     * the run knows of it; a stop() made by then still ends the run with its count.
+     * the run knows of it; a stop() made by then still ends the run with its count. A refusal of the run's pulls for
+     * lack of permission (#260), an -ERR 'Permissions Violation for Publish to "$JS.API.CONSUMER.MSG.NEXT.<stream>.
+     * <consumer>"' that the server sends to a user who may not pull and that leaves the connection open, ends the run
+     * the same way, whichever fiber's read meets it, in a finite run and an infinite one alike: the handler gets what
+     * the pulls hold, no pull goes out after it, onError is not called, and the future fails with a
+     * {@see \IDCT\NATS\Exception\PermissionViolationException} naming that subject, which is not a JetStreamException.
+     * Such a run used to go on pulling, a finite one ending at its pull's expiry as if the stream were empty and an
+     * infinite one pulling for ever with nothing delivered.
      *
      * The client's drain() hands over what the run's pulls hold, and its disconnect() discards it, wherever the run is
      * (#207), as they do with what the connection itself has received. Once the drain's flush is done, the run hands

@@ -18,6 +18,61 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.38.1] - 2026-11-30
+
+### Upgrade notes
+
+- A pull consumer run (`PullConsumerIterator::handle()`) whose pulls the server refuses for lack of permission now
+  fails with `PermissionViolationException`, where a finite run returned its count (0) at its pull's expiry and an
+  infinite run went on pulling for ever. Code that awaits `handle()` of a user who may not pull now gets that
+  exception, a `NatsException` and not a `JetStreamException`; `onError` is not called for it.
+- A refused `directGetBatch()`, and so a refused `KeyValueBucket::getAll()` or `ObjectStoreBucket::list()`, which
+  send the batched Direct Get to every server since 2.37.0 (#272), throws `PermissionViolationException` at once,
+  where it threw the `JetStreamException` of a stalled batch after its expiry plus a second. Code that catches
+  `JetStreamException` around them no longer sees the refusal there: catch `PermissionViolationException`, or
+  `NatsException`, as well.
+
+### Fixed
+
+- `[bugfix]` A pull consumer run and a batched Direct Get whose publish the server refuses for lack of permission end
+  at once (#260), as `fetchBatch()` has since 2.36.1 and a refused `request()` since 2.30.0. nats-server answers a
+  pull to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, or a Direct Get to `$JS.API.DIRECT.GET.<stream>`, by a user
+  who may not publish there with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection
+  open, and no reply ever comes. Both publish with an inbox of their own, so the refusal of requests did not reach
+  them. Measured on `main` at 2.36.1 against nats-server 2.12.15 and 2.14.10 (the same on both): a pull consumer run of
+  one iteration with a 1 s expiry returned 0 after 2.003 s, `onError` not called; an infinite run at depth 1, stopped
+  6 s in, had delivered nothing, `onError` never called, while the error listener heard 3 `-ERR`s (6 at depth 2), one
+  refused pull per depth slot every expiry plus a second; `directGetBatch()` with a 1 s expiry stalled after 2.002 s,
+  and `KeyValueBucket::getAll()` and `ObjectStoreBucket::list()` after 6 s, where `get()` and `info()` of the same user
+  failed at once. Since 2.37.0, which sends their batch to every server (#272), `getAll()` and `list()` stalled for
+  those 6 s on a server before 2.11 as well, where up to 2.36.7 their per-key Direct Get, a request, failed at once.
+
+  The pull consumer engine now watches its pull subject, prefix included, from before its first pull to its end, and a
+  refusal read by whichever fiber's read goes into the latch a rejection of the run's inbox goes into (#206), so it
+  ends the run at the same checks: the pump read and the idle backoff end at once, the guard of each pull's
+  publication refuses the next pull and any retry, and the run hands its handler what the pulls hold (#197) before
+  `handle()` throws a `PermissionViolationException` naming the pull subject, in a finite run and an infinite one
+  alike. `onError` is not called, a `stop()` keeps its precedence, and a handler that throws still ends the run with
+  its own exception. Unlike a fetch, a run is refused also when its pulls have received messages: its next pull goes to
+  the same subject from the same connection, and the permissions are the user's.
+
+  `directGetBatch()` watches its request's subject from the subscribe of its inbox to its end, and a call that has
+  received no reply fails as soon as the `-ERR` is read, with a `PermissionViolationException` naming the subject;
+  `getAll()` and `list()`, which read through it, fail the same way on every server and take neither of their
+  fallbacks to the per-key reads, which catch only the `UnsupportedFeatureException` of a server without batched
+  Direct Get and the 503 of a stream without Direct Get. As for a fetch, what another fiber's read queued for the inbox
+  ahead of the `-ERR` is delivered first, and an end-of-batch marker or an error status there decides as without the
+  refusal; a call waiting for its own `PUB` to complete stops waiting, and a refused call does not wait for its `UNSUB`
+  to complete. A call that has received a reply is not refused: it published once and the reply shows that its publish
+  got through, so the `-ERR` answered another publish, and the call goes on to its end-of-batch marker or its stall
+  (#258). The error listener still hears every `-ERR`. After the fix, on the same servers, each of those calls failed
+  in 0.001 s or less, and `admin`'s were unchanged.
+
+  The limits are #264's: the `-ERR` is matched by subject, so a refused plain publish to the subject, or an `-ERR` left
+  unread from an earlier refused publish, refuses a run, or a call that has received no reply, too (#258); and an
+  `-ERR` for a subject the account maps to another one (#259), which names the mapped subject, refuses nothing: the run
+  goes on pulling, and the batch stalls, as before.
+
 ## [2.38.0] - 2026-11-30
 
 ### Added
