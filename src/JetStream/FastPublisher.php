@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\JetStream;
 
+use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\Future;
 use Amp\TimeoutCancellation;
+use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Core\Inbox;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
@@ -36,19 +38,31 @@ use function Amp\delay;
  * message's ack: it waits only once `ackSequence + msgs * maxOutstandingAcks <= sequence`, pinging the batch every
  * third of the ack timeout to recover a lost ack, and gives up after the ack timeout.
  *
- * Gap mode `fail` (the default) ends the batch at the first lost message or refused per-message check: every message
- * up to the end was stored, in order, and the next call throws a {@see FastBatchException} carrying the PubAck the
- * server ended the batch with. Gap mode `ok` (`continueOnGap: true`) lets the batch go on past them: each gap and
- * each refused message is handed to `onError` as a {@see FastBatchException}, and some messages may be missing.
- * In both modes `onError` also receives the notices that never end a batch: a status (503) answering an appended
- * message, a control reply that is not JSON, and one of a type the client does not know.
+ * The server refuses a message that fails its per-message checks (`Nats-Expected-*` headers), and one that fails a
+ * check it makes before the message reaches the batch: a sealed stream, a server or account limit, a message over the
+ * stream's `max_msg_size`, batch publishing disabled on the stream. Gap mode `fail` (the default) ends the batch at
+ * the first lost or refused message: every message up to the end was stored, in order. The call that reads the end
+ * waits for the PubAck the server ends the batch with (it comes with the next message or the commit, or else with the
+ * call's first ping), and that call and every later one throw a {@see FastBatchException} carrying it, the gap or the
+ * refusal as its previous. Gap mode `ok` (`continueOnGap: true`) lets the batch go on past them: each gap and each
+ * refused message is handed to `onError` as a {@see FastBatchException}, and some messages may be missing. Two errors
+ * end the batch in both modes, because the server has dropped it: 10208 (the batch is unknown) and 10185 (a
+ * `Nats-Required-Api-Level` the server does not meet). So does an error answering the start, the commit, an EOB
+ * commit or a ping. In both modes `onError` also receives the notices that never end a batch: a status (503)
+ * answering an appended message, a control reply that is not JSON, and one of a type the client does not know.
  *
  * A call that fails leaves the batch open or closes it. Closed: the start's or the commit's message could not be
- * sent, a read failed while the start or the commit waited for the server (its reply may have been lost with the
- * connection), the server rejected the control inbox, an ack timeout. Open: an appended message could not be sent
- * (its batch sequence is not used), a read failed while a stalled add() waited (once the connection is back, the
- * next call goes on), the control inbox could not be subscribed for another reason (nothing was sent; the next
- * add() or commit() subscribes again).
+ * sent, a read failed or a ping could not be sent while the start or the commit waited for the server (its reply may
+ * have been lost with the connection), the client closed for good while a stalled add() waited, the server rejected
+ * the control inbox, an ack timeout. Open, and in neither case is the call's message in the batch: an appended message
+ * could not be sent (its batch sequence is not used), the control inbox could not be subscribed for another reason
+ * (nothing was sent; the next add() or commit() subscribes again). One exception: an overflow or a failing handler of
+ * another subscription that the options make fail operations, read in a stall, fails that add() with the batch open
+ * and its message in it.
+ *
+ * A stalled add() waits across a reconnect, its message already sent: a fatal -ERR or a lost connection does not end
+ * it, a ping that cannot be sent while the client reconnects is skipped, and a ping after the reconnect recovers an ack
+ * lost with the old connection. A nonfatal -ERR goes to the client's error listener. The ack timeout bounds the wait.
  *
  * Not safe for concurrent use: await each add(), commit() and close() before the next one (one fiber per
  * publisher). A call made while another is still running fails without sending anything. A batch the server has not
@@ -78,6 +92,20 @@ final class FastPublisher
     private const OP_COMMIT = 2;
     private const OP_COMMIT_EOB = 3;
     private const OP_PING = 4;
+
+    /**
+     * The err_codes of an error PubAck that ends the batch even when it answers an appended message, because the
+     * server has dropped the batch: 10208, the server no longer knows the batch
+     * (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7974-L7977,
+     * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8256-L8259), and 10185, a
+     * `Nats-Required-Api-Level` the server does not meet, after which it cleans the batch up and answers every later
+     * message with 10208 (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L8012-L8018,
+     * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8294-L8300). Any other error answering an
+     * appended message comes from a check the server makes before the message reaches the batch, which leaves the batch
+     * open (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7915-L7949,
+     * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8194-L8231).
+     */
+    private const BATCH_DROPPED_ERR_CODES = [10208, 10185];
 
     /** The atomic batch headers: a fast-ingest message must not carry them. */
     private const ATOMIC_BATCH_HEADERS = ['nats-batch-id', 'nats-batch-sequence', 'nats-batch-commit'];
@@ -446,11 +474,20 @@ final class FastPublisher
      * Reads the connection until $satisfied, within one ack timeout in all. With $ping, pings the batch every third
      * of the timeout. On the timeout the batch is given up: closed, its inbox released.
      *
-     * A read that fails (a fatal -ERR, a connection lost for good) fails the call with its error. With
-     * $readFailureClosesTheBatch (the start, the commit) the batch is given up as well: the server's first reply or
-     * its PubAck may have been lost with the connection, and nothing may be sent after either. Without it (a stalled
-     * add(), the wait for the PubAck of a batch the server is ending) the batch stays open: once the connection is
-     * back, the control inbox subscribed again, the next call goes on with it.
+     * With $readFailureClosesTheBatch (the start, the commit), a read that fails (a fatal -ERR, a connection lost) or
+     * a ping that cannot be sent fails the call with its error and gives the batch up: the server's first reply or
+     * its PubAck may have been lost with the connection, and nothing may be sent after either.
+     *
+     * Without it (a stalled add(), the wait for the PubAck of a batch the server is ending), the call's message was
+     * sent before the wait and keeps its batch sequence, so the wait goes on across a reconnect, as Orbit's does: a
+     * read that fails while the client reconnects, or after it reconnected, does not end the call. While the client is
+     * not open, the wait sits out the rest of the current wait segment instead of reading again at once, so that the
+     * reconnect can run, and a ping that cannot be sent is skipped; the pings after the reconnect recover an ack lost
+     * with the old connection. The ack timeout still bounds the whole wait, and closes the batch. A nonfatal -ERR goes
+     * to the error listener. A client closed for good (reconnect off or given up, disconnect()) gives the batch up
+     * and fails the call with its error. A read failure on the same open connection (an overflow or a handler
+     * failure that the options make fail operations) still fails the call and leaves the batch open, the call's
+     * message in it.
      *
      * @param \Closure(): bool $satisfied
      */
@@ -478,7 +515,7 @@ final class FastPublisher
             }
 
             if ($ping && $nowNs >= $nextPingNs) {
-                $this->sendPing();
+                $this->ping($readFailureClosesTheBatch);
                 $nextPingNs = $nowNs + $pingIntervalNs;
 
                 continue;
@@ -486,8 +523,9 @@ final class FastPublisher
 
             $untilNs = $ping ? min($deadlineNs, $nextPingNs) : $deadlineNs;
             $wait = new TimeoutCancellation(max(0.001, ($untilNs - $nowNs) / 1_000_000_000));
+            $generation = $this->client->connectionGeneration();
             try {
-                $read = $this->client->readIncomingForOperation($wait, $this->sid)->await();
+                $read = $this->client->readIncomingForOperation($wait, $this->sid, reportServerErrors: !$readFailureClosesTheBatch)->await();
                 if (!$read->consumedBytes) {
                     delay(0.001, cancellation: $wait);
                 }
@@ -498,7 +536,65 @@ final class FastPublisher
                 $this->throwIfInboxRejected($e);
                 if ($readFailureClosesTheBatch) {
                     $this->shutDown('a read failed while it waited for the server', $e);
+
+                    throw $e;
                 }
+
+                $this->waitOnAfterAFailedRead($e, $generation, $wait);
+            }
+        }
+    }
+
+    /**
+     * A read of a stalled add() (or of the wait for the PubAck of a batch the server is ending) failed: the wait goes
+     * on while the client reconnects or once it has reconnected, or the call fails (see {@see waitFor()}).
+     *
+     * @param int $generation The connection generation when the read began.
+     * @param Cancellation $wait The end of the current wait segment.
+     */
+    private function waitOnAfterAFailedRead(NatsException $failure, int $generation, Cancellation $wait): void
+    {
+        $state = $this->client->state();
+        if ($state === ConnectionState::Closed) {
+            $this->shutDown('its connection closed while it waited for the server', $failure);
+
+            throw $failure;
+        }
+
+        if ($state === ConnectionState::Open) {
+            if ($this->client->connectionGeneration() === $generation) {
+                throw $failure;
+            }
+
+            // Reconnected: read on, on the new connection.
+            return;
+        }
+
+        // Still reconnecting: sit out this wait segment. A read fails at once while waitForReconnect is off, and
+        // reading again at once would keep the event loop too busy for the reconnect to run. The delay is the ack
+        // timeout, longer than any segment, so $wait always ends it first: any length past the segment's end behaves
+        // the same. Do not replace it with a wait on $wait alone: Amp's TimeoutCancellation unreferences its timer, so
+        // with nothing else referenced the event loop would end without resuming this fiber. The delay's own timer is
+        // referenced.
+        try {
+            delay($this->ackTimeoutMs / 1000, cancellation: $wait);
+        } catch (CancelledException) {
+            // The segment is over: the deadline and the ping come next.
+        }
+    }
+
+    /**
+     * Sends a ping of a wait. With $failureClosesTheBatch (the commit), one that cannot be sent gives the batch up, as
+     * a failed read does there. In a stalled add() it is skipped, and the next one goes out at the next interval: the
+     * client is reconnecting (a reconnect buffer that is full or off), or closed for good, which the next read finds.
+     */
+    private function ping(bool $failureClosesTheBatch): void
+    {
+        try {
+            $this->sendPing();
+        } catch (NatsException $e) {
+            if ($failureClosesTheBatch) {
+                $this->shutDown('a ping could not be sent while it waited for the server', $e);
 
                 throw $e;
             }
@@ -564,17 +660,9 @@ final class FastPublisher
         }
 
         if ($type === 'err') {
-            $sequence = self::intField($reply, 'seq');
             /** @var array<string,mixed> $error */
             $error = is_array($reply['error'] ?? null) ? $reply['error'] : [];
-            $this->notice(new FastBatchException(
-                sprintf('Fast batch %s: message %d was refused: %s', $this->batchId, $sequence, (string) ($error['description'] ?? 'unknown error')),
-                self::intField($error, 'code'),
-                null,
-                ApiErrCode::fromEnvelope($error),
-                null,
-                $sequence,
-            ));
+            $this->notice($this->refusedMessage(self::intField($reply, 'seq'), $error));
 
             return;
         }
@@ -585,8 +673,55 @@ final class FastPublisher
             return;
         }
 
-        // No type: a PubAck, which always ends the batch.
+        // No type: a PubAck, or an error PubAck. An error answering an appended message comes from a check the server
+        // makes before the message reaches the batch (a sealed stream, a limit, max_msg_size, batch publishing
+        // disabled), which leaves the batch open: a refused message, as an `err` notice is, unless its err_code says
+        // the server has dropped the batch. Its body's `seq` is 0: the batch sequence is the reply subject's.
+        if (is_array($reply['error'] ?? null)) {
+            /** @var array<string,mixed> $error */
+            $error = $reply['error'];
+            [$sequence, $operation] = self::sequenceAndOperation($message->subject);
+            if ($operation === (string) self::OP_APPEND && !in_array(ApiErrCode::fromEnvelope($error), self::BATCH_DROPPED_ERR_CODES, true)) {
+                $this->notice($this->refusedMessage($sequence, $error));
+
+                return;
+            }
+        }
+
+        // Any other reply without a type ends the batch.
         $this->endReply = $reply;
+    }
+
+    /**
+     * The notice for a message the server refused: its description, `code`, err_code and batch sequence.
+     *
+     * @param array<string,mixed> $error The reply's `error` object.
+     */
+    private function refusedMessage(int $sequence, array $error): FastBatchException
+    {
+        return new FastBatchException(
+            sprintf('Fast batch %s: message %d was refused: %s', $this->batchId, $sequence, (string) ($error['description'] ?? 'unknown error')),
+            self::intField($error, 'code'),
+            null,
+            ApiErrCode::fromEnvelope($error),
+            null,
+            $sequence,
+        );
+    }
+
+    /**
+     * The batch sequence and the operation a control reply answers, read from its subject: the reply subject of the
+     * message it answers, `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`. A status has no body, and an error PubAck's `seq`
+     * is 0.
+     *
+     * @return array{int, string}
+     */
+    private static function sequenceAndOperation(string $replySubject): array
+    {
+        $tokens = explode('.', $replySubject);
+        $count = count($tokens);
+
+        return $count >= 3 ? [(int) $tokens[$count - 3], $tokens[$count - 2]] : [0, ''];
     }
 
     /**
@@ -595,10 +730,7 @@ final class FastPublisher
      */
     private function onStatus(string $replySubject, string $status): void
     {
-        $tokens = explode('.', $replySubject);
-        $count = count($tokens);
-        $operation = $count >= 3 ? $tokens[$count - 2] : '';
-        $sequence = $count >= 3 ? (int) $tokens[$count - 3] : 0;
+        [$sequence, $operation] = self::sequenceAndOperation($replySubject);
 
         if ($operation === (string) self::OP_APPEND || $operation === (string) self::OP_PING) {
             $this->notices[] = new FastBatchException(

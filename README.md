@@ -1693,7 +1693,7 @@ $client->disconnect()->await();
 consumer configuration into the created instance, for example a deliver policy; a recreate before the
 first delivery re-applies that same initial policy, so a `new` or `last_per_subject` consumer never
 replays the whole stream. `onConsumerCreated` is invoked once with the INITIAL instance's
-`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (via the raw payload)
+`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (with `numPending()`)
 to tell that it started with nothing pending:
 
 ```php
@@ -1704,7 +1704,7 @@ $sid = $js->subscribeOrderedConsumer(
 	idleHeartbeatNs: 5_000_000_000,
 	consumerOverrides: ['deliver_policy' => 'last_per_subject'],
 	onConsumerCreated: static function (ConsumerInfo $info): void {
-		echo 'initial instance ' . $info->name . ', pending: ' . ($info->raw['num_pending'] ?? 0) . PHP_EOL;
+		echo 'initial instance ' . $info->name . ', pending: ' . $info->numPending() . PHP_EOL;
 	},
 )->await();
 ```
@@ -2234,15 +2234,24 @@ outstanding (1 to 3, default 2), pinging the batch every third of the ack timeou
 in headers: the batch's state is in each message's reply subject, `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`, on a control
 inbox of the batch's own (`<inboxPrefix>.<batch id>.>`), which is released when the batch ends.
 
-The gap mode decides what a lost message or a failed per-message check (`Nats-Expected-*` headers) does:
+The gap mode decides what a lost message or a refused one does. The server refuses a message that fails its own
+check (`Nats-Expected-*` headers), and one that fails a check it makes before the message reaches the batch: a sealed
+stream, a server or account limit, a message over the stream's `max_msg_size`, or batch publishing disabled on the
+stream.
 
-- `fail` (the default): it ends the batch. Every message up to the end was stored, in order. The next call throws a
-  `FastBatchException` whose `pubAck` is the PubAck the server ended the batch with (`batchCount`: the last batch
-  sequence stored) and whose previous exception is the gap or error notice; every later call throws the same way
-  without sending anything.
+- `fail` (the default): it ends the batch. Every message up to the end was stored, in order. The call that reads the
+  end waits for the PubAck the server ends the batch with: it comes with the next message or the commit, or else with
+  the call's first ping, a third of the ack timeout later. That call throws a `FastBatchException` whose `pubAck` is
+  that PubAck (`batchCount`: the last batch sequence stored) and whose previous exception is the gap or error notice
+  (with the refused message's `batchSequence` and `getErrCode()`, for instance 10054 for a message over
+  `max_msg_size`); every later call throws the same way without sending anything.
 - `ok` (`continueOnGap: true`): the batch goes on, and `onError` receives each gap and each refused message as a
   `FastBatchException` (`batchSequence`, `getErrCode()`, for instance 10071 for a wrong last sequence). Some messages
   may be missing.
+
+Two errors end the batch in both modes, because the server has dropped it: 10208 (`batch publish ID unknown`) and
+10185 (a `Nats-Required-Api-Level` the server does not meet). The call that reads one throws a `JetStreamException`
+with that `err_code`, and so does a call whose first message, commit, `close()` or ping is answered with an error.
 
 In both modes `onError` also receives the notices that never end a batch: a 503 status answering an appended message
 (no stream captures its subject, so that message is lost; in gap mode `fail` the gap at the next message then ends the
@@ -2262,12 +2271,21 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
   closes.
 - **A call that fails.** It closes the publisher (every later call then fails without sending anything) when the
   first message or the commit could not be sent, when the connection failed while the first `add()` or the commit
-  waited for the server (a fatal `-ERR`, a connection lost for good: the reply may have been lost with it), when the
-  server rejected the control inbox, and on an ack timeout. It leaves the batch open when an appended message could not
-  be sent (an over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no
-  gap), when the connection failed while a stalled `add()` waited (once the client has reconnected, the next call goes
-  on with the batch), and when the control inbox could not be subscribed for another reason (nothing was sent; the next
-  `add()` or `commit()` subscribes again).
+  waited for the server (a fatal `-ERR`, a lost connection, a ping of the commit that could not be sent: the reply may
+  have been lost with it), when the client closed for good (reconnect off or given up, `disconnect()`) while a stalled
+  `add()` waited, when the server rejected the control inbox, and on an ack timeout. It leaves the batch open in two
+  cases, and in neither is the call's message in the batch: an appended message that could not be sent (an
+  over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no gap), and a
+  control inbox that could not be subscribed for another reason (nothing was sent; the next `add()` or `commit()`
+  subscribes again). One exception, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on:
+  another subscription's overflow or failing handler, read in a stall, fails that `add()` with its own error and
+  leaves the batch open with the call's message in it.
+- **A stall across a reconnect.** A stalled `add()` has sent its message, which keeps its batch sequence, so it waits
+  across a reconnect, as Orbit's does: a fatal `-ERR` or a lost connection does not end it. While the client
+  reconnects it skips the pings it cannot send (a reconnect buffer that is full or off), and once the client is back a
+  ping recovers the ack the old connection lost. A nonfatal `-ERR` (a permissions violation) goes to the client's
+  `errorListener`. The ack timeout still bounds the whole wait: a reconnect that takes longer ends the `add()` with a
+  `TimeoutException` and closes the batch.
 - **Idle batches.** The server abandons a batch that has had no message for 10 seconds, without a word; what it
   stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
   unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
@@ -2276,13 +2294,14 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
 - **Errors at the start.** A stream without `allow_batched` refuses the batch with 10205; a subject no stream captures
   gets the `JetStreamException` (503) of a JetStream publish without responders. Nothing more is sent.
 - **Older servers.** `createStream(..., ['allow_batched' => true])` fails with an `UnsupportedFeatureException` on a
-  server older than 2.14, like every version-gated field (see [NATS Server Version
+  server older than 2.14, like every version-gated field, and a default 2.10 or a non-strict 2.11 server has created
+  the stream without the field by then: inspect it before you change or delete it (see [NATS Server Version
   Requirements](#nats-server-version-requirements)). A 2.10 to 2.12 server stores a fast-ingest message as a plain
   publish: the first `add()` (or a `commit()` without one) then throws an `UnsupportedFeatureException` (feature
   `allow_batched`, 2.14) naming the stream and sequence the message was stored at, and sends nothing more. The
   publisher never checks the INFO version.
-- **Not covered.** Keep-alive pings while the application is idle, and recovery across a reconnect beyond what the
-  gap mode gives.
+- **Not covered.** Keep-alive pings while the application is idle, and recovering a batch the server ended while the
+  client was away (beyond what the gap mode gives).
 
 ```php
 <?php

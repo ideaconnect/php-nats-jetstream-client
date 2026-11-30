@@ -717,7 +717,8 @@ final class NatsClient
      * Which connection this is: a different value means a different connection. See
      * {@see NatsConnection::connectionGeneration()}.
      *
-     * @internal For {@see \IDCT\NATS\JetStream\JetStreamContext::diagnoseNoResponders()}; not part of the supported API.
+     * @internal For {@see \IDCT\NATS\JetStream\JetStreamContext::diagnoseNoResponders()} and the stall of
+     *           {@see \IDCT\NATS\JetStream\FastPublisher::add()}; not part of the supported API.
      */
     public function connectionGeneration(): int
     {

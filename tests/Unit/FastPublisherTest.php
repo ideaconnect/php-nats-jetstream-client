@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use IDCT\NATS\Connection\Enum\ConnectionState;
+use IDCT\NATS\Connection\Enum\SlowConsumerPolicy;
 use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
@@ -11,15 +13,18 @@ use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\ProtocolException;
+use IDCT\NATS\Exception\SlowConsumerException;
 use IDCT\NATS\Exception\SubscriptionLimitException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\FastPublisher;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
+use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ScriptedFastIngestServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
 
 use function Amp\async;
 use function Amp\delay;
@@ -34,11 +39,23 @@ final class FastPublisherTest extends TestCase
 
     private const INFO_2_14 = 'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true,"proto":1}';
 
+    /** The server's answer to a message over the stream's max_msg_size: an error PubAck, a reply without `type`. */
+    private const MESSAGE_TOO_BIG = '{"error":{"code":400,"err_code":10054,"description":"message size exceeds maximum allowed"},"stream":"FI","seq":0}';
+
+    /** The server's answer to a message of a batch it does not know (abandoned or dropped). */
+    private const UNKNOWN_BATCH = '{"error":{"code":400,"err_code":10208,"description":"batch publish ID unknown"},"stream":"FI","seq":0}';
+
     /** Reconnect at once (three attempts), for the tests whose connection the server ends with a fatal -ERR. */
     private const RECONNECTING = ['reconnectEnabled' => true, 'maxReconnectAttempts' => 3, 'reconnectDelayMs' => 1, 'reconnectMaxDelayMs' => 1, 'reconnectJitterMs' => 0];
 
     /** A fatal -ERR, then the new connection's handshake, read as the reconnect it starts reads them. */
     private const STALE_AND_RECONNECT = ["-ERR 'Stale Connection'\r\n", self::INFO_2_14 . "\r\n", "PONG\r\n"];
+
+    /** A fatal -ERR: nats-server closes the connection behind it. */
+    private const STALE = "-ERR 'Stale Connection'";
+
+    /** A nonfatal -ERR: nats-server keeps the connection open behind it. */
+    private const REPLY_PERMISSION_VIOLATION = "-ERR 'Permissions Violation for Publish with Reply of \"fi.reply\"'";
 
     protected function tearDown(): void
     {
@@ -73,6 +90,112 @@ final class FastPublisherTest extends TestCase
         $client->connect()->await();
 
         return [$client, new ScriptedFastIngestServer($transport, $respond), $transport];
+    }
+
+    /**
+     * A connected client on a ReconnectingTransport, for a stall that meets an outage: refused dials, a dropped
+     * connection, a reconnect. Each session answers the fast-ingest messages it accepts with what $respond returns for
+     * their operation and batch sequence: a JSON body, sent on the message's reply subject and the sid of that
+     * session's `<inbox>.>` SUB, or a raw `-ERR` line.
+     *
+     * @param \Closure(int, int, ReconnectingTransport): list<string> $respond
+     * @param array<string,mixed> $options More NatsOptions arguments, by name.
+     * @return array{NatsClient, ReconnectingTransport}
+     */
+    private function connectReconnecting(\Closure $respond, array $options = []): array
+    {
+        $transport = new ReconnectingTransport();
+        $transport->responder = static function (string $subject, ?string $replyTo) use ($transport, $respond): array {
+            if ($replyTo === null || !str_ends_with($replyTo, '.$FI')) {
+                return [];
+            }
+
+            $tokens = explode('.', $replyTo);
+            $count = count($tokens);
+            $frames = [];
+            foreach ($respond((int) $tokens[$count - 2], (int) $tokens[$count - 3], $transport) as $reply) {
+                $frames[] = str_starts_with($reply, '-ERR ')
+                    ? $reply . "\r\n"
+                    : ReconnectingTransport::msgFrame($replyTo, self::controlInboxSid($transport), $reply);
+            }
+
+            return $frames;
+        };
+        $client = $this->own(new NatsClient(new NatsOptions(...[
+            'requestTimeoutMs' => 2_000,
+            'pingIntervalSeconds' => 0,
+            'reconnectEnabled' => true,
+            'maxReconnectAttempts' => 1_000,
+            'reconnectDelayMs' => 5,
+            'reconnectMaxDelayMs' => 20,
+            'reconnectJitterMs' => 0,
+            ...$options,
+        ]), $transport));
+        $client->connect()->await();
+
+        return [$client, $transport];
+    }
+
+    /**
+     * The sid of the control inbox's SUB (`<inbox>.>`) on the live session: ReconnectingTransport::sidFor() matches
+     * only exact and `.*` subjects.
+     */
+    private static function controlInboxSid(ReconnectingTransport $transport): int
+    {
+        $sid = 0;
+        foreach ($transport->controlLinesStartingWith('SUB ', $transport->epoch()) as $line) {
+            $parts = explode(' ', $line);
+            if (str_ends_with($parts[1], '.>')) {
+                $sid = (int) $parts[count($parts) - 1];
+            }
+        }
+
+        return $sid;
+    }
+
+    /**
+     * The `<seq>.<op>` pairs of the fast-ingest messages the transport's sessions accepted, in order (`n.4` is a ping).
+     *
+     * @return list<string>
+     */
+    private static function fastIngestMessages(ReconnectingTransport $transport): array
+    {
+        $written = [];
+        foreach ($transport->controlLinesStartingWith('PUB ') as $line) {
+            $parts = explode(' ', $line);
+            if (count($parts) === 4 && str_ends_with($parts[2], '.$FI')) {
+                $tokens = explode('.', $parts[2]);
+                $count = count($tokens);
+                $written[] = $tokens[$count - 3] . '.' . $tokens[$count - 2];
+            }
+        }
+
+        return $written;
+    }
+
+    /**
+     * The replies at flow 1 when nothing goes wrong: the first message starts the batch, a ping at batch sequence 2 is
+     * answered with the ack for 2, and the commit at 3 with its PubAck.
+     *
+     * @return list<string>
+     */
+    private static function ackPingsAndCommit(int $op, string $batchId): array
+    {
+        return match ($op) {
+            0 => [self::ack(0, 1)],
+            2 => [self::pubAck(3, $batchId, 3)],
+            4 => [self::ack(2, 1)],
+            default => [],
+        };
+    }
+
+    /** Refuses dials now and accepts them again after $seconds, from a timer the test owns. */
+    private function refuseDialsFor(ReconnectingTransport $transport, float $seconds): void
+    {
+        $transport->refuseDials();
+        $this->resources()->ownCallback(EventLoop::delay($seconds, static function () use ($transport): void {
+            $transport->acceptDials();
+        }), 'accept dials');
     }
 
     /**
@@ -592,6 +715,272 @@ final class FastPublisherTest extends TestCase
         self::assertSame(10071, $notices[0]->getErrCode());
         self::assertSame(2, $notices[0]->batchSequence);
         self::assertStringContainsString('wrong last sequence: 46', $notices[0]->getMessage());
+    }
+
+    /**
+     * T1 (#330, case K): in gap mode `ok`, an error PubAck (a reply without `type`) answering an appended message, the
+     * 10054 of a message over the stream's max_msg_size, is a refused message: onError gets it with the batch sequence
+     * of its reply subject (the body's `seq` is 0), then the gap notice the server sends for the next message, and the
+     * commit at 7 returns count 7.
+     */
+    public function testAnErrorPubAckAnsweringAnAppendedMessageInOkModeIsARefusedMessageAndTheBatchCommits(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['seq']) {
+                1 => [self::ack(0, 10)],
+                4 => [self::MESSAGE_TOO_BIG],
+                5 => ['{"type":"gap","last_seq":4,"seq":5}'],
+                7 => [self::pubAck(6, $batchId, 7)],
+                default => [],
+            };
+        });
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 10, continueOnGap: true, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $batchId = $fast->batchId();
+
+        for ($i = 1; $i <= 6; ++$i) {
+            $fast->add('fi.events', 'm-' . $i)->await();
+        }
+        $pubAck = $fast->commit('fi.events', 'm-7')->await();
+
+        self::assertSame(7, $pubAck->batchCount);
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1', '3.1', '4.1', '5.1', '6.1', '7.2'], $server->sequenceAndOperations());
+        self::assertCount(2, $notices);
+        self::assertSame(10054, $notices[0]->getErrCode());
+        self::assertSame(400, $notices[0]->getCode());
+        self::assertSame(4, $notices[0]->batchSequence);
+        self::assertNull($notices[0]->pubAck);
+        self::assertStringContainsString('message 4 was refused: message size exceeds maximum allowed', $notices[0]->getMessage());
+        self::assertSame(5, $notices[1]->batchSequence);
+        self::assertNull($notices[1]->getErrCode());
+    }
+
+    /**
+     * T2 (#330, case J): in gap mode `fail`, the same error PubAck for message 4, read while the commit at 5 waits,
+     * ends the batch: the commit throws a FastBatchException with the PubAck count 3 that the server sent after the
+     * gap at 5, and the refusal (err_code 10054, batch sequence 4) as its previous.
+     */
+    public function testAnErrorPubAckAnsweringAnAppendedMessageInFailModeEndsTheBatchWithThePubAckAtTheCommit(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['seq']) {
+                1 => [self::ack(0, 10)],
+                4 => [self::MESSAGE_TOO_BIG],
+                5 => ['{"type":"gap","last_seq":4,"seq":5}', self::pubAck(3, $batchId, 3)],
+                default => [],
+            };
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $batchId = $fast->batchId();
+
+        for ($i = 1; $i <= 4; ++$i) {
+            $fast->add('fi.events', 'm-' . $i)->await();
+        }
+
+        try {
+            $fast->commit('fi.events', 'm-5')->await();
+            self::fail('expected the batch to have ended');
+        } catch (FastBatchException $e) {
+            self::assertSame(3, $e->pubAck?->batchCount);
+            $refused = $e->getPrevious();
+            self::assertInstanceOf(FastBatchException::class, $refused);
+            self::assertSame(10054, $refused->getErrCode());
+            self::assertSame(400, $refused->getCode());
+            self::assertSame(4, $refused->batchSequence);
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1', '3.1', '4.1', '5.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * T3 (#330, case L): in gap mode `fail`, an error PubAck read in a stall (flow 1, 1 outstanding ack) ends the
+     * batch, and the stall waits for its PubAck: nothing follows the refused message, so the PubAck count 1 comes with
+     * the gap notice that answers the first ping, `2.4`. The add() throws with count 1 and the 10054 as its previous.
+     */
+    public function testAnErrorPubAckReadInAStallInFailModeWaitsForThePubAckItsPingBrings(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match (true) {
+                $m['op'] === 0 => [self::ack(0, 1)],
+                $m['op'] === 4 => ['{"type":"gap","last_seq":2,"seq":3}', self::pubAck(1, $batchId, 1)],
+                $m['seq'] === 2 => [self::MESSAGE_TOO_BIG],
+                default => [],
+            };
+        }, blockWhenEmpty: true);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the batch to have ended');
+        } catch (FastBatchException $e) {
+            self::assertSame(1, $e->pubAck?->batchCount);
+            $refused = $e->getPrevious();
+            self::assertInstanceOf(FastBatchException::class, $refused);
+            self::assertSame(10054, $refused->getErrCode());
+            self::assertSame(2, $refused->batchSequence);
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * @return iterable<string, array{string, int, int}>
+     */
+    public static function errorsThatDropTheBatch(): iterable
+    {
+        yield '10208 batch publish ID unknown' => [self::UNKNOWN_BATCH, 400, 10208];
+        yield '10185 JetStream minimum api level required' => [
+            '{"error":{"code":412,"err_code":10185,"description":"JetStream minimum api level required"},"stream":"FI","seq":0}',
+            412,
+            10185,
+        ];
+    }
+
+    /**
+     * T4 (#330, case R): an error PubAck whose err_code says the server has dropped the batch ends it even in gap mode
+     * `ok`, answering an appended message: the commit (which the server answers with 10208) throws a
+     * JetStreamException with that err_code, the publisher is closed, and onError gets nothing.
+     */
+    #[DataProvider('errorsThatDropTheBatch')]
+    public function testAnErrorThatDropsTheBatchEndsItInOkMode(string $reply, int $code, int $errCode): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => match ($m['seq']) {
+            1 => [self::ack(0, 10)],
+            2 => [$reply],
+            3 => [self::UNKNOWN_BATCH],
+            default => [],
+        });
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 10, continueOnGap: true, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $fast->add('fi.events', 'm-1')->await();
+        $fast->add('fi.events', 'm-2')->await();
+
+        try {
+            $fast->commit('fi.events', 'm-3')->await();
+            self::fail('expected the commit to fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame($errCode, $e->getErrCode());
+            self::assertSame($code, $e->getCode());
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame([], $notices);
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function gapModes(): iterable
+    {
+        yield 'gap mode fail' => [false];
+        yield 'gap mode ok' => [true];
+    }
+
+    /**
+     * T5 (#330, case O): an error PubAck answering the commit's own message ends the commit at once in both gap modes:
+     * it throws err_code 10054, and nothing follows the commit, no ping either.
+     */
+    #[DataProvider('gapModes')]
+    public function testAnErrorPubAckAnsweringTheCommitEndsItAtOnce(bool $continueOnGap): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => match ($m['op']) {
+            0 => [self::ack(0, 10)],
+            2 => [self::MESSAGE_TOO_BIG],
+            default => [],
+        }, blockWhenEmpty: true);
+        $fast = $client->jetStream()->fastPublisher(flow: 10, continueOnGap: $continueOnGap, ackTimeoutMs: 600);
+        $fast->add('fi.events', 'm-1')->await();
+
+        try {
+            $fast->commit('fi.events', 'm-2')->await();
+            self::fail('expected the commit to fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10054, $e->getErrCode());
+            self::assertSame(400, $e->getCode());
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * T6 (#330): in gap mode `ok`, an error PubAck answering a ping (10109, a sealed stream) still ends the stalled
+     * add(): it throws err_code 10109, and the publisher is closed.
+     */
+    public function testAnErrorPubAckAnsweringAPingEndsTheStalledAddInOkMode(): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => match ($m['op']) {
+            0 => [self::ack(0, 1)],
+            4 => ['{"error":{"code":400,"err_code":10109,"description":"invalid operation on sealed stream"},"stream":"FI","seq":0}'],
+            default => [],
+        }, blockWhenEmpty: true);
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, continueOnGap: true, ackTimeoutMs: 600, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $fast->add('fi.events', 'm-1')->await();
+
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the add() to fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10109, $e->getErrCode());
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame([], $notices);
+        self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * T7 (#330, case N): in gap mode `ok`, an error PubAck read in a stall is a notice and the stall goes on: the ping
+     * `2.4` gets a gap notice and the ack for 2, add() returns ackSequence 2, and the commit at 3 returns count 3.
+     * onError gets the 10054, then the gap notice, which has no err_code.
+     */
+    public function testAnErrorPubAckReadInAStallInOkModeLetsTheStallGoOnToItsAck(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match (true) {
+                $m['op'] === 0 => [self::ack(0, 1)],
+                $m['op'] === 4 => ['{"type":"gap","last_seq":2,"seq":3}', self::ack(2, 1)],
+                $m['op'] === 2 => [self::pubAck(2, $batchId, 3)],
+                $m['seq'] === 2 => [self::MESSAGE_TOO_BIG],
+                default => [],
+            };
+        }, blockWhenEmpty: true);
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, continueOnGap: true, ackTimeoutMs: 600, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        self::assertSame(2, $fast->add('fi.events', 'm-2')->await()->ackSequence);
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+
+        self::assertSame(['1.0', '2.1', '2.4', '3.2'], $server->sequenceAndOperations());
+        self::assertCount(2, $notices);
+        self::assertSame(10054, $notices[0]->getErrCode());
+        self::assertSame(2, $notices[0]->batchSequence);
+        self::assertNull($notices[1]->getErrCode());
+        self::assertSame(3, $notices[1]->batchSequence);
     }
 
     /**
@@ -1340,41 +1729,362 @@ final class FastPublisherTest extends TestCase
     }
 
     /**
-     * A read that fails while a stalled add() waits (the server ends the connection with a fatal -ERR, and the
-     * client reconnects) fails that add() with the server's error and leaves the batch open: the control inbox is
-     * subscribed again on the new connection, and the next add() and the commit go on with the batch.
+     * A read that fails in a stall because the server ends the connection with a fatal -ERR does not end the stalled
+     * add(): the client reconnects at once, the control inbox is subscribed again on the new connection, and the ping
+     * after the reconnect gets the ack the old connection lost. The add() returns with ackSequence 2, the publisher
+     * open, and the commit counts 3.
      */
-    public function testAReadThatFailsInAStallLeavesTheBatchOpenForTheNextCall(): void
+    public function testAFatalErrInAStallWaitsOnAcrossTheReconnectForTheAck(): void
     {
         $batchId = '';
         [$client, $server, $transport] = $this->connect(static function (array $m) use (&$batchId): array {
-            return match (true) {
-                $m['op'] === 0 => [self::ack(0, 1)],
-                $m['op'] === 2 => [self::pubAck(4, $batchId, 4)],
-                $m['seq'] === 3 => [self::ack(3, 1)],
+            return match ($m['op']) {
+                0 => [self::ack(0, 1)],
+                2 => [self::pubAck(3, $batchId, 3)],
+                4 => [self::ack(2, 1)],
                 default => [],
             };
         }, options: self::RECONNECTING);
-        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 1_000);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
         $batchId = $fast->batchId();
         $fast->add('fi.events', 'm-1')->await();
         $transport->enqueueOnWriteContaining['.2.1.$FI'] = self::STALE_AND_RECONNECT;
 
-        try {
-            $fast->add('fi.events', 'm-2')->await();
-            self::fail('expected the read to fail the add()');
-        } catch (ConnectionException $e) {
-            self::assertSame("Server sent error frame: 'Stale Connection'", $e->getMessage());
-        }
+        $second = $fast->add('fi.events', 'm-2')->await();
 
+        self::assertSame(2, $second->batchSequence);
+        self::assertSame(2, $second->ackSequence);
         self::assertFalse($fast->isClosed());
         self::assertSame(2, $server->subscribes, 'the reconnect subscribed the control inbox again');
         self::assertSame([], $server->unsubscribes);
-        $third = $fast->add('fi.events', 'm-3')->await();
-        self::assertSame(3, $third->batchSequence);
-        self::assertSame(3, $third->ackSequence);
-        self::assertSame(4, $fast->commit('fi.events', 'm-4')->await()->batchCount);
-        self::assertSame(['1.0', '2.1', '3.1', '4.2'], $server->sequenceAndOperations());
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+        self::assertSame(['1.0', '2.1', '2.4', '3.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * A fatal -ERR in a stall whose reconnect outlasts one wait (dials refused for 0.3 s; a wait is a third of the
+     * 600 ms ack timeout) but not the ack timeout: the add() waits on, and returns with ackSequence 2 once a ping
+     * after the reconnect has its ack. The publisher stays open, and the commit counts 3.
+     */
+    public function testAFatalErrInAStallWaitsOnWhileTheReconnectOutlastsOneWait(): void
+    {
+        $batchId = '';
+        [$client, $transport] = $this->connectReconnecting(function (int $op, int $seq, ReconnectingTransport $transport) use (&$batchId): array {
+            if ($op === 1 && $seq === 2) {
+                $this->refuseDialsFor($transport, 0.3);
+
+                return [self::STALE];
+            }
+
+            return self::ackPingsAndCommit($op, $batchId);
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        $start = hrtime(true);
+        $second = $fast->add('fi.events', 'm-2')->await();
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        self::assertSame(2, $second->ackSequence);
+        self::assertGreaterThan(0.25, $elapsed, 'the add() waited for the reconnect');
+        self::assertSame(1, $transport->epoch(), 'one reconnect');
+        self::assertFalse($fast->isClosed());
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+        $written = self::fastIngestMessages($transport);
+        self::assertSame(['1.0', '2.1'], array_slice($written, 0, 2));
+        self::assertContains('2.4', $written);
+        self::assertSame('3.2', $written[count($written) - 1]);
+    }
+
+    /**
+     * With `waitForReconnect: false`, a read fails at once while the client reconnects. A fatal -ERR in a stall then
+     * still does not end the add(): it sits out each wait instead of reading again at once, which lets the reconnect
+     * run, and returns with ackSequence 2 once the ping after the reconnect has its ack. The commit counts 3.
+     */
+    public function testWithWaitForReconnectOffAFatalErrInAStallWaitsOnUntilTheClientHasReconnected(): void
+    {
+        $batchId = '';
+        [$client, $transport] = $this->connectReconnecting(static function (int $op, int $seq) use (&$batchId): array {
+            return $op === 1 && $seq === 2 ? [self::STALE] : self::ackPingsAndCommit($op, $batchId);
+        }, ['waitForReconnect' => false]);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        $second = $fast->add('fi.events', 'm-2')->await();
+
+        self::assertSame(2, $second->ackSequence);
+        self::assertSame(1, $transport->epoch(), 'one reconnect');
+        self::assertFalse($fast->isClosed());
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+    }
+
+    /**
+     * A fatal -ERR in a stall whose reconnect gives up (two attempts, every dial refused): the add() fails with the
+     * server's error once the client is closed for good, and the publisher is closed. add(), commit() and close()
+     * then fail with "is closed: its connection closed while it waited for the server", that error as their previous,
+     * writing nothing.
+     */
+    public function testAReconnectThatGivesUpInAStallClosesThePublisher(): void
+    {
+        [$client, $transport] = $this->connectReconnecting(static function (int $op, int $seq, ReconnectingTransport $transport): array {
+            if ($op === 1 && $seq === 2) {
+                $transport->refuseDials();
+
+                return [self::STALE];
+            }
+
+            return $op === 0 ? [self::ack(0, 1)] : [];
+        }, ['maxReconnectAttempts' => 2]);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $fast->add('fi.events', 'm-1')->await();
+
+        $failure = null;
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the add() to fail');
+        } catch (ConnectionException $e) {
+            self::assertSame("Server sent error frame: 'Stale Connection'", $e->getMessage());
+            $failure = $e;
+        }
+
+        self::assertSame(ConnectionState::Closed, $client->state());
+        self::assertTrue($fast->isClosed());
+        $written = self::fastIngestMessages($transport);
+        self::assertSame(['1.0', '2.1'], $written);
+        foreach ([fn() => $fast->add('fi.events', 'm-3')->await(), fn() => $fast->commit('fi.events', 'm-3')->await(), fn() => $fast->close()->await()] as $call) {
+            try {
+                $call();
+                self::fail('expected the closed publisher to refuse');
+            } catch (JetStreamException $e) {
+                self::assertStringContainsString('is closed: its connection closed while it waited for the server', $e->getMessage());
+                self::assertSame($failure, $e->getPrevious());
+            }
+        }
+        self::assertSame($written, self::fastIngestMessages($transport));
+    }
+
+    /**
+     * With `waitForReconnect: false`, a fatal -ERR in a stall whose reconnect gives up (two attempts, every dial
+     * refused) while the add() sits out the wait segment: the ping at the end of the segment cannot be sent and is
+     * skipped, and the read after it finds the client closed for good, which closes the publisher with that read's
+     * error.
+     */
+    public function testAClientClosedForGoodWhileAStallSitsOutItsWaitClosesThePublisher(): void
+    {
+        [$client, $transport] = $this->connectReconnecting(static function (int $op, int $seq, ReconnectingTransport $transport): array {
+            if ($op === 1 && $seq === 2) {
+                $transport->refuseDials();
+
+                return [self::STALE];
+            }
+
+            return $op === 0 ? [self::ack(0, 1)] : [];
+        }, ['waitForReconnect' => false, 'maxReconnectAttempts' => 2]);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $fast->add('fi.events', 'm-1')->await();
+
+        $failure = null;
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the add() to fail');
+        } catch (ConnectionException $e) {
+            $failure = $e;
+        }
+
+        self::assertSame(ConnectionState::Closed, $client->state());
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1'], self::fastIngestMessages($transport), 'the ping was never written');
+        try {
+            $fast->add('fi.events', 'm-3')->await();
+            self::fail('expected the closed publisher to refuse');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('is closed: its connection closed while it waited for the server', $e->getMessage());
+            self::assertSame($failure, $e->getPrevious());
+        }
+    }
+
+    /**
+     * With `slowConsumerPolicy: Error` and `slowConsumerErrorsFailOperations: true`, another subscription's overflow
+     * read in a stall fails the stalled add() on the same open connection, as before #322: the SlowConsumerException
+     * is thrown and the batch stays open with the call's message in it, so the commit counts 3.
+     */
+    public function testAnOverflowThatTheOptionsMakeFailOperationsFailsAStalledAddWithItsMessageInTheBatch(): void
+    {
+        $batchId = '';
+        [$client, $server, $transport] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['op']) {
+                0 => [self::ack(0, 1)],
+                2 => [self::pubAck(3, $batchId, 3)],
+                default => [],
+            };
+        }, options: [
+            'maxPendingMessagesPerSubscription' => 1,
+            'slowConsumerPolicy' => SlowConsumerPolicy::Error,
+            'slowConsumerErrorsFailOperations' => true,
+        ]);
+        $queue = $client->subscribeQueue('backlog')->await();
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+        $transport->enqueueOnWriteContaining['.2.1.$FI'] = [sprintf("MSG backlog %1\$d 2\r\nb1\r\nMSG backlog %1\$d 2\r\nb2\r\n", $queue->sid)];
+
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the overflow to fail the add()');
+        } catch (SlowConsumerException $e) {
+            self::assertSame($queue->sid, $e->sid);
+        }
+
+        self::assertFalse($fast->isClosed());
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * A nonfatal -ERR (a permissions violation for the reply subject, which the server sends keeping the connection
+     * open) read in a stall goes to the error listener and does not end the add(): it returns with ackSequence 2 once
+     * the ping has its ack, with no reconnect, and the commit counts 3.
+     */
+    public function testANonfatalErrInAStallGoesToTheErrorListenerAndTheStallGoesOn(): void
+    {
+        $batchId = '';
+        $reported = [];
+        [$client, $transport] = $this->connectReconnecting(static function (int $op, int $seq) use (&$batchId): array {
+            return $op === 1 && $seq === 2 ? [self::REPLY_PERMISSION_VIOLATION] : self::ackPingsAndCommit($op, $batchId);
+        }, ['errorListener' => static function (\Throwable $e) use (&$reported): void {
+            $reported[] = $e->getMessage();
+        }]);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        $second = $fast->add('fi.events', 'm-2')->await();
+
+        self::assertSame(2, $second->ackSequence);
+        self::assertSame(["Server sent error frame: 'Permissions Violation for Publish with Reply of \"fi.reply\"'"], $reported);
+        self::assertSame(0, $transport->epoch(), 'no reconnect');
+        self::assertFalse($fast->isClosed());
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+        self::assertSame(['1.0', '2.1', '2.4', '3.2'], self::fastIngestMessages($transport));
+    }
+
+    /**
+     * Without a reconnect buffer (`reconnectBufferSize: 0`), a connection dropped in a stall, with dials refused for
+     * 0.3 s: the ping at 0.2 s cannot be sent while the client reconnects and is skipped, the next one goes out on the
+     * new connection and has its ack, and the add() returns with ackSequence 2. The commit counts 3.
+     */
+    public function testWithoutAReconnectBufferAStallSkipsThePingItCannotSendAndWaitsOn(): void
+    {
+        $batchId = '';
+        [$client, $transport] = $this->connectReconnecting(function (int $op, int $seq, ReconnectingTransport $transport) use (&$batchId): array {
+            if ($op === 1 && $seq === 2) {
+                $this->refuseDialsFor($transport, 0.3);
+                EventLoop::defer(static function () use ($transport): void {
+                    $transport->dropConnection();
+                });
+
+                return [];
+            }
+
+            return self::ackPingsAndCommit($op, $batchId);
+        }, ['reconnectBufferSize' => 0]);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        $second = $fast->add('fi.events', 'm-2')->await();
+
+        self::assertSame(2, $second->ackSequence);
+        self::assertSame(1, $transport->epoch(), 'one reconnect');
+        self::assertFalse($fast->isClosed());
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+        self::assertSame(['1.0', '2.1', '2.4', '3.2'], self::fastIngestMessages($transport), 'the skipped ping was never written');
+    }
+
+    /**
+     * A fatal -ERR in a stall whose reconnect outlasts the ack timeout (every dial refused): the add() ends at the ack
+     * timeout with a TimeoutException, and the publisher is closed; the next add() fails with "is closed: it timed out
+     * waiting for the server". In 2.39.0 the add() threw the -ERR after one wait and left the batch open.
+     */
+    public function testAReconnectThatOutlastsTheAckTimeoutEndsTheStalledAddWithATimeout(): void
+    {
+        [$client, $transport] = $this->connectReconnecting(static function (int $op, int $seq, ReconnectingTransport $transport): array {
+            if ($op === 1 && $seq === 2) {
+                $transport->refuseDials();
+
+                return [self::STALE];
+            }
+
+            return $op === 0 ? [self::ack(0, 1)] : [];
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $fast->add('fi.events', 'm-1')->await();
+
+        $start = hrtime(true);
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the add() to time out');
+        } catch (TimeoutException $e) {
+            self::assertStringContainsString('message 2 waited 600 ms for a flow ack; ack sequence 0', $e->getMessage());
+        }
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        self::assertGreaterThanOrEqual(0.59, $elapsed);
+        self::assertLessThan(1.5, $elapsed);
+        self::assertSame(ConnectionState::Connecting, $client->state(), 'still reconnecting');
+        self::assertTrue($fast->isClosed());
+        try {
+            $fast->add('fi.events', 'm-3')->await();
+            self::fail('expected the closed publisher to refuse');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('is closed: it timed out waiting for the server', $e->getMessage());
+            self::assertInstanceOf(TimeoutException::class, $e->getPrevious());
+        }
+    }
+
+    /**
+     * A commit whose ping cannot be sent (`reconnectBufferSize: 0`, the connection dropped while the commit waits for
+     * its PubAck, dials refused) fails with that error and closes the publisher, as a failed read there does: the
+     * PubAck may have been lost with the connection. A later close() fails with "is closed: a ping could not be sent
+     * while it waited for the server", that error as its previous, writing nothing.
+     */
+    public function testACommitWhosePingCannotBeSentClosesThePublisher(): void
+    {
+        [$client, $transport] = $this->connectReconnecting(static function (int $op, int $seq, ReconnectingTransport $transport): array {
+            if ($op === 2) {
+                $transport->refuseDials();
+                EventLoop::defer(static function () use ($transport): void {
+                    $transport->dropConnection();
+                });
+
+                return [];
+            }
+
+            return $op === 0 ? [self::ack(0, 10)] : [];
+        }, ['reconnectBufferSize' => 0]);
+        $fast = $client->jetStream()->fastPublisher(flow: 10, ackTimeoutMs: 600);
+        $fast->add('fi.events', 'm-1')->await();
+
+        $failure = null;
+        try {
+            $fast->commit('fi.events', 'm-2')->await();
+            self::fail('expected the commit to fail');
+        } catch (ConnectionException $e) {
+            self::assertSame('Connection is not open', $e->getMessage());
+            $failure = $e;
+        }
+
+        self::assertTrue($fast->isClosed());
+        try {
+            $fast->close()->await();
+            self::fail('expected the closed publisher to refuse');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('is closed: a ping could not be sent while it waited for the server', $e->getMessage());
+            self::assertSame($failure, $e->getPrevious());
+        }
+        self::assertSame(['1.0', '2.2'], self::fastIngestMessages($transport));
     }
 
     /**
@@ -1435,11 +2145,12 @@ final class FastPublisherTest extends TestCase
 
     /**
      * Gap mode `fail`: a gap notice for message 2 comes without its PubAck, and while the add() waits for the PubAck,
-     * the server ends the connection with a fatal -ERR at the ping (the client reconnects). The add() fails with the
-     * server's error and leaves the ending batch open: the next add() sends nothing, reads the PubAck the server sent
-     * after the ping, and throws the FastBatchException with count 1 and the gap notice as its previous.
+     * the server ends the connection with a fatal -ERR at the ping (the client reconnects). The wait goes on across
+     * the reconnect, reading on at once on the new connection: the same add() reads the PubAck the server sent after
+     * the ping and throws the FastBatchException with count 1 and the gap notice as its previous, well before the end
+     * of that wait segment, and the publisher is closed.
      */
-    public function testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckLeavesTheWaitToTheNextCall(): void
+    public function testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckWaitsOnAcrossTheReconnect(): void
     {
         $batchId = '';
         [$client, $server, $transport] = $this->connect(static function (array $m) use (&$batchId): array {
@@ -1450,30 +2161,26 @@ final class FastPublisherTest extends TestCase
                 default => [],
             };
         }, options: self::RECONNECTING);
-        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 1_500);
         $batchId = $fast->batchId();
         $fast->add('fi.events', 'm-1')->await();
         $transport->enqueueOnWriteContaining['.2.4.$FI'] = self::STALE_AND_RECONNECT;
 
+        $start = hrtime(true);
         try {
             $fast->add('fi.events', 'm-2')->await();
-            self::fail('expected the read to fail the add()');
-        } catch (ConnectionException $e) {
-            self::assertSame("Server sent error frame: 'Stale Connection'", $e->getMessage());
-        }
-        self::assertFalse($fast->isClosed());
-        self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations());
-
-        try {
-            $fast->add('fi.events', 'm-3')->await();
             self::fail('expected the batch to have ended');
         } catch (FastBatchException $e) {
             self::assertSame(1, $e->pubAck?->batchCount);
             self::assertInstanceOf(FastBatchException::class, $e->getPrevious());
             self::assertSame(3, $e->getPrevious()->batchSequence);
         }
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        // The ping goes out at 0.5 s; sitting out the segment after the reconnect would end the add() at 1 s.
+        self::assertLessThan(0.9, $elapsed, 'the PubAck is read on the new connection at once');
         self::assertTrue($fast->isClosed());
-        self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations(), 'the next add() sent nothing');
+        self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations());
     }
 
     /**
