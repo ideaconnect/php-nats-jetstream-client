@@ -130,7 +130,9 @@ final class InboxPrefixIntegrationTest extends TestCase
             },
             consumerOptions: ['deliver_policy' => 'all', 'ack_policy' => 'none'],
         )->await();
-        $this->pumpUntil(static fn(): bool => count($received) >= 2);
+        $this->pumpUntil(static function () use (&$received): bool {
+            return count($received) >= 2;
+        });
         $this->clientOrFail()->unsubscribe($sid)->await();
 
         self::assertSame([], $this->violations());
@@ -171,7 +173,9 @@ final class InboxPrefixIntegrationTest extends TestCase
             $watched[] = $entry->key . '=' . $entry->value;
         })->await();
         $kv->put('color', 'red')->await();
-        $this->pumpUntil(static fn(): bool => $watched !== []);
+        $this->pumpUntil(static function () use (&$watched): bool {
+            return $watched !== [];
+        });
         $this->clientOrFail()->unsubscribe($sid)->await();
 
         self::assertSame([], $this->violations());
