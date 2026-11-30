@@ -17,8 +17,8 @@ final class SubjectTest extends TestCase
      * s1 to s18 are the rows of nats-server's `TestIsSubsetMatch` (`server/sublist_test.go` at v2.14.10), in its
      * order: the filter is its `test`, the subject its `subject`. a1 to a15 pin what those rows leave open: a `>`
      * that needs one token, the token count, a filter as the subject, empty tokens and a `*` inside a token. e1 to e3
-     * are the server's answer for an empty token under a `>` of the filter, which it does not look at. k1 and k2: the
-     * tokens after a `*` of the filter are still compared.
+     * are the server's answer for an empty token under a `>` of the filter, which it does not look at. k1: the tokens
+     * after a `*` of the filter are still compared; k2 is the positive row beside it.
      *
      * @return iterable<string, array{string, string, bool}>
      */

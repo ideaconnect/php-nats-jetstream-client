@@ -1650,7 +1650,7 @@ $client->disconnect()->await();
 consumer configuration into the created instance, for example a deliver policy; a recreate before the
 first delivery re-applies that same initial policy, so a `new` or `last_per_subject` consumer never
 replays the whole stream. `onConsumerCreated` is invoked once with the INITIAL instance's
-`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (via the raw payload)
+`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (with `numPending()`)
 to tell that it started with nothing pending:
 
 ```php
@@ -1661,7 +1661,7 @@ $sid = $js->subscribeOrderedConsumer(
 	idleHeartbeatNs: 5_000_000_000,
 	consumerOverrides: ['deliver_policy' => 'last_per_subject'],
 	onConsumerCreated: static function (ConsumerInfo $info): void {
-		echo 'initial instance ' . $info->name . ', pending: ' . ($info->raw['num_pending'] ?? 0) . PHP_EOL;
+		echo 'initial instance ' . $info->name . ', pending: ' . $info->numPending() . PHP_EOL;
 	},
 )->await();
 ```
