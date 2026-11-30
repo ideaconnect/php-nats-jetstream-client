@@ -3083,6 +3083,90 @@ final class FeatureContext implements Context
      */
     public function thatUserPullsFromAConsumerWithAMessageWaiting(): void
     {
+        $stream = $this->aStreamWithAConsumerAndAMessageWaiting();
+
+        $this->refusedCall(fn(): mixed => $this->client('limited')->jetStream()->fetchBatch($stream, 'worker', 1, 5_000)->await());
+    }
+
+    /**
+     * Creates a stream with a durable pull consumer and one message as "local-user", and runs a pull consumer on it as
+     * "limited-user", who may not publish to "$JS.API.CONSUMER.MSG.NEXT.>": an infinite run, as a worker's, with a 5 s
+     * expiry (#260). A stop() 4 s in ends a run that the refusal did not end, so that the step fails rather than hangs.
+     *
+     * @When that user runs a pull consumer on a consumer with a message waiting
+     */
+    public function thatUserRunsAPullConsumerOnAConsumerWithAMessageWaiting(): void
+    {
+        $stream = $this->aStreamWithAConsumerAndAMessageWaiting();
+        $iterator = $this->client('limited')->jetStream()->pullConsumer($stream, 'worker')->setBatching(1)->setExpiresMs(5_000);
+
+        $this->refusedCall(static function () use ($iterator): mixed {
+            $stopper = async(static function () use ($iterator): void {
+                delay(4);
+                $iterator->stop();
+            });
+            try {
+                return $iterator->handle(static function (NatsMessage $message): void {
+                    throw new RuntimeException('The refused run delivered "' . $message->payload . '".');
+                })->await();
+            } finally {
+                $stopper->ignore();
+                $iterator->stop();
+            }
+        });
+    }
+
+    /**
+     * Creates a stream with Direct Get allowed and two messages as "local-user", and reads them with one batched
+     * Direct Get as "limited-user", who may not publish to "$JS.API.DIRECT.GET.>", with a 5 s expiry (#260).
+     *
+     * @When that user reads a batch of a stream's messages by Direct Get
+     */
+    public function thatUserReadsABatchOfAStreamsMessagesByDirectGet(): void
+    {
+        $stream = 'PERMISSIONS_' . bin2hex(random_bytes(4));
+        $this->state->stream = $stream;
+        $owner = $this->client('auth')->jetStream();
+        $owner->createStream($stream, [strtolower($stream) . '.>'], ['allow_direct' => true])->await();
+        // Deleted after the scenario, whichever of its steps fails.
+        $this->userPassStreams[] = $stream;
+        $owner->publish(strtolower($stream) . '.one', 'one')->await();
+        $owner->publish(strtolower($stream) . '.two', 'two')->await();
+
+        $this->refusedCall(fn(): mixed => $this->client('limited')->jetStream()->directGetBatch($stream, ['batch' => 2, 'seq' => 1], 5_000)->await());
+    }
+
+    /**
+     * @Then it should fail at once with a permission violation for the Direct Get subject
+     */
+    public function itShouldFailAtOnceWithAPermissionViolationForTheDirectGetSubject(): void
+    {
+        $stream = $this->requireValue($this->state->stream, 'stream');
+        $this->itShouldFailAtOnceWithAPermissionViolationFor('$JS.API.DIRECT.GET.' . $stream);
+    }
+
+    /**
+     * The refusal was the user's: "local-user" reads the same batch.
+     *
+     * @Then a user who may read by Direct Get should get the batch
+     */
+    public function aUserWhoMayReadByDirectGetShouldGetTheBatch(): void
+    {
+        $stream = $this->requireValue($this->state->stream, 'stream');
+        $messages = $this->client('auth')->jetStream()->directGetBatch($stream, ['batch' => 2, 'seq' => 1], 2_000)->await();
+        $payloads = array_map(static fn(NatsMessage $message): string => $message->payload, $messages);
+
+        if ($payloads !== ['one', 'two']) {
+            throw new RuntimeException('Expected the batch "one", "two", got ' . json_encode($payloads) . '.');
+        }
+    }
+
+    /**
+     * A stream with a durable pull consumer "worker" and one message, "waiting", created as "local-user", and deleted
+     * after the scenario.
+     */
+    private function aStreamWithAConsumerAndAMessageWaiting(): string
+    {
         $stream = 'PERMISSIONS_' . bin2hex(random_bytes(4));
         $this->state->stream = $stream;
         $owner = $this->client('auth')->jetStream();
@@ -3092,7 +3176,7 @@ final class FeatureContext implements Context
         $owner->createConsumer($stream, 'worker')->await();
         $owner->publish(strtolower($stream) . '.waiting', 'waiting')->await();
 
-        $this->refusedCall(fn(): mixed => $this->client('limited')->jetStream()->fetchBatch($stream, 'worker', 1, 5_000)->await());
+        return $stream;
     }
 
     /**

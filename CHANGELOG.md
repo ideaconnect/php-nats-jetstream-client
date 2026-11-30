@@ -20,6 +20,15 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Testing & CI
+
+- `[docs]` Two new guard tests in `RefusedDirectGetBatchTest` cover a `LogicalAndAllSubExprNegation` mutant of the
+  publish-wait check in `JetStreamContext::directGetBatch()` that Infection's local run found escaping (#320,
+  review of #310): it passed the whole unit suite, since no test staged a batch whose end-of-batch marker and a
+  refusal of the subject arrive in the same chunk while the call's own PUB write is still held, or a stall while
+  that write is held and nothing answers at all. Both pass on 2.38.0's code as well (before #310): they are guards,
+  not regression tests.
+
 ### Documentation
 
 - `[docs]` Two corrections to the docs 2.38.0 shipped with its readers, and one example that uses them (#318).
@@ -28,6 +37,140 @@ of the next release that names the release and the entry it corrects.
   - `TESTS.md` and the comment on `SubjectTest`'s rows said that k1 and k2 pin that the tokens after a `*` of the
     filter are still compared: only k1 does (`*.bar` does not take `foo.baz`); k2 is the positive row beside it.
   - The README's `onConsumerCreated` example reads `$info->numPending()` instead of the raw payload.
+
+## [2.39.1] - 2026-11-30
+
+### Upgrade notes
+
+- Every inbox JetStream subscribes to starts with `NatsOptions::inboxPrefix` now (#283). With the default prefix,
+  `_INBOX`, no subject changes. A connection with a custom `inboxPrefix` whose subscribe grants or account exports
+  reach the JetStream inboxes by their old names (`_INBOX.JS.*`, `_INBOX.KV.*`) has to grant or export `<prefix>.>`
+  instead. `<prefix>.*.*` is not enough: it covers the request inbox, `<prefix>.<id>.*`, but not
+  `<prefix>.JS.FETCH.<id>` or `<prefix>.JS.PULL.<id>.*`. Until the grant covers them, `request()` works,
+  `fetchBatch()`, `fetchNext()` and `directGetBatch()` throw a `ConnectionException` at once and
+  `pullConsumer()->handle()` a `JetStreamException`, each naming the subject; `keys()` and `history()` throw a
+  `JetStreamException` "... stalled: no progress" once their progress timeout is over; and a `watch()`, an ordered
+  consumer or a push subscription without a `deliverSubject` receives nothing, the violation ("Permissions Violation
+  for Subscription to ...") reaching the error listener only.
+
+### Fixed
+
+- `[bugfix]` JetStream's reply and delivery inboxes follow `NatsOptions::inboxPrefix`, as the request inbox always
+  did (#283): `<inboxPrefix>.JS.FETCH.<id>` for `fetchBatch()` and `fetchNext()`, `<inboxPrefix>.JS.PULL.<id>.*` for
+  `pullConsumer()->handle()`, `<inboxPrefix>.JS.DGET.<id>` for `directGetBatch()` and `directGetLastForSubjects()`,
+  `<inboxPrefix>.JS.PUSH.<id>` for `subscribePushConsumer()` and `subscribeEphemeralPushConsumer()` without a
+  `deliverSubject`, `<inboxPrefix>.JS.ORD.<id>` for `subscribeOrderedConsumer()` (its first subscription and every
+  recreate) and the `watch()` of KeyValue and Object Store, `<inboxPrefix>.KV.KEYS.<id>` for `keys()` and
+  `<inboxPrefix>.KV.HIST.<id>` for `history()`. Each of them started with a fixed `_INBOX.` literal, so a user who
+  may subscribe only under its own prefix (`permissions: { subscribe: { allow: ["acc.>"] } }`, `inboxPrefix: 'acc'`)
+  could not fetch, pull, read a Direct Get batch, list keys, read a key's history, or receive anything on a watch, an
+  ordered consumer or a push subscription, and an account import had to export four `_INBOX.*` prefixes that every
+  client of the library shares, which handed the exporting account's own deliveries to the importing account as well.
+  One grant of `<prefix>.>`, or one stream export of `<prefix>.>` per importing account, now covers them all. The
+  pull consumer's permission error names the wildcard in use, `"<inboxPrefix>.JS.PULL.>"`, in place of
+  `"_INBOX.JS.PULL.>" (or the configured inbox prefix)`. Strictly a `[bc-break]` for a setup with a custom prefix
+  whose grants or exports name the old subjects (see the upgrade note), flagged `[bugfix]` per the note above: the
+  option failed at the one job it is set for. The README's option table, Request/Reply (what to grant) and "Account
+  imports" (one prefix export in place of the four) say so.
+
+### Testing & CI
+
+- `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
+  (#306): a guard that `serverAddressKey()` keeps the `:` between the host and the port, so two different
+  `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
+  entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
+- `[docs]` New `JetStreamInboxPrefixTest` (#283): over the scripted JetStream servers, each of the nine places that
+  makes a JetStream inbox (fetch, pull consumer, Direct Get batch, durable and ephemeral push, ordered consumer and its
+  recreate, KV watch, `keys()`, `history()`), with the prefix `acc` and with the default, asserting the whole subject
+  by pattern, the subscription the client writes and, for a push delivery, the `deliver_subject` of the consumer it
+  creates. Each of them fails with `acc` when its own site is left on the `_INBOX.` literal.
+  `PullPipelineTest::testPermissionRejectedPullInboxFailsFastInsteadOfSpinning` runs with both prefixes and pins the
+  new wording. New live `InboxPrefixIntegrationTest`, over the new user `prefixed-user` of `build/nats/userpass.conf`,
+  who may subscribe under `acc.>` only: the seven calls that failed for such a user, each of which fails without this
+  change.
+
+## [2.39.0] - 2026-11-30
+
+### Added
+
+- `[feature]` Fast-ingest batch publish (ADR-50, NATS server 2.14+, #12): `JetStreamContext::fastPublisher(flow: 100,
+  maxOutstandingAcks: 2, continueOnGap: false, ackTimeoutMs: null, onError: null)` returns a `FastPublisher`, an
+  opt-in, flow-controlled, non-atomic batch publisher for a stream created with `allow_batched`. `add()` publishes a
+  message at once and returns a `FastPubAck` (`batchSequence`, `ackSequence`); the first one waits for the server to
+  start the batch, later ones wait only when `maxOutstandingAcks` (1 to 3) flow acks are outstanding, at the flow the
+  server's latest ack sets, pinging the batch every third of the ack timeout. `commit()` stores a last message and
+  returns the batch's `PubAck` (`batchId`, `batchCount`: the commit's batch sequence); `close()` ends the batch
+  without one (EOB). The batch's state travels in the reply subject `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`, on a
+  control inbox of its own (`<inboxPrefix>.<batch id>.>`), released when the batch ends. In gap mode `fail` (the
+  default) a lost message or a failed `Nats-Expected-*` check ends the batch with every earlier message stored in
+  order, and the next call throws the new `FastBatchException` carrying the PubAck it ended with; in gap mode `ok`
+  such notices go to `onError` as `FastBatchException`s and the batch goes on. In both modes `onError` also receives
+  a 503 answering an appended message, a control reply that is not JSON and one of an unknown type, none of which
+  ends the batch. A first message or a commit that cannot be sent, or whose wait meets a failed read, closes the
+  publisher; an appended message that cannot be sent uses no batch sequence and leaves the batch open, as does a
+  failed read in a stalled `add()`. A stream without `allow_batched` fails the first `add()` with err_code 10205, a
+  server older than 2.14 (which stores the message as a plain publish) with an
+  `UnsupportedFeatureException`; the INFO version is never checked. The behaviour follows the Synadia Orbit Go
+  `jetstreamext.FastPublisher` (v0.4.0) and ADR-50 at revision 11; `maxOutstandingAcks` above 3 is refused, as ADR-50
+  requires. `publish()`, `batch()` and the Object Store uploads are unchanged.
+- `[feature]` `allow_batched` is a version-gated stream config field (2.14): `FeatureSupport::requiredVersion()`
+  reports it, and `createStream()`/`addStream()`/`updateStream()`/`createOrUpdateStream()` with it fail with an
+  `UnsupportedFeatureException` against an older server, as for the other gated fields (#266).
+
+## [2.38.1] - 2026-11-30
+
+### Upgrade notes
+
+- A pull consumer run (`PullConsumerIterator::handle()`) whose pulls the server refuses for lack of permission now
+  fails with `PermissionViolationException`, where a finite run returned its count (0) at its pull's expiry and an
+  infinite run went on pulling for ever. Code that awaits `handle()` of a user who may not pull now gets that
+  exception, a `NatsException` and not a `JetStreamException`; `onError` is not called for it.
+- A refused `directGetBatch()`, and so a refused `KeyValueBucket::getAll()` or `ObjectStoreBucket::list()`, which
+  send the batched Direct Get to every server since 2.37.0 (#272), throws `PermissionViolationException` at once,
+  where it threw the `JetStreamException` of a stalled batch after its expiry plus a second. Code that catches
+  `JetStreamException` around them no longer sees the refusal there: catch `PermissionViolationException`, or
+  `NatsException`, as well.
+
+### Fixed
+
+- `[bugfix]` A pull consumer run and a batched Direct Get whose publish the server refuses for lack of permission end
+  at once (#260), as `fetchBatch()` has since 2.36.1 and a refused `request()` since 2.30.0. nats-server answers a
+  pull to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, or a Direct Get to `$JS.API.DIRECT.GET.<stream>`, by a user
+  who may not publish there with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection
+  open, and no reply ever comes. Both publish with an inbox of their own, so the refusal of requests did not reach
+  them. Measured on `main` at 2.36.1 against nats-server 2.12.15 and 2.14.10 (the same on both): a pull consumer run of
+  one iteration with a 1 s expiry returned 0 after 2.003 s, `onError` not called; an infinite run at depth 1, stopped
+  6 s in, had delivered nothing, `onError` never called, while the error listener heard 3 `-ERR`s (6 at depth 2), one
+  refused pull per depth slot every expiry plus a second; `directGetBatch()` with a 1 s expiry stalled after 2.002 s,
+  and `KeyValueBucket::getAll()` and `ObjectStoreBucket::list()` after 6 s, where `get()` and `info()` of the same user
+  failed at once. Since 2.37.0, which sends their batch to every server (#272), `getAll()` and `list()` stalled for
+  those 6 s on a server before 2.11 as well, where up to 2.36.7 their per-key Direct Get, a request, failed at once.
+
+  The pull consumer engine now watches its pull subject, prefix included, from before its first pull to its end, and a
+  refusal read by whichever fiber's read goes into the latch a rejection of the run's inbox goes into (#206), so it
+  ends the run at the same checks: the pump read and the idle backoff end at once, the guard of each pull's
+  publication refuses the next pull and any retry, and the run hands its handler what the pulls hold (#197) before
+  `handle()` throws a `PermissionViolationException` naming the pull subject, in a finite run and an infinite one
+  alike. `onError` is not called, a `stop()` keeps its precedence, and a handler that throws still ends the run with
+  its own exception. Unlike a fetch, a run is refused also when its pulls have received messages: its next pull goes to
+  the same subject from the same connection, and the permissions are the user's.
+
+  `directGetBatch()` watches its request's subject from the subscribe of its inbox to its end, and a call that has
+  received no reply fails as soon as the `-ERR` is read, with a `PermissionViolationException` naming the subject;
+  `getAll()` and `list()`, which read through it, fail the same way on every server and take neither of their
+  fallbacks to the per-key reads, which catch only the `UnsupportedFeatureException` of a server without batched
+  Direct Get and the 503 of a stream without Direct Get. As for a fetch, what another fiber's read queued for the inbox
+  ahead of the `-ERR` is delivered first, and an end-of-batch marker or an error status there decides as without the
+  refusal; a call waiting for its own `PUB` to complete stops waiting, and a refused call does not wait for its `UNSUB`
+  to complete. A call that has received a reply is not refused: it published once and the reply shows that its publish
+  got through, so the `-ERR` answered another publish, and the call goes on to its end-of-batch marker or its stall
+  (#258). The error listener still hears every `-ERR`. After the fix, on the same servers, each of those calls failed
+  in 0.001 s or less, and `admin`'s were unchanged.
+
+  The limits are #264's: the `-ERR` is matched by subject, so a refused plain publish to the subject, or an `-ERR` left
+  unread from an earlier refused publish, refuses a run, or a call that has received no reply, too (#258); and an
+  `-ERR` for a subject the account maps to another one (#259), which names the mapped subject, refuses nothing: the run
+  goes on pulling, and the batch stalls, as before.
 
 ## [2.38.0] - 2026-11-30
 

@@ -796,7 +796,7 @@ final class KeyValueBucket
         $progressTimeoutSeconds ??= self::KEYS_TIMEOUT_S;
 
         return async(function () use ($progressTimeoutSeconds): array {
-            $deliver = Inbox::generate('_INBOX.KV.KEYS');
+            $deliver = Inbox::generate($this->client->options()->inboxPrefix . '.KV.KEYS');
             $consumer = $this->jetStream->createEphemeralPushConsumer(
                 $this->streamName(),
                 $deliver,
@@ -920,7 +920,7 @@ final class KeyValueBucket
         return async(function () use ($key, $progressTimeoutSeconds): array {
             $this->assertValidKey($key);
 
-            $deliver = Inbox::generate('_INBOX.KV.HIST');
+            $deliver = Inbox::generate($this->client->options()->inboxPrefix . '.KV.HIST');
             $consumer = $this->jetStream->createEphemeralPushConsumer(
                 $this->streamName(),
                 $deliver,
