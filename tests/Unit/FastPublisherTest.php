@@ -1795,8 +1795,9 @@ final class FastPublisherTest extends TestCase
     /**
      * Gap mode `fail`: a gap notice for message 2 comes without its PubAck, and while the add() waits for the PubAck,
      * the server ends the connection with a fatal -ERR at the ping (the client reconnects). The wait goes on across
-     * the reconnect: the same add() reads the PubAck the server sent after the ping and throws the FastBatchException
-     * with count 1 and the gap notice as its previous, and the publisher is closed.
+     * the reconnect, reading on at once on the new connection: the same add() reads the PubAck the server sent after
+     * the ping and throws the FastBatchException with count 1 and the gap notice as its previous, well before the end
+     * of that wait segment, and the publisher is closed.
      */
     public function testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckWaitsOnAcrossTheReconnect(): void
     {
@@ -1809,11 +1810,12 @@ final class FastPublisherTest extends TestCase
                 default => [],
             };
         }, options: self::RECONNECTING);
-        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 1_500);
         $batchId = $fast->batchId();
         $fast->add('fi.events', 'm-1')->await();
         $transport->enqueueOnWriteContaining['.2.4.$FI'] = self::STALE_AND_RECONNECT;
 
+        $start = hrtime(true);
         try {
             $fast->add('fi.events', 'm-2')->await();
             self::fail('expected the batch to have ended');
@@ -1822,6 +1824,10 @@ final class FastPublisherTest extends TestCase
             self::assertInstanceOf(FastBatchException::class, $e->getPrevious());
             self::assertSame(3, $e->getPrevious()->batchSequence);
         }
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        // The ping goes out at 0.5 s; sitting out the segment after the reconnect would end the add() at 1 s.
+        self::assertLessThan(0.9, $elapsed, 'the PubAck is read on the new connection at once');
         self::assertTrue($fast->isClosed());
         self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations());
     }
