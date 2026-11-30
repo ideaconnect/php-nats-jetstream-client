@@ -1891,8 +1891,10 @@ needed):
   `StoredMessage` with `subject`, `sequence`, `time` (the server's RFC 3339 store time, as sent),
   `payload` and `rawHeaders` (the stored headers), so a subject is walked by asking again from
   `sequence + 1`. When nothing is stored there at or after the start, the call fails with a
-  `JetStreamException` with code 404 (err_code 10037, "no message found"). An empty subject and a negative
-  start sequence are refused before anything is sent.
+  `JetStreamException` with code 404 (err_code 10037, "no message found"). A stream that does not exist
+  fails with code 404 too, with err_code 10059 ("stream not found"), so the walk below ends on err_code
+  10037 only and rethrows everything else. An empty subject and a negative start sequence are refused
+  before anything is sent.
 
 ```php
 <?php
@@ -1920,7 +1922,7 @@ echo $message->payload . PHP_EOL;
 $last = $js->getLastMessageForSubject('EVENTS', 'events.order')->await();
 echo $last->payload . PHP_EOL; // {"id":3}
 
-// Walk a subject: every answer carries its stream sequence, and a 404 ends the walk.
+// Walk a subject: every answer carries its stream sequence, and "no message found" ends the walk.
 $next = 0;
 try {
     while (true) {
@@ -1929,7 +1931,7 @@ try {
         $next = $stored->sequence + 1;
     }
 } catch (JetStreamException $e) {
-    if ($e->getCode() !== 404) {
+    if ($e->getErrCode() !== 10037) { // 10037 is "no message found": the end of the walk
         throw $e;
     }
 }
@@ -2919,9 +2921,10 @@ composer fixture:jwt:check
 composer fixture:jwt
 composer fix
 composer infection
+INFECTION_DIFF_BASE=origin/main composer infection
 ```
 
-`composer infection` runs [Infection](https://infection.github.io/) mutation testing against the `unit` testsuite (no Docker; needs a coverage driver - Xdebug or PCOV). It is a quality gate on top of line coverage: it makes small changes ("mutants") to `src/` and fails if the tests don't catch them. The suite scores ~94% Covered MSI and CI enforces a strict 90% floor via the dedicated `mutation` job. The strictness is overridable for local exploration, e.g. `INFECTION_MIN_MSI=0 composer infection -- --show-mutations`, and `INFECTION_DIFF_BASE=origin/main composer infection` mutates only your changed lines.
+`composer infection` runs [Infection](https://infection.github.io/) mutation testing against the `unit` testsuite (no Docker; needs a coverage driver - Xdebug or PCOV). It is a quality gate on top of line coverage: it makes small changes ("mutants") to `src/` and fails if the tests don't catch them. The suite scores ~94% Covered MSI and CI enforces a strict 90% floor via the dedicated `mutation` job. That job runs on `main` after a merge (and on a manual `workflow_dispatch` run of the CI workflow), not on pull requests: the full run takes well over an hour. The nightly workflow re-scores the whole tree every day. So before you push a change to `src/`, run Infection on your changed lines: `INFECTION_DIFF_BASE=origin/main composer infection` mutates only the lines changed against `origin/main` (`--git-diff-lines`) and fails below the same 90% floor. The strictness is overridable for local exploration, e.g. `INFECTION_MIN_MSI=0 composer infection -- --show-mutations`.
 
 Infection requires **PHP 8.3+** and is intentionally **not** in `require-dev` (so the library stays installable on PHP 8.2). The CI `mutation` job installs it on the fly; to run mutation testing locally, add it first: `composer require --dev infection/infection:^0.33`.
 
@@ -3062,7 +3065,7 @@ Many thanks for all the contributions:
 - Integration tests also cover local token auth, username/password auth, TLS handshake-first auth including strict peer-validation, hostname mismatch, and missing-client-cert failures, resolver-backed JWT auth, and standalone NKey auth.
 - Static analysis runs with PHPStan level 8.
 - Combined unit + integration line coverage is ~99.4%, enforced at a 97% floor in CI (the build fails below it).
-- Mutation testing (Infection) scores ~94% Covered MSI, enforced at a 90% floor in CI.
+- Mutation testing (Infection) scores ~94% Covered MSI, enforced at a 90% floor in CI on `main` after each merge and nightly; a pull request's changed lines are checked locally before the push (`INFECTION_DIFF_BASE=origin/main composer infection`).
 - The suite is catalogued file by file, one line per test, in [TESTS.md](TESTS.md).
 
 ## License

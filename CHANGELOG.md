@@ -58,6 +58,60 @@ of the next release that names the release and the entry it corrects.
   `tlsHandshakeFirst` and `wss://` connections still seed from their initial INFO. A custom transport that does not
   implement `TlsAwareTransportInterface` is taken for TLS after INFO whenever the upgrade runs.
 
+## [2.36.3] - 2026-11-30
+
+### Security
+
+- **A subject with a vertical tab, a form feed or a lone carriage return reached the wrong subscription or
+  dropped the connection (#278).** All versions before this one split every `MSG` and `HMSG` line on any
+  whitespace byte, while nats-server accepts these three bytes inside a subject or reply subject from any
+  non-pedantic publisher (the default of nats.go and the nats CLI) and delivers them to matching
+  subscriptions. A wildcard subscriber was handed `MSG feed.a\v2 1 2` as subject `feed.a`, sid 2 and reply
+  subject `1`: the message ran the handler of whichever subscription had sid 2, under a subject it never
+  subscribed to, and `respond()` answered to `1`. When the shifted token was not a number, the line failed
+  with a `ProtocolException` and the client dropped the connection and reconnected, losing what was in
+  flight. Anyone allowed to publish into a subject space that a PHP service subscribes to with a wildcard
+  could do either, by mistake or on purpose. Fixed: the arguments are split on space and tab only, as ADR-6
+  revision 2 asks. **Upgrading is recommended for anyone whose wildcard subscriptions take messages from
+  publishers they do not control.** See the Fixed entry below.
+
+### Upgrade notes
+
+- A wildcard subscription now receives a subject that holds a vertical tab, a form feed or a lone carriage
+  return whole, as it already received every other control byte. A line that used one of these bytes as a
+  separator is a protocol error now; nats-server sends none.
+- What the client publishes and subscribes to is checked as before: a subject with any whitespace byte is
+  refused. A handler that receives a reply subject holding one of these bytes therefore cannot answer it:
+  `respond()` fails with "Subject must not contain whitespace", as it does for any reply subject the client
+  refuses.
+
+### Fixed
+
+- `[bugfix]` `MSG` and `HMSG` arguments are split on runs of space and tab only (#278), as ADR-6 revision 2
+  asks of a client: "When parsing `MSG` and `HMSG`, clients should split arguments on space and tab only,
+  because a subject can contain other characters that some parsers treat as whitespace, such as form feed or
+  vertical tab." `ProtocolParser` split them on `preg_split('/\s+/')` since 1.0.0, which also takes a vertical
+  tab, a form feed, CR and LF; nats-server 2.10 to 2.15 deliver 253 of the 256 byte values inside a subject
+  token, all but space, tab and LF. Measured against those five releases with a raw non-pedantic publisher:
+  `MSG feed.a\v2 1 2` and its `HMSG` and lone-CR twins ran the handler of sid 2 with reply subject `1`, and
+  `MSG feed.a\fb 1 2`, its `HMSG` twin and a reply subject holding `\v` or `\f` failed the line, dropped the
+  connection and reconnected. Each now reaches the subscription it matches, with its subject and reply
+  subject whole. The split stays one `preg_split()` (#163), and measured no slower.
+
+### Testing & CI
+
+- `[docs]` CI's Mutation job (about 84 minutes) runs on `main` after a merge and on `workflow_dispatch`, not on pull
+  requests; `push` starts CI on `main` only, and a newer commit of a pull request cancels its older run (#308).
+  Before pushing, run Infection on your changed lines: `INFECTION_DIFF_BASE=origin/main composer infection`.
+
+### Documentation
+
+- `[docs]` 2.36.0's "Stream Message Get" README snippet and `examples/stream-message-get.php` ended their walk on
+  any 404, so a stream that does not exist (err_code 10059, "stream not found") looked like the end of the
+  subject (err_code 10037, "no message found"). Both now check `getErrCode() !== 10037` and rethrow every other
+  error, a missing stream included. `testGetNextMessageForSubjectWalksASubjectLive` gained a live assertion that a
+  stream that does not exist still fails with code 404 and err_code 10059 (#302).
+
 ## [2.36.2] - 2026-11-29
 
 ### Changed
