@@ -12,6 +12,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\DecodesApiErrors;
 use IDCT\NATS\JetStream\JetStreamApi;
@@ -469,6 +470,10 @@ final class KeyValueBucket
      * operation `DEL`/`PURGE` and a null value - inspect `$entry->operation` to tell a live value from
      * a tombstone. (`getAll()`, by contrast, omits deleted keys entirely.)
      *
+     * A bucket whose stream does not exist (never created, or deleted since this handle was made) is
+     * not a missing key: the read fails with a {@see JetStreamException} with code 404 and err_code
+     * {@see ApiErrCode::STREAM_NOT_FOUND} (#303).
+     *
      * @return Future<KeyValueEntry|null>
      */
     public function get(string $key): Future
@@ -508,7 +513,8 @@ final class KeyValueBucket
     /**
      * Loads a specific historical revision (stream sequence) of a key. Returns null when no message
      * exists at that sequence, or when the message at that sequence belongs to a different key.
-     * Mirrors nats.go / nats.java `KeyValue.GetRevision` (#33).
+     * Mirrors nats.go / nats.java `KeyValue.GetRevision` (#33). A bucket whose stream does not exist
+     * fails as {@see get()} does.
      *
      * @return Future<KeyValueEntry|null>
      */
@@ -523,7 +529,7 @@ final class KeyValueBucket
             try {
                 $message = $this->jetStream->getStreamMessage($this->streamName(), $revision)->await();
             } catch (JetStreamException $e) {
-                if ($e->getCode() === 404) {
+                if ($e->getCode() === 404 && $e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
                     return null;
                 }
 
@@ -570,7 +576,8 @@ final class KeyValueBucket
 
     /**
      * Leader STREAM.MSG.GET fallback for get() when Direct Get is unavailable (allow_direct disabled
-     * or a server without Direct Get support). Returns null when the key does not exist.
+     * or a server without Direct Get support). Returns null when the key does not exist; the 404 of
+     * a stream that does not exist (err_code 10059) is thrown.
      */
     private function getViaStreamMessage(string $key): ?KeyValueEntry
     {
@@ -579,7 +586,7 @@ final class KeyValueBucket
         $data = $this->decodeReply(JetStreamRequest::plain($this->client, $subject, $payload)->payload);
 
         $error = is_array($data['error'] ?? null) ? $data['error'] : null;
-        if ($error !== null && (int) ($error['code'] ?? 0) === 404) {
+        if ($error !== null && (int) ($error['code'] ?? 0) === 404 && ApiErrCode::fromEnvelope($error) !== ApiErrCode::STREAM_NOT_FOUND) {
             return null;
         }
         $this->throwIfApiError($data);
@@ -1017,20 +1024,21 @@ final class KeyValueBucket
             }
 
             // Fast path (#110): one batched multi_last Direct Get (ADR-31) returns the latest record of
-            // every key in a single request/reply, instead of one Direct Get round-trip per key. Gated
-            // on server support (batched Direct Get needs NATS 2.11+); older servers take the per-subject
-            // fan-out below. The returned data, tombstone filtering, and 404/missing handling are identical.
-            if ($this->jetStream->supportsBatchedDirectGet()) {
-                try {
-                    return $this->getAllBatched(array_keys($subjects));
-                } catch (JetStreamException $e) {
-                    if ($e->getCode() !== 503) {
-                        throw $e;
-                    }
-                    // The STREAM (not the server) lacks Direct Get - allow_direct disabled / legacy
-                    // interop bucket: the server-version gate above cannot see that. Fall through to
-                    // the per-subject fan-out, whose lookups fall back to the leader STREAM.MSG.GET.
+            // every key in a single request/reply, instead of one Direct Get round-trip per key. It is always
+            // tried (#272): the reply, not the connected server's version, shows whether the server that
+            // answers serves batched Direct Get (ADR-44). The returned data, tombstone filtering, and
+            // 404/missing handling of both paths are identical.
+            try {
+                return $this->getAllBatched(array_keys($subjects));
+            } catch (UnsupportedFeatureException) {
+                // The reply shows the server does not serve batched Direct Get (before 2.11). Fall through to
+                // the per-subject fan-out, which every server with Direct Get answers.
+            } catch (JetStreamException $e) {
+                if ($e->getCode() !== 503) {
+                    throw $e;
                 }
+                // The STREAM lacks Direct Get - allow_direct disabled / legacy interop bucket. Fall through
+                // to the per-subject fan-out, whose lookups fall back to the leader STREAM.MSG.GET.
             }
 
             // Look up the latest record per key CONCURRENTLY via the Direct Get API (last_by_subj).
@@ -1095,7 +1103,8 @@ final class KeyValueBucket
      * (ADR-31) instead of a per-subject fan-out. Produces the identical `key => value` map: the same
      * candidate subjects are considered (non-key subjects skipped), DEL/PURGE tombstones are filtered
      * by the KV-Operation header, and subjects with no stored record are simply absent from the batch
-     * reply (mirroring the fan-out's 404-skip). Only reached when {@see JetStreamContext::supportsBatchedDirectGet()}.
+     * reply (mirroring the fan-out's 404-skip). Tried first by getAll(), which takes the fan-out when this
+     * throws the {@see \IDCT\NATS\Exception\UnsupportedFeatureException} of a server without batched Direct Get.
      *
      * @param list<int|string> $subjectNames STREAM.INFO subject-map keys (`$KV.<bucket>.<key>`).
      * @return array<string,string>

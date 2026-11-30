@@ -9,6 +9,7 @@ use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Amp\TimeoutCancellation;
 use IDCT\NATS\Auth\NkeySeedSigner;
+use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\Enum\SlowConsumerPolicy;
 use IDCT\NATS\Connection\NatsOptions;
@@ -2169,6 +2170,83 @@ final class NatsClientIntegrationTest extends TestCase
     }
 
     /**
+     * #278 against a live server, the issue's reproduction kept as a regression test: a raw
+     * non-pedantic publisher (as nats.go and the nats CLI connect by default) puts a vertical tab, a
+     * form feed or a lone carriage return into a subject, a vertical tab into a reply subject and into
+     * an HPUB's subject, and the server delivers each byte inside its token. The client's own
+     * publish() refuses such subjects, so the frames go through a socket of the test's. The client's
+     * wildcard subscription receives every message whole, the second subscription - whose sid follows
+     * the byte, so that a split on it would hand the message there - receives nothing, nothing reaches
+     * the error listener, and the connection is not dropped (ADR-6 revision 2). Runs in both
+     * integration stages, against 2.12 and 2.14.
+     */
+    public function testSubjectByteBeyondSpaceAndTabFromARawPublisherReachesTheWildcardSubscriptionWhole(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $prefix = 'it.adr6.' . bin2hex(random_bytes(4));
+        $errors = [];
+        $events = [];
+        $client = new NatsClient(new NatsOptions(
+            servers: [$this->integrationServerUrl()],
+            connectionListener: static function (ConnectionEvent $event) use (&$events): void {
+                $events[] = $event;
+            },
+            errorListener: static function (\Throwable $error) use (&$errors): void {
+                $errors[] = $error::class . ': ' . $error->getMessage();
+            },
+        ));
+        $client->connect()->await();
+
+        try {
+            $wildcard = [];
+            $client->subscribe($prefix . '.*', static function (NatsMessage $message) use (&$wildcard): void {
+                $wildcard[] = [$message->subject, $message->replyTo, $message->payload];
+            })->await();
+            $other = [];
+            $otherSid = $client->subscribe($prefix . '.other', static function (NatsMessage $message) use (&$other): void {
+                $other[] = [$message->subject, $message->replyTo, $message->payload];
+            })->await();
+            $client->flush()->await();
+
+            $headers = "NATS/1.0\r\nX-Probe: 1\r\n\r\n";
+            $expected = [
+                [$prefix . ".a\x0b" . $otherSid, null, 'm0'],
+                [$prefix . ".a\x0cb", null, 'm1'],
+                [$prefix . ".a\r" . $otherSid, null, 'm2'],
+                [$prefix . '.r', "_INBOX.x\x0by", 'm3'],
+                [$prefix . ".h\x0b" . $otherSid, null, 'm4'],
+                [$prefix . '.ok', null, 'ok'],
+            ];
+            $this->publishThroughARawSocket(
+                "PUB {$expected[0][0]} 2\r\nm0\r\n"
+                . "PUB {$expected[1][0]} 2\r\nm1\r\n"
+                . "PUB {$expected[2][0]} 2\r\nm2\r\n"
+                . "PUB {$expected[3][0]} {$expected[3][1]} 2\r\nm3\r\n"
+                . sprintf("HPUB %s %d %d\r\n%sm4\r\n", $expected[4][0], strlen($headers), strlen($headers) + 2, $headers)
+                . "PUB {$expected[5][0]} 2\r\nok\r\n",
+            );
+
+            // The last message is a plain one: once it is in, every earlier one has been read.
+            $cancellation = new TimeoutCancellation(5.0);
+            try {
+                while (!in_array([$prefix . '.ok', null, 'ok'], $wildcard, true)) {
+                    $client->processIncoming($cancellation)->await();
+                }
+            } catch (CancelledException) {
+                // Window elapsed; the assertions below report what arrived.
+            }
+
+            self::assertSame($expected, $wildcard, 'the wildcard subscription receives every message whole, in order');
+            self::assertSame([], $other, 'the second subscription receives nothing');
+            self::assertSame([], $errors, 'nothing reaches the error listener');
+            self::assertNotContains(ConnectionEvent::Disconnected, $events, 'the connection is not dropped');
+        } finally {
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
      * Keeps a client reading in a background fiber until the returned cancellation is requested.
      *
      * @return array{DeferredCancellation, \Amp\Future<null>}
@@ -2188,5 +2266,47 @@ final class NatsClientIntegrationTest extends TestCase
         });
 
         return [$pump, $future];
+    }
+
+    /**
+     * Sends $frames to the default fixture from a raw, non-pedantic connection and waits for the PONG
+     * that answers the PING behind them: the server has then read every frame. The client's own
+     * publish() validates its subjects, so this is the only way to send what another client may.
+     */
+    private function publishThroughARawSocket(string $frames): void
+    {
+        $url = $this->integrationServerUrl();
+        $host = (string) (parse_url($url, PHP_URL_HOST) ?? '127.0.0.1');
+        $port = (int) (parse_url($url, PHP_URL_PORT) ?? 4222);
+        $socket = @stream_socket_client('tcp://' . $host . ':' . $port, $errorCode, $errorMessage, 5.0);
+        if ($socket === false) {
+            self::fail('The raw publisher could not connect to ' . $url . ' (' . $errorMessage . ').');
+        }
+
+        try {
+            stream_set_timeout($socket, 5);
+            $info = fgets($socket);
+            self::assertIsString($info, 'the server sends INFO to the raw publisher');
+            self::assertStringStartsWith('INFO ', $info);
+
+            fwrite($socket, 'CONNECT {"verbose":false,"pedantic":false,"headers":true,"protocol":1}' . "\r\n" . $frames . "PING\r\n");
+
+            while (true) {
+                $line = fgets($socket);
+                if ($line === false) {
+                    self::fail('The server closed the raw publisher or did not answer its PING within 5 s.');
+                }
+
+                if (str_starts_with($line, '-ERR')) {
+                    self::fail('The server refused the raw publisher: ' . trim($line));
+                }
+
+                if ($line === "PONG\r\n") {
+                    return;
+                }
+            }
+        } finally {
+            fclose($socket);
+        }
     }
 }

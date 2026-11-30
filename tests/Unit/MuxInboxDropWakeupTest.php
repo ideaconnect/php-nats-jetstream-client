@@ -208,6 +208,45 @@ final class MuxInboxDropWakeupTest extends TestCase
     }
 
     /**
+     * The same shape for a batched Direct Get (#260): directGetBatch() publishes to "$JS.API.DIRECT.GET.S" with an
+     * inbox of its own, which nothing answers here, and the -ERR the application's read brings refuses that publish.
+     * The call's read, parked on the socket, ends with it, and the call fails within 0.5 s of its 4 s no-progress
+     * interval with a PermissionViolationException naming the subject, leaving no watch behind. It used to stall out
+     * that interval and fail with the JetStreamException of a stalled batch: the refusal ended nothing, the error
+     * listener alone heard of it.
+     */
+    public function testADirectGetBatchParkedOnTheSocketFailsAsSoonAsAnotherFibersReadBringsTheRefusalOfItsPublish(): void
+    {
+        [$transport, $watched, $client] = $this->connectForTheDrop();
+        // Nothing answers a Direct Get.
+        $transport->responder = static fn(string $subject, ?string $replyTo): array => [];
+        [$stop, $loop] = $this->startReadLoop($client);
+        $this->awaitRead($watched);
+        $directGet = '$JS.API.DIRECT.GET.S';
+
+        try {
+            $start = hrtime(true);
+            $result = $client->jetStream()->directGetBatch('S', ['batch' => 2, 'seq' => 1], 3_000)->map(self::payloads(...));
+            $result->ignore();
+            $this->waitUntil(static fn(): bool => $transport->controlLinesStartingWith('PUB ' . $directGet . ' ') !== []);
+            $this->dropTheInboxWhileTheOperationReads($transport, $watched, "-ERR 'Permissions Violation for Publish to \"" . $directGet . "\"'\r\n");
+            [, $error] = self::settle($result);
+            $elapsed = $this->secondsSince($start);
+
+            self::assertInstanceOf(PermissionViolationException::class, $error, sprintf('the call ended after %.3f s with %s', $elapsed, self::describe($error)));
+            self::assertSame($directGet, $error->getSubject());
+            self::assertLessThan(0.5, $elapsed, sprintf('the call failed after %.3f s, with a 4 s interval', $elapsed));
+            foreach (['publishRefusalWatches', 'publishRefusals', 'publishRefusalCallbacks'] as $property) {
+                $state = (new \ReflectionProperty(NatsConnection::class, $property))->getValue(self::connectionOf($client));
+                self::assertSame([], $state, $property . ' is empty once the call has ended');
+            }
+        } finally {
+            $stop->cancel();
+            $loop->await();
+        }
+    }
+
+    /**
      * A requestMany() that has collected a reply, read by the application's loop and delivered behind a handler that
      * held that delivery up, reads on for the next one behind the application's read. The permissions -ERR that rejects
      * the inbox then comes the same way: the request returns what it has at once, within 0.5 s of its 3 s timeout,

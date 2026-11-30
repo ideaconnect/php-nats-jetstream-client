@@ -136,6 +136,8 @@ final class FakeTransport implements TlsAwareTransportInterface
         return async(function () use ($dsn, $timeoutMs): void {
             $this->connectCalls[] = $dsn . '|' . $timeoutMs;
 
+            // Every dial starts a new socket without TLS, as the real transports' connect() does.
+            $this->tlsActive = false;
             if ($this->tlsActiveOnConnect) {
                 // Handshake-first transports negotiate TLS during connect(), before INFO is read.
                 $this->tlsActive = true;
