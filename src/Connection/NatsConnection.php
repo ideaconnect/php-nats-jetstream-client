@@ -76,6 +76,9 @@ final class NatsConnection
      */
     private const RECONNECT_FLUSH_MAX_PASSES = 8;
 
+    /** The scheme at the start of a server URL or a `connect_urls` entry, `://` included (#306). */
+    private const URL_SCHEME_PATTERN = '#^[a-z][a-z0-9+.\-]*://#i';
+
     private ConnectionState $state = ConnectionState::Idle;
     private ?ServerInfo $serverInfo = null;
     private ProtocolParser $parser;
@@ -7172,7 +7175,7 @@ final class NatsConnection
      */
     private static function schemeAndUserinfoOf(?string $server): string
     {
-        if ($server === null || preg_match('#^[a-z][a-z0-9+.\-]*://#i', $server, $scheme) !== 1) {
+        if ($server === null || preg_match(self::URL_SCHEME_PATTERN, $server, $scheme) !== 1) {
             return 'nats://';
         }
 
@@ -7192,7 +7195,7 @@ final class NatsConnection
      */
     private static function withoutUserinfo(string $url): string
     {
-        $scheme = preg_match('#^[a-z][a-z0-9+.\-]*://#i', $url, $match) === 1 ? $match[0] : '';
+        $scheme = preg_match(self::URL_SCHEME_PATTERN, $url, $match) === 1 ? $match[0] : '';
         $at = strrpos($url, '@', strlen($scheme));
 
         return $at === false ? $url : $scheme . substr($url, $at + 1);
@@ -7205,7 +7208,7 @@ final class NatsConnection
     {
         $withoutUserinfo = self::withoutUserinfo($url);
 
-        return preg_replace('#^[a-z][a-z0-9+.\-]*://#i', '', $withoutUserinfo) ?? $withoutUserinfo;
+        return preg_replace(self::URL_SCHEME_PATTERN, '', $withoutUserinfo) ?? $withoutUserinfo;
     }
 
     /**

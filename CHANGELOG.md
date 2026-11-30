@@ -58,9 +58,8 @@ of the next release that names the release and the entry it corrects.
 - `[bugfix]` A server that lists itself in `connect_urls`, as nats-server does, added a twin of the configured entry
   without its credentials (#306): with the configured URL `nats://alice:secret@n1:4222`, the pool became that URL,
   `nats://n1:4222` and the peers, and a reconnect dialled that twin without credentials, which a server requiring
-  them refuses. Discovered entries are
-  now compared with the pool by address (the host in lower case and the port, 4222 when none is given), and a
-  configured server's address is dialled as configured.
+  them refuses. Discovered entries are now compared with the pool by address (the host in lower case and the port,
+  4222 when none is given), and a configured server's address is dialled as configured.
 - `[bugfix]` Behind a `tls://` URL, a discovered server was dialled `nats://` (#306): with neither `tlsRequired` nor
   `tlsContext` it was upgraded to TLS only when its own INFO said `tls_required`, so the CONNECT carrying the
   credentials could go out in cleartext. It is now dialled with the scheme of the server that listed it, `tls://`
