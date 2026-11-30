@@ -25,17 +25,20 @@ namespace IDCT\NATS\Exception;
  * held, where a finite run used to end at its pull's expiry as if the stream were empty and an infinite one pulled
  * for ever; the run's onError is not called for it. And by directGetBatch() (one that has received no reply), whose
  * request to "$JS.API.DIRECT.GET.<stream>" the server refused, and so by KeyValueBucket::getAll() and
- * ObjectStoreBucket::list(), which read through it on a 2.11+ server, where they used to end with the
- * JetStreamException of a stalled batch after its no-progress interval.
+ * ObjectStoreBucket::list(), which read through it on every server since 2.37.0, where they used to end with the
+ * JetStreamException of a stalled batch after its no-progress interval. Neither of their fallbacks takes it: they
+ * catch the {@see UnsupportedFeatureException} of a server without batched Direct Get and a 503.
  * The -ERR names the subject and not the publish: one left unread from an earlier refused publish to the subject
  * refuses a later request, a pull that has received no message, or a Direct Get batch that has received no reply, to
  * it as well, whatever the server did with that request's own publish, and a pull consumer run whatever its pulls
- * received. A pull, or a Direct Get batch, that has received a message is not refused: its own publish got through. It
- * is matched as the server writes it, so one the client cannot match to the subject it published to - one the account
- * maps to another subject, or one with a character Go writes as a \u escape (#259) - throws nothing: the request ends
- * with its TimeoutException, the pull as one nothing answers, by default with its 408 at its expiry, or, with an
- * idle_heartbeat, with the missed-heartbeat JetStreamException (code 0) once two heartbeat intervals pass with
- * nothing, as before, the pull consumer run goes on pulling, and the Direct Get batch stalls.
+ * received. A pull, or a Direct Get batch, that has received a message is not refused: its own publish got through.
+ *
+ * Not thrown for a subject the account maps to another one: the server checks the permission on the mapped subject
+ * and names that one in the -ERR, not the subject the request or the pull published to (#259). Such a request
+ * still fails with its {@see TimeoutException} at its timeout, and such a pull ends as one nothing answers, by
+ * default with its 408 at its expiry, or, with an idle_heartbeat, with the missed-heartbeat JetStreamException
+ * (code 0) once two heartbeat intervals pass with nothing. A pull consumer run goes on pulling then, and a Direct Get
+ * batch stalls.
  */
 final class PermissionViolationException extends NatsException
 {

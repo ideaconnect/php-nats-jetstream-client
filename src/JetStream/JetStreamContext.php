@@ -157,11 +157,10 @@ final class JetStreamContext
      * `allow_atomic` enabled. Pass a batch id (1..64 chars) to use your own, or omit it for a
      * generated one.
      *
-     * Requires NATS server 2.12+: `commit()` pre-flights the INFO-advertised server version and
-     * throws an UnsupportedFeatureException before anything is published to an older server (#152).
-     * A batch-incapable server that slips past that gate (unparseable version, mixed-version
-     * cluster) acknowledges the batch start/commit as plain publishes; `commit()` detects that and
-     * throws instead of silently storing the batch message-by-message (#130).
+     * Requires NATS server 2.12+. `commit()` does not read the server version (ADR-44, #272): a
+     * batch-incapable server (before 2.12) acknowledges the batch start/commit as plain publishes, and
+     * `commit()` detects that from the reply and throws an UnsupportedFeatureException instead of
+     * silently storing the batch message-by-message (#130). The start message is stored by then.
      */
     public function batch(?string $batchId = null): BatchPublisher
     {
@@ -310,12 +309,11 @@ final class JetStreamContext
      *
      * Version-gated `$options` (the config fields of {@see FeatureSupport::REQUIREMENTS}, e.g.
      * `allow_msg_ttl` 2.11+, `allow_msg_counter` 2.12+) set to anything but their default fail with an
-     * UnsupportedFeatureException against a server too old for them: before the request when the
-     * connected server's version is known to be older, after it when the server's reply does not
-     * confirm the field (the returned config lacks it, or the reply carries no config), since an older
-     * server drops a field it does not know instead of rejecting it (#266). A negative
-     * `subject_delete_marker_ttl` is invalid rather than off, so it counts as a request for the feature.
-     * The same holds for {@see addStream()} and {@see updateStream()}.
+     * UnsupportedFeatureException when the server's reply does not confirm the field (the returned config
+     * lacks it, or the reply carries no config), since an older server drops a field it does not know
+     * instead of rejecting it (#266). The request is always sent: the connected server's version decides
+     * nothing (ADR-44, #272). A negative `subject_delete_marker_ttl` is invalid rather than off, so it
+     * counts as a request for the feature. The same holds for {@see addStream()} and {@see updateStream()}.
      *
      * @param list<string> $subjects
      * @param array<string,mixed> $options Additional stream config fields.
@@ -796,7 +794,8 @@ final class JetStreamContext
     /**
      * Fetches the latest message for each of several subjects using batched Direct Get requests (ADR-31
      * `multi_last`), instead of one Direct Get per subject. Requires the stream to be created with
-     * `allow_direct` and a server that supports batched Direct Get (NATS 2.11+).
+     * `allow_direct` and a server that supports batched Direct Get (NATS 2.11+); on an older server the call
+     * fails with the {@see UnsupportedFeatureException} of {@see directGetBatch()}.
      *
      * The exact-subject list is split into chunks bounded by the server's 1024-result cap and by the
      * negotiated `max_payload`, and one batched request is issued per chunk (sequentially): a bucket
@@ -924,15 +923,21 @@ final class JetStreamContext
      * "$JS.API.DIRECT.GET.<stream>"') fails at once with a {@see PermissionViolationException} naming that subject,
      * which is not a JetStreamException, instead of stalling out its no-progress interval (#260); KV
      * {@see KeyValueBucket::getAll()} and Object Store {@see ObjectStoreBucket::list()}, which read through it, fail the
-     * same way and take no fallback. A call that has received a reply is not refused: the reply shows that its own
-     * publish got through, so the -ERR answered another publish to the subject, and the call goes on to its
-     * end-of-batch marker or its stall. Replies that came ahead of the -ERR and another fiber's read had not delivered
-     * yet are delivered first, and an end-of-batch marker or an error status among them decides as it would without
-     * the -ERR. The -ERR names the subject and not the request, so one left unread from an earlier refused publish to
-     * the subject refuses the call too (#258), and one whose subject the client cannot match to the request's (#259)
+     * same way and take neither of their fallbacks, which catch an {@see UnsupportedFeatureException} and a 503. A
+     * call that has received a reply is not refused: the reply shows that its own publish got through, so the -ERR
+     * answered another publish to the subject, and the call goes on to its end-of-batch marker or its stall. Replies
+     * that came ahead of the -ERR and another fiber's read had not delivered yet are delivered first, and an
+     * end-of-batch marker or an error status among them decides as it would without the -ERR. The -ERR names the
+     * subject and not the request, so one left unread from an earlier refused publish to the subject refuses the call
+     * too (#258), and one for a subject the account maps to another one (#259), which names the mapped subject,
      * refuses nothing: the call stalls as one nothing answers.
      *
-     * Requires NATS server 2.11+ and a stream created with `allow_direct`.
+     * Requires NATS server 2.11+ and a stream created with `allow_direct`. A server without batched Direct
+     * Get is told by its reply, not by its version (ADR-31, ADR-44, #272): it answers a `multi_last` request
+     * with `408 Empty Request`, and any other batch request (`batch` > 0) with a single message that lacks the
+     * `Nats-Num-Pending` header every message of a batch carries. Either fails the call at once with an
+     * {@see UnsupportedFeatureException} for the feature `direct_get_batch` (code 408 or 0), instead of a
+     * stall or a one-message result.
      *
      * @param array<string,mixed> $body Direct Get batch request body (e.g. `batch`, `multi_last`, `seq`, `up_to_seq`).
      * @return Future<list<NatsMessage>>
@@ -965,11 +970,17 @@ final class JetStreamContext
             /** @var string|null $inboxRejection The -ERR the server rejected the inbox with, when it did (#175). */
             $inboxRejection = null;
             $operation = sprintf('Direct Get batch for stream "%s"', $stream);
+            // Whether the server's reply shows that it does not serve batched Direct Get (ADR-31, #272): the reply,
+            // not the server's version, tells (ADR-44).
+            $unbatched = false;
+            $asksForMultiLast = is_array($body['multi_last'] ?? null) && $body['multi_last'] !== [];
+            $batchSize = $body['batch'] ?? null;
+            $asksForBatch = $asksForMultiLast || (is_int($batchSize) && $batchSize > 0);
 
             // Guarded (#175): a 'maximum subscriptions exceeded' -ERR read before the server is known to hold the
             // inbox - by this fiber's read or any other's, the heartbeat's say - records the rejection here and
             // ends the read below, so that the call fails at once instead of waiting out its stall interval.
-            $onReply = static function (NatsMessage $msg) use (&$messages, &$done, &$error, $budget, $finished): void {
+            $onReply = static function (NatsMessage $msg) use (&$messages, &$done, &$error, &$unbatched, $asksForMultiLast, $asksForBatch, $budget, $finished): void {
                 $budget->touch();
                 $headers = NatsHeaders::fromWireBlock($msg->rawHeaders);
                 $status = (int) ($headers['Status'] ?? 0);
@@ -983,10 +994,23 @@ final class JetStreamContext
                 }
 
                 if ($status >= 400) {
-                    $error = [
-                        'code' => $status,
-                        'description' => trim((string) ($headers['Description'] ?? '')),
-                    ];
+                    $description = trim((string) ($headers['Description'] ?? ''));
+                    // A server without batched Direct Get (before 2.11) does not read `multi_last`, so it finds the
+                    // request empty. A 2.11+ server answers such a request with its messages, or with a 404 when
+                    // none of the subjects holds one.
+                    $unbatched = $asksForMultiLast && $status === 408 && $description === 'Empty Request';
+                    $error = ['code' => $status, 'description' => $description];
+                    $done = true;
+                    $finished->cancel();
+
+                    return;
+                }
+
+                // A server without batched Direct Get answers a batch request with one message and nothing after it,
+                // and that message lacks the Nats-Num-Pending header every message of a batch carries (ADR-31). The
+                // read ends here instead of waiting out its stall interval.
+                if ($asksForBatch && $messages === [] && !isset($headers['Nats-Num-Pending'])) {
+                    $unbatched = true;
                     $done = true;
                     $finished->cancel();
 
@@ -1085,8 +1109,9 @@ final class JetStreamContext
                         // the request is refused, whichever publish the -ERR answered, and the call fails below. A reply
                         // shows that this call's own publish got through, and the call publishes once: the -ERR answered
                         // another publish to the subject, so the call goes on to its end-of-batch marker or its stall, and
-                        // no later -ERR for the subject refuses it (as for requestMany(), #258). A refusal the client
-                        // cannot match to the subject (#259) is not recorded: the call stalls as one nothing answers.
+                        // no later -ERR for the subject refuses it (as for requestMany(), #258). A refusal for a
+                        // subject the account maps to another one (#259) names the mapped subject and is not
+                        // recorded: the call stalls as one nothing answers.
                         if ($this->client->publishRefusalOf($sid) !== null) {
                             $this->client->deliverWhatIsQueuedFor($sid);
                             // An end-of-batch marker or an error status delivered here decides below, as after the loop.
@@ -1129,6 +1154,10 @@ final class JetStreamContext
                     $this->client->releaseSubscriptionWithin($sid, $refusal === null ? $budget->cancellation() : $finished->getCancellation())->await();
                 }
 
+                if ($unbatched) {
+                    throw $this->batchedDirectGetUnsupported($stream, $error);
+                }
+
                 if ($error !== null) {
                     throw new JetStreamException(
                         $error['description'] !== '' ? $error['description'] : 'JetStream direct get batch error',
@@ -1152,10 +1181,10 @@ final class JetStreamContext
      * Creates or updates a durable consumer for a stream.
      *
      * Version-gated `$options`: `filter_subjects` requires NATS 2.10+, `priority_groups`/
-     * `priority_policy` require 2.11+. Against an older server the call fails with an
-     * UnsupportedFeatureException: before the request when the server's version is known to be older,
-     * after it when the server's reply does not confirm the field (the returned config lacks it, or the
-     * reply carries no config; an older server drops the field, #266).
+     * `priority_policy` require 2.11+. When the server's reply does not confirm such a field (the
+     * returned config lacks it, or the reply carries no config; an older server drops the field, #266),
+     * the call fails with an UnsupportedFeatureException. The request is always sent: the connected
+     * server's version decides nothing (ADR-44, #272).
      *
      * @param array<string,mixed> $options Additional consumer config fields (max_deliver, ack_wait, etc.).
      * @return Future<ConsumerInfo>
@@ -2236,11 +2265,11 @@ final class JetStreamContext
      * ({@see subscribeOrderedConsumer()}), so a reset made by another client (the CLI, an operator) does not
      * break them either.
      *
-     * Older servers do not answer the request: on a server advertising a version before 2.14 the call fails
-     * with an {@see UnsupportedFeatureException} (feature `consumer_reset`) before anything is sent; when the
-     * version does not parse, the request is sent and an older server lets it time out. The reset is
-     * answered by the consumer itself, so a consumer or stream that does not exist gets no answer on 2.14
-     * either: the call fails with the request timeout, not with a "consumer not found" error.
+     * The request is sent whatever version the connected server reports in INFO (ADR-44, #272): the consumer
+     * is answered by the server that hosts it, which may run another release. A server before 2.14 does not
+     * answer it at all, so there the call fails with the request timeout (a {@see TimeoutException}). The
+     * reset is answered by the consumer itself, so a consumer or stream that does not exist gets no answer on
+     * 2.14 either: the call fails with the request timeout, not with a "consumer not found" error.
      *
      * @param int|null $sequence The stream sequence to deliver from; null or 0 resets to the ack floor.
      * @return Future<ConsumerInfo> The consumer as the reset left it (`delivered`, `ack_floor`, `num_pending`
@@ -2260,21 +2289,6 @@ final class JetStreamContext
         }
 
         return async(function () use ($stream, $consumer, $sequence): ConsumerInfo {
-            $serverVersion = $this->serverVersion();
-            $required = FeatureSupport::REQUIREMENTS['consumer_reset'];
-            if (FeatureSupport::serverIsOlderThan($serverVersion, $required)) {
-                throw new UnsupportedFeatureException(
-                    'consumer_reset',
-                    $required,
-                    $serverVersion,
-                    sprintf(
-                        'Consumer reset requires NATS server %s+; older servers do not answer it (connected server %s; nothing was sent)',
-                        $required,
-                        $serverVersion,
-                    ),
-                );
-            }
-
             $response = $this->requestJson(
                 $this->apiSubject(JetStreamApi::CONSUMER_RESET_PREFIX) . $stream . '.' . $consumer,
                 $sequence === null ? [] : ['seq' => $sequence],
@@ -2315,16 +2329,10 @@ final class JetStreamContext
      * @param bool $resendOnReconnect Whether the frame goes out once more when the connection it went out on is
      *        replaced before the reply came (#249): a publish() with a Nats-Msg-Id, under
      *        {@see \IDCT\NATS\Connection\NatsOptions::$resendJetStreamPublishOnReconnect}.
-     * @param (\Closure():void)|null $beforeWrite Called before each attempt to write the frame, once the connection it
-     *        goes out on is open (#267, {@see NatsClient::requestWithHeadersGuarded()}); needs $headers.
      */
-    private function jsRequest(string $subject, string $payload, ?array $headers = null, bool $resendOnReconnect = false, ?\Closure $beforeWrite = null): NatsMessage
+    private function jsRequest(string $subject, string $payload, ?array $headers = null, bool $resendOnReconnect = false): NatsMessage
     {
         try {
-            if ($beforeWrite !== null && $headers !== null) {
-                return $this->client->requestWithHeadersGuarded($subject, $payload, $headers, $beforeWrite)->await();
-            }
-
             if ($resendOnReconnect && $headers !== null) {
                 return $this->client->requestResendingOnReconnect($subject, $payload, $headers, self::isDuplicateMessageInProcess(...))->await();
             }
@@ -2469,15 +2477,14 @@ final class JetStreamContext
      * used). The schedule expression may be `@at <RFC3339>`, `@every <duration>`, a 6-field cron
      * expression or a predefined alias (`@daily`, `@hourly`, ...) - build it with the {@see Schedule} helper.
      *
-     * Requires NATS server 2.12+ for a one-off `@at` schedule (with an optional TTL), and 2.14+ for
-     * everything else: `@every`, cron and the predefined aliases, and the `$source`, `$timeZone` and
-     * `$rollup` headers. A 2.12 server rejects the recurring patterns with an opaque 400 ("message
-     * schedules pattern is invalid") and ignores the three headers without an error, so when the
-     * INFO-advertised server version parses as older than 2.14 this throws an
-     * {@see \IDCT\NATS\Exception\UnsupportedFeatureException} before anything is published (#267). An
-     * unparseable version (a proxy, a custom build) is published as is, and the server decides. The version is
-     * the one of the server that takes the frame: a call made while the client reconnects waits for the new
-     * connection and is checked against that server, and so is the retry after a failed write.
+     * A one-off `@at` schedule (with an optional TTL) needs NATS server 2.12+, and everything else 2.14+:
+     * `@every`, cron and the predefined aliases, and the `$source`, `$timeZone` and `$rollup` headers. The call
+     * does not read the server version to decide anything (ADR-44, #272): the server the client is connected
+     * to may not be the one that stores the schedule, so the schedule is always published and that server
+     * decides. A 2.12 server rejects a recurring pattern with its own 400 ("message schedules pattern is
+     * invalid"), raised as a {@see JetStreamException}, and stores an `@at` schedule while ignoring
+     * Nats-Schedule-Source and Nats-Schedule-Rollup without an error: use those two only once the servers
+     * that hold the stream run 2.14+.
      *
      * @param string      $schedule    Schedule expression (@at / @every / cron / predefined alias).
      * @param string|null $scheduleTtl Optional Nats-Schedule-TTL (requires `allow_msg_ttl` on the stream).
@@ -2513,16 +2520,6 @@ final class JetStreamContext
                 throw new JetStreamException('Nats-Schedule-Time-Zone is only valid for cron schedule expressions');
             }
 
-            $need = $this->scheduleNeedingANewerServer($schedule, $source, $rollup);
-            // What only a newer server schedules is checked against the server the frame goes to (#267): at once when
-            // the connection is open, so an older server gets nothing at all, and again in the step that writes the
-            // frame, against the INFO of the server that takes it - after a reconnect the call waited for, and before
-            // the retry that follows a failed write. A call made while the client reconnects is not judged by the
-            // INFO of the connection being replaced.
-            if ($need !== null && $this->client->state() === ConnectionState::Open) {
-                $this->refuseOnAnOlderServer($need);
-            }
-
             $headers = [
                 'Nats-Schedule' => $schedule,
                 'Nats-Schedule-Target' => $targetSubject,
@@ -2544,11 +2541,7 @@ final class JetStreamContext
                 $headers['Nats-Schedule-Rollup'] = 'sub';
             }
 
-            $beforeWrite = $need === null ? null : function () use ($need): void {
-                $this->refuseOnAnOlderServer($need);
-            };
-
-            return $this->parsePublishAck($this->jsRequest($scheduleSubject, $payload, $headers, beforeWrite: $beforeWrite));
+            return $this->parsePublishAck($this->jsRequest($scheduleSubject, $payload, $headers));
         });
     }
 
@@ -2705,7 +2698,7 @@ final class JetStreamContext
      * count) is refused, whichever publish the -ERR answers (as for requestMany(), #258). Frames that came ahead of the
      * -ERR and another fiber's read had not delivered yet are delivered first: a message among them counts as received,
      * and a terminal status among them decides as it would without the -ERR. A refusal whose subject the client cannot
-     * match to the pull's (an account's subject mapping, a name Go writes with \u escapes, #259) is not seen: the pull
+     * match to the pull's (an account's subject mapping, #259) is not seen: the pull
      * ends as one nothing answers, as an empty one at the deadline (the 408), or, with an `idle_heartbeat`, with the
      * missed-heartbeat JetStreamException (code 0) once two intervals pass with nothing. A server PING that the fetch's
      * own read brings in is answered without holding the fetch: it waits for the PONG's write only within its deadline,
@@ -3036,10 +3029,17 @@ final class JetStreamContext
      * drops every JetStream API reply from then on, before it stops the first consumer, and closes the connection
      * after the last; lame duck mode stops JetStream, whose API then answers nothing, before it tells the clients it is
      * going away (INFO `ldm`) and closes their connections over its lame duck duration. Measured on nats-server 2.15.2
-     * with 48 consumers on a file stream: after SIGTERM, pulls got 503 from about 100 ms on and every CONSUMER.INFO sent
-     * from then on went unanswered until the close, about 570 ms in; after SIGUSR2 (lame duck mode), pulls got 503 from
+     * with 48 consumers on a file stream, pulling from one of them: after SIGTERM, CONSUMER.INFO went unanswered from
+     * about 110 ms until the close, about 570 ms in, and the pulls got 503 between about 300 and 550 ms, at a different
+     * moment in each round, always after the API had gone silent; after SIGUSR2 (lame duck mode), pulls got 503 from
      * 50 ms on, CONSUMER.INFO went unanswered from 45 ms on, and the client read the lame duck INFO about 515 ms in,
-     * the connection staying open. The causes:
+     * the connection staying open. nats-server 2.14.10 and 2.15.3 changed both: a graceful stop closes the client
+     * connections before it stops JetStream, and lame duck mode keeps JetStream running until it has closed them, so
+     * a client of such a server sees its connection close and its pulls get no 503 from the stop. Measured on both
+     * with 48 consumers on a file stream: after SIGTERM the connection closed within 0.5 ms in 11 of 12 rounds and at
+     * 50 ms in one, before any 503; after SIGUSR2 the lame duck INFO came within 1 ms, and pulls and CONSUMER.INFO
+     * were answered as before. Releases before them, 2.15.0 to 2.15.2 and 2.12.15 among them, stop in the order
+     * described above. The causes:
      *
      *  - {@see NoRespondersCause::ConsumerNotFound} or {@see NoRespondersCause::StreamNotFound}: the 404 (err_code
      *    10014 or 10059; a 404 without err_code is taken for the consumer's).
@@ -3053,10 +3053,11 @@ final class JetStreamContext
      *    to - a pull gets the 503 again at once, and this answers ServerGoingAway at once, without asking.
      *  - {@see NoRespondersCause::NoAnswer}: nothing answered within the timeout, on a connection that stays: a user
      *    allowed to pull but not to ask for consumer info, a server too busy to answer, or a server whose graceful
-     *    stop takes longer than the timeout, as it closes the connections only once it has stopped every consumer. The
-     *    server refuses the question of such a user at once, with a permissions violation (read as soon as it comes
-     *    since client 2.30.0), and the connection is then watched until the timeout all the same, as a server going
-     *    away refuses it too: that user still tells a server going away from one that stays.
+     *    stop takes longer than the timeout, as one released before 2.14.10 and 2.15.3 closes the connections only
+     *    once it has stopped every consumer. The server refuses the question of such a user at once, with a
+     *    permissions violation (read as soon as it comes since client 2.30.0), and the connection is then watched
+     *    until the timeout all the same, as a server going away refuses it too: that user still tells a server going
+     *    away from one that stays.
      *
      * The question waits for its answer only while that connection stays. The client keeps a request waiting for its
      * reply across a reconnect, up to its timeout, but the server that would have answered this one is gone, and an
@@ -3323,9 +3324,10 @@ final class JetStreamContext
      * own exception. Unlike a fetch, the run is refused also when its pulls have received messages: its next pull goes
      * to the same subject from the same connection, and the permissions are the user's. The -ERR is matched by subject,
      * so a refused plain publish to the pull subject, or one left unread from an earlier refused pull, ends the run too
-     * (#258), and one whose subject the client cannot match (#259) ends nothing. Such a run used to go on pulling: a
-     * finite run ended at its pull's expiry as if the stream were empty, and an infinite one sent a refused pull per
-     * depth slot every expiry plus a second, for ever, only the error listener hearing of each -ERR.
+     * (#258), and one for a subject the account maps to another one (#259), which names the mapped subject, ends
+     * nothing. Such a run used to go on pulling: a finite run ended at its pull's expiry as if the stream were empty,
+     * and an infinite one sent a refused pull per depth slot every expiry plus a second, for ever, only the error
+     * listener hearing of each -ERR.
      *
      * The pump reports nonfatal server -ERR failures to the error listener and logger without ending a
      * finite or infinite run or retiring its partial batch (#209). The run's own inbox rejection still
@@ -4944,60 +4946,6 @@ final class JetStreamContext
     }
 
     /**
-     * What of a scheduled publish needs a newer server than the first scheduler release (#267), or null when nothing
-     * does. nats-server 2.12 accepts only `@at` schedules (with Nats-Schedule-TTL and Nats-Schedule-Target): it
-     * rejects `@every`, cron and the predefined aliases with an opaque 400 ("message schedules pattern is invalid"),
-     * and it stores an `@at` schedule while dropping Nats-Schedule-Source and Nats-Schedule-Rollup without an error.
-     * A time zone needs no check of its own: it is only accepted with a cron-class schedule, which this already names.
-     * The pattern is named before the headers.
-     *
-     * @param string $schedule The trimmed expression, already validated.
-     * @return array{string, string, string}|null The feature, what needs it, and what older servers do with it.
-     */
-    private function scheduleNeedingANewerServer(string $schedule, ?string $source, bool $rollup): ?array
-    {
-        return match (true) {
-            $this->isCronSchedule($schedule) => ['schedule_cron', 'The schedule "' . $schedule . '"', 'accept only "@at" schedules'],
-            str_starts_with($schedule, '@every') => ['schedule_every', 'The schedule "' . $schedule . '"', 'accept only "@at" schedules'],
-            $source !== null && $source !== '' => ['schedule_source', 'Nats-Schedule-Source (the source argument)', 'ignore it'],
-            $rollup => ['schedule_rollup', 'Nats-Schedule-Rollup (the rollup argument)', 'ignore it'],
-            default => null,
-        };
-    }
-
-    /**
-     * Fails before anything reaches the wire when the server the client is connected to right now advertises a version
-     * that parses as older than the one $need asks for (#267). An unparseable version (a proxy, a custom build)
-     * publishes as before and leaves the decision to the server. Called by publishScheduled() at once on an open
-     * connection, and in the step that writes the frame, so it reads the INFO of the server that takes it. Does not
-     * suspend.
-     *
-     * @param array{string, string, string} $need What {@see scheduleNeedingANewerServer()} found.
-     */
-    private function refuseOnAnOlderServer(array $need): void
-    {
-        [$feature, $what, $olderServers] = $need;
-        $required = FeatureSupport::REQUIREMENTS[$feature];
-        $serverVersion = $this->serverVersion();
-        if (!FeatureSupport::serverIsOlderThan($serverVersion, $required)) {
-            return;
-        }
-
-        throw new UnsupportedFeatureException(
-            $feature,
-            $required,
-            $serverVersion,
-            sprintf(
-                '%s requires NATS server %s+; older servers %s (connected server %s; nothing was published)',
-                $what,
-                $required,
-                $olderServers,
-                $serverVersion,
-            ),
-        );
-    }
-
-    /**
      * Publishes an ACK protocol token to a message reply subject.
      *
      * Runs inline in the caller's fiber (#136): the only synchronous work is the replyTo guard, so
@@ -5361,6 +5309,39 @@ final class JetStreamContext
      */
     private const PULL_REQUEST_FIELDS = ['group', 'id', 'min_pending', 'min_ack_pending', 'priority', 'max_bytes', 'no_wait', 'idle_heartbeat'];
 
+    /**
+     * The failure of a batched Direct Get whose reply shows that the server does not serve batched Direct Get
+     * (ADR-31, #272): it answered a `multi_last` request with `408 Empty Request` ($error: the status it sent), or a
+     * batch request with a single message without Nats-Num-Pending ($error null). KV `getAll()` and Object Store
+     * `list()` take their per-subject Direct Get fan-out on it. The connected server's version is only reported,
+     * never compared (ADR-44).
+     *
+     * @param array{code:int,description:string}|null $error
+     */
+    private function batchedDirectGetUnsupported(string $stream, ?array $error): UnsupportedFeatureException
+    {
+        $serverVersion = $this->serverVersion();
+        $reported = ($serverVersion !== null && $serverVersion !== '') ? $serverVersion : 'unknown';
+        $required = FeatureSupport::REQUIREMENTS['direct_get_batch'];
+        $answer = $error === null
+            ? 'a single message without Nats-Num-Pending'
+            : sprintf('%d %s', $error['code'], $error['description']);
+
+        return new UnsupportedFeatureException(
+            'direct_get_batch',
+            $required,
+            $serverVersion,
+            sprintf(
+                'Batched Direct Get requires NATS server %s+, and the server answered the batch request for stream "%s" with %s (connected server reports %s)',
+                $required,
+                $stream,
+                $answer,
+                $reported,
+            ),
+            $error['code'] ?? 0,
+        );
+    }
+
     private function directGetStall(string $stream, int $expiresMs, int $received, ?\Throwable $previous = null): JetStreamException
     {
         return new JetStreamException(sprintf(
@@ -5709,27 +5690,45 @@ final class JetStreamContext
     }
 
     /**
-     * Sends a stream create or update request and returns the server's answer. A server older than a
-     * version-gated field of $config does not reject the field by default, it drops it (#266), so the
-     * request is refused before it is sent when the connected server's version is too old for such a
-     * field, and fails after it when the server's reply does not confirm the field: the returned config
-     * lacks it, or the reply carries no config ({@see FeatureSupport::assertSupportedBy()},
-     * {@see FeatureSupport::assertHonored()}).
+     * Returns $config with a list `metadata` (empty or keyed 0, 1, ...) cast to a JSON object, so it
+     * serializes as `{}` or `{"0":"x"}` instead of `[]` or `["x"]`: the server's `metadata` is
+     * `map[string]string`, and `json_encode()` of such an array always emits a JSON list, which the
+     * server refuses the whole create/update for (#299). An array that is not a list (any non-list key,
+     * including one starting with a NUL byte) already serializes as a JSON object and is left alone:
+     * `json_encode()` of the cast `stdClass` would silently drop a NUL-leading name instead, since it
+     * skips such object properties as private or protected. Anything that is not an array, such as a
+     * `stdClass` a caller passed through `set('metadata', ...)` (e.g. symfony-nats-messenger's own
+     * `array_is_list()` workaround), is left unchanged too. Only the config sent to {@see requestJson()}
+     * is affected; {@see FeatureSupport::assertHonored()} keeps getting the caller's $config, unmodified.
      *
-     * The pre-flight reads the INFO of the connection when the call is made, not in the step that writes
-     * the frame as {@see publishScheduled()} does (#267): a call made while the client fails over is
-     * checked against the version of the connection being replaced. The reply check covers the direction
-     * that matters, a failover to an older server, which takes the request, drops the field and has its
-     * reply refused (reporting its own version); a failover to a newer server is refused before the
-     * request, and the call can be made again once connected.
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    private static function withJsonObjectMetadata(array $config): array
+    {
+        if (is_array($config['metadata'] ?? null) && array_is_list($config['metadata'])) {
+            $config['metadata'] = (object) $config['metadata'];
+        }
+
+        return $config;
+    }
+
+    /**
+     * Sends a stream create or update request and returns the server's answer. A server older than a
+     * version-gated field of $config does not reject the field by default, it drops it (#266), so the call
+     * fails when the server's reply does not confirm such a field: the returned config lacks it, or the
+     * reply carries no config ({@see FeatureSupport::assertHonored()}). A strict server's own `unknown field`
+     * rejection is mapped as well ({@see throwApiError()}).
+     *
+     * Nothing is decided before the request (ADR-44, #272): the server the client is connected to may be
+     * neither the meta leader nor a server that will hold the stream, so its INFO version says nothing about
+     * whether the field is honored. The request is always sent, and the reply is judged.
      *
      * @param array<string,mixed> $config The full request body.
      */
     private function requestStreamChange(string $subject, string $name, array $config): StreamInfo
     {
-        FeatureSupport::assertSupportedBy($config, $this->serverVersion(), 'stream');
-
-        $response = $this->requestJson($subject, $config);
+        $response = $this->requestJson($subject, self::withJsonObjectMetadata($config));
 
         FeatureSupport::assertHonored(
             $config,
@@ -5749,9 +5748,7 @@ final class JetStreamContext
      */
     private function requestConsumerChange(string $subject, string $stream, array $config): ConsumerInfo
     {
-        FeatureSupport::assertSupportedBy($config, $this->serverVersion(), 'consumer');
-
-        $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => $config]);
+        $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => self::withJsonObjectMetadata($config)]);
 
         // The consumer's name comes from the reply, which describes what exists, else from the request's
         // durable name; an ephemeral consumer whose reply carries no name is described by its stream.
@@ -5769,7 +5766,8 @@ final class JetStreamContext
     }
 
     /**
-     * The connected server's reported version (from the INFO handshake), or null when unknown.
+     * The connected server's reported version (from the INFO handshake), or null when unknown. Only reported in
+     * error messages: no request depends on it (ADR-44, #272).
      */
     private function serverVersion(): ?string
     {
@@ -5777,14 +5775,17 @@ final class JetStreamContext
     }
 
     /**
-     * Whether the connected server supports batched (ADR-31 `multi_last`) Direct Get, which requires
-     * NATS server 2.11+. KV `getAll()` and Object Store `list()` route through a single batched
-     * Direct Get when this is true, and fall back to a per-subject Direct Get fan-out otherwise (#110).
+     * Whether the connected server's INFO version is 2.11 or later, the release that brought batched (ADR-31
+     * `multi_last`) Direct Get. The check reads the version's numeric `major.minor` prefix (pre-release tags
+     * ignored); an unknown or unparseable version returns false.
      *
-     * The check reads the INFO-advertised version's numeric `major.minor` prefix (pre-release tags
-     * ignored, matching the {@see BatchPublisher} comparison). An unknown or unparseable version
-     * (proxies, custom builds) returns false so the conservative fan-out fallback - which works on any
-     * server - is used rather than sending a request an older server cannot honor.
+     * KV `getAll()` and Object Store `list()` no longer call it: they send the batched request and fall back to
+     * the per-subject fan-out when the reply shows that the server does not serve it (#272). The connected server
+     * is not necessarily the one that answers a Direct Get.
+     *
+     * @deprecated ADR-44 forbids choosing a request from the server version a client is connected to; this
+     *             decides nothing in the library any more and will be removed in the next major release. Send the
+     *             batched request and handle the {@see UnsupportedFeatureException} of {@see directGetBatch()}.
      */
     public function supportsBatchedDirectGet(): bool
     {

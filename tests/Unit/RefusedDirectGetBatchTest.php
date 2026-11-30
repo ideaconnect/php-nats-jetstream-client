@@ -34,11 +34,12 @@ use function Amp\delay;
  * "-ERR 'Permissions Violation for Publish to "<subject>"'" and keeps the connection open: the request reaches no
  * stream, so no reply ever comes for it. directGetBatch() publishes with an inbox of its own, not through request(), so
  * 2.30.0's refusal of requests did not reach it: it waited out its no-progress interval, its expiry plus a second, and
- * threw the JetStreamException of a stalled batch, and KV getAll() and Object Store list(), which read through it on a
- * 2.11+ server, did the same after 6 s, where get() and info() of the same user failed at once. The connection now
- * watches the request's subject while the call runs ({@see NatsConnection::watchPublishRefusal()}, as for a pull since
- * #264), and the call fails with a {@see PermissionViolationException} naming the subject, which is not a
- * JetStreamException, so the 503 fallback of getAll() and list() does not take it. A call that has received a reply is
+ * threw the JetStreamException of a stalled batch, and KV getAll() and Object Store list(), which read through it on
+ * every server since 2.37.0 (#272), did the same after 6 s, where get() and info() of the same user failed at once.
+ * The connection now watches the request's subject while the call runs ({@see NatsConnection::watchPublishRefusal()},
+ * as for a pull since #264), and the call fails with a {@see PermissionViolationException} naming the subject, which
+ * is not a JetStreamException, so neither fallback of getAll() and list() takes it: they catch the
+ * UnsupportedFeatureException of a server without batched Direct Get and a 503. A call that has received a reply is
  * not refused: the reply shows that its own publish got through, so the -ERR answered another publish, and the call
  * goes on to its end-of-batch marker (as #258 rules for requestMany()).
  *
@@ -447,12 +448,13 @@ final class RefusedDirectGetBatchTest extends TestCase
     }
 
     /**
-     * KV getAll() and Object Store list() read the bucket's latest records with one batched Direct Get on a 2.11+
-     * server (#110). For a user denied Direct Get they fail at once with the refusal, which names the bucket stream's
-     * Direct Get subject, and take no fallback: the request went out once, and no per-subject Direct Get nor a leader
-     * read followed (their 503 fallback takes only a JetStreamException). They used to wait 6 s for the stall, where
-     * get() and info() of the same user failed at once (since 2.30.0). The scripted server is 2.12.0 and answers the
-     * bucket's STREAM.INFO with one subject.
+     * KV getAll() and Object Store list() read the bucket's latest records with one batched Direct Get (#110), which
+     * they send to every server since 2.37.0 (#272). For a user denied Direct Get they fail at once with the refusal,
+     * which names the bucket stream's Direct Get subject, and take no fallback: the request went out once, and no
+     * per-subject Direct Get nor a leader read followed (their fallbacks take only an UnsupportedFeatureException and
+     * a JetStreamException with code 503). They used to wait 6 s for the stall, where get() and info() of the same user
+     * failed at once (since 2.30.0). The scripted server is 2.12.0 and answers the bucket's STREAM.INFO with one
+     * subject.
      */
     #[DataProvider('bucketReads')]
     public function testABucketReadOfAUserDeniedDirectGetFailsAtOnceWithTheRefusal(string $bucket): void
