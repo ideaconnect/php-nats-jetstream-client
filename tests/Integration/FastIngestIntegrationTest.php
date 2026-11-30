@@ -83,6 +83,32 @@ final class FastIngestIntegrationTest extends TestCase
         self::assertSame(5, $this->storedMessages($js, $stream));
     }
 
+    /**
+     * #326, case M: settle() on an open batch of three ends it with an EOB commit and returns the PubAck count 3 with
+     * no failure; a second settle() returns the same, and the stream holds 3 messages.
+     */
+    public function testSettleEndsAnOpenBatchAndASecondSettleReturnsTheSame(): void
+    {
+        $js = $this->fastIngestServer();
+        [$stream, $subject] = $this->stream($js, allowBatched: true);
+
+        $fast = $js->fastPublisher(flow: 10);
+        for ($i = 1; $i <= 3; ++$i) {
+            $fast->add($subject, 'm-' . $i)->await();
+        }
+
+        $end = $fast->settle()->await();
+        self::assertSame(3, $end->pubAck?->batchCount);
+        self::assertSame($fast->batchId(), $end->pubAck->batchId);
+        self::assertNull($end->failure);
+        self::assertTrue($fast->isClosed());
+
+        $again = $fast->settle()->await();
+        self::assertSame(3, $again->pubAck?->batchCount);
+        self::assertNull($again->failure);
+        self::assertSame(3, $this->storedMessages($js, $stream));
+    }
+
     public function testAStreamWithoutAllowBatchedRefusesTheBatch(): void
     {
         $js = $this->fastIngestServer();
@@ -180,7 +206,8 @@ final class FastIngestIntegrationTest extends TestCase
 
     /**
      * #330, case J: in gap mode `fail` the same message ends the batch at the message before it: the commit throws a
-     * FastBatchException with count 3 and the 10054 as its previous, and the stream holds 3 messages.
+     * FastBatchException with count 3 and the 10054 as its previous, and the stream holds 3 messages. #326: settle()
+     * then returns that PubAck with the same exception.
      */
     public function testAMessageOverMaxMsgSizeInFailModeEndsTheBatchWithThePubAck(): void
     {
@@ -192,6 +219,7 @@ final class FastIngestIntegrationTest extends TestCase
             $fast->add($subject, $i === 4 ? str_repeat('x', 300) : 'm-' . $i)->await();
         }
 
+        $thrown = null;
         try {
             $fast->commit($subject, 'm-7')->await();
             self::fail('expected the batch to have ended');
@@ -201,9 +229,20 @@ final class FastIngestIntegrationTest extends TestCase
             self::assertInstanceOf(FastBatchException::class, $refused);
             self::assertSame(10054, $refused->getErrCode());
             self::assertSame(4, $refused->batchSequence);
+            $thrown = $e;
         }
 
         self::assertTrue($fast->isClosed());
+        self::assertInstanceOf(FastBatchException::class, $thrown);
+
+        // #326: settle() after that failure returns the same PubAck and exception, from what the publisher knows.
+        $end = $fast->settle()->await();
+        self::assertSame(3, $end->pubAck?->batchCount);
+        self::assertInstanceOf(FastBatchException::class, $end->failure);
+        self::assertSame($thrown->getMessage(), $end->failure->getMessage());
+        $refused = $end->failure->getPrevious();
+        self::assertInstanceOf(FastBatchException::class, $refused);
+        self::assertSame(10054, $refused->getErrCode());
         self::assertSame(3, $this->storedMessages($js, $stream));
     }
 

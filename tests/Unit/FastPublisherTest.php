@@ -1531,10 +1531,10 @@ final class FastPublisherTest extends TestCase
     }
 
     /**
-     * A commit() and a close() made while an add() still waits for the first reply fail without sending anything,
-     * as a second add() does; the add() then completes, and the commit after it goes out.
+     * A commit(), a close() and a settle() made while an add() still waits for the first reply fail without sending
+     * anything, as a second add() does; the add() then completes, and the commit after it goes out.
      */
-    public function testACommitOrACloseWhileAnAddRunsIsRefused(): void
+    public function testACommitACloseOrASettleWhileAnAddRunsIsRefused(): void
     {
         $batchId = '';
         [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
@@ -1544,12 +1544,17 @@ final class FastPublisherTest extends TestCase
         $batchId = $fast->batchId();
 
         $first = $fast->add('fi.events', 'm-1');
-        foreach (['commit()' => static fn() => $fast->commit('fi.events', 'm-2')->await(), 'close()' => static fn() => $fast->close()->await()] as $what => $call) {
+        $calls = [
+            'commit()' => static fn() => $fast->commit('fi.events', 'm-2')->await(),
+            'close()' => static fn() => $fast->close()->await(),
+            'settle()' => static fn() => $fast->settle()->await(),
+        ];
+        foreach ($calls as $what => $call) {
             try {
                 async($call)->await();
                 self::fail('expected the concurrent ' . $what . ' to be refused');
             } catch (JetStreamException $e) {
-                self::assertStringContainsString('another add(), commit() or close() is still running', $e->getMessage(), $what);
+                self::assertStringContainsString('another add(), commit(), close() or settle() is still running', $e->getMessage(), $what);
             }
         }
         self::settle();
@@ -2247,6 +2252,7 @@ final class FastPublisherTest extends TestCase
             self::assertSame(503, $e->getCode());
             self::assertStringContainsString('No JetStream responder for subject elsewhere', $e->getMessage());
             self::assertStringNotContainsString('fi.events', $e->getMessage());
+            self::assertSame('No responders for subject elsewhere', $e->getPrevious()?->getMessage());
         }
         self::assertTrue($fast->isClosed());
         self::assertSame([(string) $server->sid], $server->unsubscribes);
@@ -2301,5 +2307,664 @@ final class FastPublisherTest extends TestCase
         $server->replyInOneChunk($server->replySubject(10, 1), [self::ack(10, 10), self::ack(5, 10)]);
 
         self::assertSame(10, $tenth->await()->ackSequence);
+    }
+
+    /**
+     * A batch whose add() of message 2 timed out in its stall (flow 1, 1 outstanding ack): message 1 to `fi.first` and
+     * started, message 2 to `fi.other` never acked, the publisher closed and its inbox released. Every message but the
+     * first is answered with what $respond returns; reads do not wait like a socket, so that a reply pushed while
+     * settle() waits is read at once.
+     *
+     * @param \Closure(array{subject:string,reply:string,flow:int,gap:string,seq:int,op:int,headers:string,payload:string}): list<string> $respond
+     * @param string $batchId Set to the batch id, for $respond's PubAcks.
+     * @param (\Closure(FastBatchException): void)|null $onError
+     * @param array<string,mixed> $options More NatsOptions arguments, by name.
+     * @return array{NatsClient, ScriptedFastIngestServer, FakeTransport, FastPublisher}
+     */
+    private function timedOutStall(\Closure $respond, string &$batchId, int $ackTimeoutMs = 300, bool $continueOnGap = false, ?\Closure $onError = null, array $options = []): array
+    {
+        [$client, $server, $transport] = $this->connect(static fn(array $m): array => $m['op'] === 0 ? [self::ack(0, 1)] : $respond($m), options: $options);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, continueOnGap: $continueOnGap, ackTimeoutMs: $ackTimeoutMs, onError: $onError);
+        $batchId = $fast->batchId();
+        $fast->add('fi.first', 'm-1')->await();
+
+        try {
+            $fast->add('fi.other', 'm-2')->await();
+            self::fail('expected the stall to time out');
+        } catch (TimeoutException $e) {
+            self::assertStringContainsString('message 2 waited', $e->getMessage());
+        }
+        self::assertTrue($fast->isClosed());
+        self::assertSame([(string) $server->sid], $server->unsubscribes, 'the timeout released the inbox');
+
+        return [$client, $server, $transport, $fast];
+    }
+
+    /**
+     * The `<seq>.<op>` pairs written, without the pings (`n.4`), whose number depends on the timing of the stall.
+     *
+     * @return list<string>
+     */
+    private static function withoutPings(ScriptedFastIngestServer $server): array
+    {
+        return array_values(array_filter($server->sequenceAndOperations(), static fn(string $written): bool => !str_ends_with($written, '.4')));
+    }
+
+    /**
+     * T1 (#326, case B): settle() after a stall that timed out subscribes the control inbox again with a new sid,
+     * sends the EOB commit `3.3` to the first message's subject with an empty payload, and returns the PubAck count 2
+     * with no failure; both sids get an UNSUB, and the publisher is closed.
+     */
+    public function testSettleAfterAStallThatTimedOutSendsAnEobOnANewSubscriptionAndReturnsThePubAck(): void
+    {
+        $batchId = '';
+        [, $server, , $fast] = $this->timedOutStall(static function (array $m) use (&$batchId): array {
+            return $m['op'] === 3 ? [self::pubAck(2, $batchId, 2)] : [];
+        }, $batchId);
+        $firstSid = $server->sid;
+
+        $end = $fast->settle()->await();
+
+        self::assertFalse($end->nothingSent());
+        self::assertSame(2, $end->pubAck?->batchCount);
+        self::assertSame($batchId, $end->pubAck->batchId);
+        self::assertNull($end->failure);
+
+        self::assertSame(['1.0', '2.1', '3.3'], self::withoutPings($server));
+        $eob = $server->messages[count($server->messages) - 1];
+        self::assertSame('fi.first', $eob['subject']);
+        self::assertSame('', $eob['payload']);
+        self::assertSame(3, $eob['op']);
+        self::assertSame(2, $server->subscribes);
+        self::assertNotSame($firstSid, $server->sid, 'the second SUB has a new sid');
+        self::assertSame([(string) $firstSid, (string) $server->sid], $server->unsubscribes, 'both sids are released');
+        self::assertTrue($fast->isClosed());
+
+        $written = count($server->messages);
+        foreach ([fn() => $fast->add('fi.first', 'm-4')->await(), fn() => $fast->commit('fi.first', 'm-4')->await(), fn() => $fast->close()->await()] as $call) {
+            try {
+                $call();
+                self::fail('expected the settled publisher to refuse');
+            } catch (JetStreamException $e) {
+                self::assertStringContainsString('is closed: it was committed', $e->getMessage());
+            }
+        }
+        self::assertCount($written, $server->messages, 'nothing is sent after settle()');
+    }
+
+    /**
+     * T2 (#326, case D): settle() on a fresh publisher says that nothing was sent, writes nothing at all (no SUB
+     * either), and closes the publisher.
+     */
+    public function testSettleOfAFreshPublisherSaysNothingWasSentAndWritesNothing(): void
+    {
+        [$client, $server, $transport] = $this->connect(static fn(array $m): array => []);
+        $fast = $client->jetStream()->fastPublisher();
+        $writes = count($transport->writes);
+
+        $end = $fast->settle()->await();
+
+        self::assertTrue($end->nothingSent());
+        self::assertNull($end->pubAck);
+        self::assertNull($end->failure);
+        self::assertCount($writes, $transport->writes, 'nothing is written');
+        self::assertNull($server->subscription);
+        self::assertTrue($fast->isClosed());
+    }
+
+    /**
+     * T3 (#326, case C): settle() after a first add() that timed out sends the EOB commit at 2 (the server sees `1.0`
+     * and `2.3`), and returns the PubAck count 1 with no failure.
+     */
+    public function testSettleAfterAStartThatTimedOutSendsTheEobAt2(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return $m['op'] === 3 ? [self::pubAck(1, $batchId, 1)] : [];
+        });
+        $fast = $client->jetStream()->fastPublisher(ackTimeoutMs: 200);
+        $batchId = $fast->batchId();
+        try {
+            $fast->add('fi.events', 'm-1')->await();
+            self::fail('expected the start to time out');
+        } catch (TimeoutException) {
+            // The publisher is closed, without the server's word.
+        }
+
+        $end = $fast->settle()->await();
+
+        self::assertSame(['1.0', '2.3'], $server->sequenceAndOperations());
+        self::assertSame(1, $end->pubAck?->batchCount);
+        self::assertNull($end->failure);
+    }
+
+    /**
+     * T4 (#326, case E): settle() after a commit returns the commit's PubAck with no failure and writes nothing; a
+     * second settle() returns the same.
+     */
+    public function testSettleOfACommittedBatchReturnsTheCommitsPubAckAndWritesNothing(): void
+    {
+        $batchId = '';
+        [$client, , $transport] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['op']) {
+                0 => [self::ack(0, 10)],
+                2 => [self::pubAck(12, $batchId, 2)],
+                default => [],
+            };
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+        $fast->commit('fi.events', 'm-2')->await();
+        $writes = count($transport->writes);
+
+        foreach ([$fast->settle()->await(), $fast->settle()->await()] as $end) {
+            self::assertFalse($end->nothingSent());
+            self::assertSame(2, $end->pubAck?->batchCount);
+            self::assertSame(12, $end->pubAck->seq);
+            self::assertNull($end->failure);
+        }
+        self::assertCount($writes, $transport->writes, 'nothing is written');
+    }
+
+    /**
+     * T5 (#326): settle() after a commit answered with 10208 returns that error as the failure (a JetStreamException
+     * with err_code 10208), no PubAck, and writes nothing.
+     */
+    public function testSettleAfterACommitAnsweredWith10208ReturnsTheErrorAndWritesNothing(): void
+    {
+        [$client, , $transport] = $this->connect(static fn(array $m): array => match ($m['op']) {
+            0 => [self::ack(0, 10)],
+            2 => [self::UNKNOWN_BATCH],
+            default => [],
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $fast->add('fi.events', 'm-1')->await();
+        try {
+            $fast->commit('fi.events', 'm-2')->await();
+            self::fail('expected the commit to fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(10208, $e->getErrCode());
+        }
+        $writes = count($transport->writes);
+
+        $end = $fast->settle()->await();
+
+        self::assertFalse($end->nothingSent());
+        self::assertNull($end->pubAck);
+        self::assertInstanceOf(JetStreamException::class, $end->failure);
+        self::assertSame(JetStreamException::class, $end->failure::class);
+        self::assertSame(10208, $end->failure->getErrCode());
+        self::assertSame(400, $end->failure->getCode());
+        self::assertCount($writes, $transport->writes, 'nothing is written');
+    }
+
+    /**
+     * T6 and T10 (#326): an EOB commit that gets no answer fails settle() with a TimeoutException after the ack
+     * timeout, and its inbox is released; settle() may be called again, and then sends a new EOB commit at the next
+     * batch sequence, `4.3`, and returns the PubAck that answers it.
+     */
+    public function testSettleWithoutAnAnswerTimesOutAndASecondSettleSendsTheNextEob(): void
+    {
+        $batchId = '';
+        [$client, $server, , $fast] = $this->timedOutStall(static fn(array $m): array => [], $batchId);
+        $written = count($server->messages);
+
+        try {
+            $fast->settle()->await();
+            self::fail('expected a TimeoutException');
+        } catch (TimeoutException $e) {
+            self::assertStringContainsString('no reply to the EOB commit at batch sequence 3 within 300 ms', $e->getMessage());
+        }
+        self::assertSame(['3.3'], array_slice($server->sequenceAndOperations(), $written), 'the EOB commit, and no ping');
+        self::assertSame(2, $server->subscribes);
+        self::assertSame((string) $server->sid, $server->unsubscribes[1] ?? null, 'the inbox is released');
+        self::assertNotContains($server->sid, self::subscriptionsOf($client));
+
+        $server->respondWith(static fn(array $m): array => $m['op'] === 3 ? [self::pubAck(2, $batchId, 3)] : []);
+        $end = $fast->settle()->await();
+
+        self::assertSame(['1.0', '2.1', '3.3', '4.3'], self::withoutPings($server));
+        self::assertSame(3, $end->pubAck?->batchCount);
+        self::assertNull($end->failure);
+        self::assertSame(3, $server->subscribes);
+    }
+
+    /**
+     * T7 (#326): a flow ack answers the EOB commit first and the PubAck follows 50 ms later: the flow ack does not end
+     * the wait, and settle() returns the PubAck.
+     */
+    public function testAFlowAckDoesNotEndTheWaitOfSettle(): void
+    {
+        $batchId = '';
+        [, $server, , $fast] = $this->timedOutStall(static fn(array $m): array => $m['op'] === 3 ? [self::ack(2, 1)] : [], $batchId, 600);
+
+        $settling = $fast->settle();
+        self::settle();
+        self::assertFalse($settling->isComplete(), 'the flow ack does not end the wait');
+        $server->reply($server->replySubject(3, 3), self::pubAck(2, $batchId, 2));
+        $end = $settling->await();
+
+        self::assertSame(['1.0', '2.1', '3.3'], self::withoutPings($server));
+        self::assertSame(2, $end->pubAck?->batchCount);
+        self::assertNull($end->failure);
+    }
+
+    /**
+     * T8 (#326, case I): settle() on a disconnected client fails with the subscribe's ConnectionException and writes
+     * nothing.
+     */
+    public function testSettleOnADisconnectedClientFailsWithTheSubscribesErrorAndWritesNothing(): void
+    {
+        $batchId = '';
+        [$client, , $transport, $fast] = $this->timedOutStall(static fn(array $m): array => [], $batchId);
+        $client->disconnect()->await();
+        $writes = count($transport->writes);
+
+        try {
+            $fast->settle()->await();
+            self::fail('expected a ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertSame(ConnectionException::class, $e::class);
+            self::assertSame('Connection is not open', $e->getMessage());
+        }
+        self::assertCount($writes, $transport->writes, 'nothing is written');
+    }
+
+    /**
+     * (#326) A read that fails while settle() waits (the server ends the connection with a fatal -ERR at the EOB
+     * commit `3.3`, and the client reconnects) fails settle() with the read's error, as the commit's wait does, and
+     * the inbox is released on the new connection. A second settle() then sends `4.3` on the new connection and
+     * returns the PubAck that answers it.
+     */
+    public function testAReadThatFailsWhileSettleWaitsFailsItWithTheReadsError(): void
+    {
+        $batchId = '';
+        [, $server, $transport, $fast] = $this->timedOutStall(static fn(array $m): array => [], $batchId, options: self::RECONNECTING);
+        $transport->enqueueOnWriteContaining['.3.3.$FI'] = self::STALE_AND_RECONNECT;
+
+        try {
+            $fast->settle()->await();
+            self::fail('expected the read to fail settle()');
+        } catch (ConnectionException $e) {
+            self::assertSame("Server sent error frame: 'Stale Connection'", $e->getMessage());
+        }
+        self::assertSame(3, $server->subscribes, 'the SUB of settle(), and the one the reconnect replayed');
+        self::assertSame((string) $server->sid, $server->unsubscribes[1] ?? null, 'the inbox is released on the new connection');
+
+        $server->respondWith(static fn(array $m): array => $m['op'] === 3 ? [self::pubAck(2, $batchId, 3)] : []);
+        $end = $fast->settle()->await();
+
+        self::assertSame(['1.0', '2.1', '3.3', '4.3'], self::withoutPings($server));
+        self::assertSame(3, $end->pubAck?->batchCount);
+        self::assertNull($end->failure);
+    }
+
+    /**
+     * T9 (#326): the EOB commit is answered with a gap, and the PubAck count 1 follows 50 ms later: the gap does not
+     * end the wait, and settle() returns the PubAck with a FastBatchException carrying it, the gap as its previous.
+     */
+    public function testAGapAnsweringTheEobOfSettleWaitsForItsPubAck(): void
+    {
+        $batchId = '';
+        [, $server, , $fast] = $this->timedOutStall(static fn(array $m): array => $m['op'] === 3 ? ['{"type":"gap","last_seq":2,"seq":3}'] : [], $batchId, 600);
+
+        $settling = $fast->settle();
+        self::settle();
+        self::assertFalse($settling->isComplete(), 'the gap does not end the wait');
+        $server->reply($server->replySubject(3, 3), self::pubAck(1, $batchId, 1));
+        $end = $settling->await();
+
+        self::assertSame(['1.0', '2.1', '3.3'], self::withoutPings($server));
+        self::assertFalse($end->nothingSent());
+        self::assertSame(1, $end->pubAck?->batchCount);
+        self::assertInstanceOf(FastBatchException::class, $end->failure);
+        self::assertSame(1, $end->failure->pubAck?->batchCount);
+        $gap = $end->failure->getPrevious();
+        self::assertInstanceOf(FastBatchException::class, $gap);
+        self::assertSame(3, $gap->batchSequence);
+
+        try {
+            $fast->add('fi.first', 'm-4')->await();
+            self::fail('expected the settled publisher to refuse');
+        } catch (FastBatchException $e) {
+            self::assertStringContainsString('is closed: the server ended it', $e->getMessage());
+            self::assertSame(1, $e->pubAck?->batchCount);
+        }
+    }
+
+    /**
+     * T11 (#326): a first add() or a lone commit() that failed at the control inbox's subscribe (the client not
+     * connected yet) sent nothing: settle() says so and writes nothing at all.
+     */
+    #[DataProvider('startOrCommit')]
+    public function testSettleAfterTheSubscribeOfTheFirstCallFailedSaysNothingWasSent(bool $commit): void
+    {
+        $transport = new FakeTransport([self::INFO_2_14 . "\r\n", "PONG\r\n"]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 2_000, pingIntervalSeconds: 0), $transport));
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        try {
+            $commit ? $fast->commit('fi.events', 'm-1')->await() : $fast->add('fi.events', 'm-1')->await();
+            self::fail('expected the subscribe to fail');
+        } catch (ConnectionException $e) {
+            self::assertSame('Connection is not open', $e->getMessage());
+        }
+
+        $end = $fast->settle()->await();
+
+        self::assertTrue($end->nothingSent());
+        self::assertSame([], $transport->writes);
+    }
+
+    /**
+     * T12 (#326): a first message over max_payload was never written, at batch sequence 1: settle() sends the EOB
+     * commit at 2, the only message the server sees, and returns the 10208 that answers it as the failure.
+     */
+    public function testSettleAfterAFirstMessageThatWasNeverSentSendsTheEobAt2(): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => $m['op'] === 3 ? [self::UNKNOWN_BATCH] : []);
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        try {
+            $fast->add('fi.events', str_repeat('x', 1_048_577))->await();
+            self::fail('expected the first message to be refused');
+        } catch (ProtocolException) {
+            // Not written; the publisher is closed at batch sequence 1.
+        }
+
+        $end = $fast->settle()->await();
+
+        self::assertSame(['2.3'], $server->sequenceAndOperations());
+        self::assertSame('fi.events', $server->messages[0]['subject']);
+        self::assertNull($end->pubAck);
+        self::assertSame(10208, $end->failure?->getErrCode());
+    }
+
+    /**
+     * T13 (#326): a commit answered with a gap and the PubAck count 1 throws; settle() then returns that PubAck and
+     * the same FastBatchException, and writes nothing.
+     */
+    public function testSettleAfterACommitEndedByAGapReturnsThePubAckAndTheExceptionAndWritesNothing(): void
+    {
+        $batchId = '';
+        [$client, $server, $transport] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['op']) {
+                0 => [self::ack(0, 10)],
+                2 => ['{"type":"gap","last_seq":2,"seq":3}', self::pubAck(1, $batchId, 1)],
+                default => [],
+            };
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+        $fast->add('fi.events', 'm-2')->await();
+        $thrown = null;
+        try {
+            $fast->commit('fi.events', 'm-3')->await();
+            self::fail('expected the batch to have ended');
+        } catch (FastBatchException $e) {
+            $thrown = $e;
+        }
+        $writes = count($transport->writes);
+
+        $end = $fast->settle()->await();
+
+        self::assertSame(1, $end->pubAck?->batchCount);
+        self::assertInstanceOf(FastBatchException::class, $end->failure);
+        self::assertSame($thrown->getMessage(), $end->failure->getMessage());
+        self::assertSame(1, $end->failure->pubAck?->batchCount);
+        self::assertInstanceOf(FastBatchException::class, $end->failure->getPrevious());
+        self::assertSame(3, $end->failure->getPrevious()->batchSequence);
+        self::assertCount($writes, $transport->writes, 'nothing is written');
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * T14 (#326): settle() after a stall that timed out, while three replies arrive 50 ms apart: an error PubAck
+     * (10054) on message 2's reply subject, a gap on the EOB commit's, and the PubAck count 1 on the EOB commit's.
+     * Neither the refusal nor the gap ends the wait: settle() returns the PubAck with a FastBatchException whose
+     * previous is the refusal (err_code 10054, batch sequence 2).
+     */
+    public function testARefusalAndAGapReadWhileSettleWaitsDoNotEndItsWait(): void
+    {
+        $batchId = '';
+        [, $server, , $fast] = $this->timedOutStall(static fn(array $m): array => [], $batchId, 600);
+
+        $settling = $fast->settle();
+        self::settle();
+        $server->reply($server->replySubject(2, 1), self::MESSAGE_TOO_BIG);
+        self::settle();
+        $server->reply($server->replySubject(3, 3), '{"type":"gap","last_seq":2,"seq":3}');
+        self::settle();
+        self::assertFalse($settling->isComplete(), 'neither the refusal nor the gap ends the wait');
+        $server->reply($server->replySubject(3, 3), self::pubAck(1, $batchId, 1));
+        $end = $settling->await();
+
+        self::assertSame(['1.0', '2.1', '3.3'], self::withoutPings($server));
+        self::assertFalse($end->nothingSent());
+        self::assertSame(1, $end->pubAck?->batchCount);
+        self::assertInstanceOf(FastBatchException::class, $end->failure);
+        $refused = $end->failure->getPrevious();
+        self::assertInstanceOf(FastBatchException::class, $refused);
+        self::assertSame(10054, $refused->getErrCode());
+        self::assertSame(2, $refused->batchSequence);
+    }
+
+    /**
+     * (#326, case M) settle() on an open batch where nothing failed ends it as close() does, on the subscription it
+     * has: the EOB commit `4.3` after three adds, no second SUB, the PubAck count 3 with no failure, the inbox released
+     * and the publisher closed. A second settle() returns the same and writes nothing.
+     */
+    public function testSettleOfAnOpenBatchEndsItWithAnEobOnItsOwnSubscription(): void
+    {
+        $batchId = '';
+        [$client, $server, $transport] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['op']) {
+                0 => [self::ack(0, 10)],
+                3 => [self::pubAck(3, $batchId, 3)],
+                default => [],
+            };
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $batchId = $fast->batchId();
+        for ($i = 1; $i <= 3; ++$i) {
+            $fast->add('fi.events', 'm-' . $i)->await();
+        }
+
+        $end = $fast->settle()->await();
+
+        self::assertSame(3, $end->pubAck?->batchCount);
+        self::assertNull($end->failure);
+        self::assertSame(['1.0', '2.1', '3.1', '4.3'], $server->sequenceAndOperations());
+        self::assertSame(1, $server->subscribes);
+        self::assertSame([(string) $server->sid], $server->unsubscribes);
+        self::assertTrue($fast->isClosed());
+
+        $writes = count($transport->writes);
+        self::assertSame(3, $fast->settle()->await()->pubAck?->batchCount);
+        self::assertCount($writes, $transport->writes);
+    }
+
+    /**
+     * (#326) The answer to an earlier EOB commit comes late, while a second settle() waits for its own: the PubAck
+     * count 2 on `3.3` counts every message sent for the EOB commit it answers, so it ends the second settle() with no
+     * failure.
+     */
+    public function testALateAnswerToAnEarlierEobCommitCountsForTheEobItAnswers(): void
+    {
+        $batchId = '';
+        [, $server, , $fast] = $this->timedOutStall(static fn(array $m): array => [], $batchId);
+        try {
+            $fast->settle()->await();
+            self::fail('expected a TimeoutException');
+        } catch (TimeoutException) {
+            // The first EOB commit, 3.3, got no answer in time.
+        }
+
+        $settling = $fast->settle();
+        self::settle();
+        $server->reply($server->replySubject(3, 3), self::pubAck(2, $batchId, 2));
+        $end = $settling->await();
+
+        self::assertSame(['1.0', '2.1', '3.3', '4.3'], self::withoutPings($server));
+        self::assertSame(2, $end->pubAck?->batchCount);
+        self::assertNull($end->failure);
+    }
+
+    /**
+     * (#326) A first add() answered with a plain PubAck (a server before 2.14 stored it as a plain publish): settle()
+     * returns that PubAck with the UnsupportedFeatureException, and writes nothing.
+     */
+    public function testSettleAfterAPlainPubAckReturnsItWithTheUnsupportedFeatureException(): void
+    {
+        [$client, , $transport] = $this->connect(static fn(array $m): array => ['{"stream":"NB","seq":1}']);
+        $fast = $client->jetStream()->fastPublisher();
+        try {
+            $fast->add('fi.events', 'm-1')->await();
+            self::fail('expected the first add() to fail');
+        } catch (UnsupportedFeatureException) {
+            // The server stored the message as a plain publish.
+        }
+        $writes = count($transport->writes);
+
+        $end = $fast->settle()->await();
+
+        self::assertSame(1, $end->pubAck?->seq);
+        self::assertNull($end->pubAck->batchCount);
+        self::assertInstanceOf(UnsupportedFeatureException::class, $end->failure);
+        self::assertCount($writes, $transport->writes);
+    }
+
+    /**
+     * (#326) In gap mode `ok`, a gap read while settle() waits goes to onError, and the PubAck count 2 that follows it
+     * on the EOB commit `3.3` ends settle() with no failure.
+     */
+    public function testSettleHandsTheNoticesItReadToOnError(): void
+    {
+        $batchId = '';
+        $notices = [];
+        [, , , $fast] = $this->timedOutStall(
+            static function (array $m) use (&$batchId): array {
+                return $m['op'] === 3 ? ['{"type":"gap","last_seq":2,"seq":3}', self::pubAck(2, $batchId, 2)] : [];
+            },
+            $batchId,
+            continueOnGap: true,
+            onError: static function (FastBatchException $notice) use (&$notices): void {
+                $notices[] = $notice;
+            },
+        );
+
+        $end = $fast->settle()->await();
+
+        self::assertSame(2, $end->pubAck?->batchCount);
+        self::assertNull($end->failure);
+        self::assertCount(1, $notices);
+        self::assertSame(3, $notices[0]->batchSequence);
+    }
+
+    /**
+     * (#326) An EOB commit of settle() that cannot be sent, on an open batch after one add(): settle() fails with the
+     * send's error and closes the publisher; only `1.0` was sent, its inbox is released, and add(), commit() and
+     * close() then fail with "is closed: its EOB commit could not be sent", that error as their previous, without
+     * writing anything.
+     */
+    public function testAnEobCommitOfSettleThatCannotBeSentClosesThePublisher(): void
+    {
+        [$client, $server, $transport] = $this->connect(static fn(array $m): array => $m['op'] === 0 ? [self::ack(0, 10)] : [], options: ['reconnectEnabled' => false]);
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $fast->add('fi.events', 'm-1')->await();
+        $transport->throwOnWriteContaining = '.2.3.$FI';
+
+        $failure = null;
+        try {
+            $fast->settle()->await();
+            self::fail('expected settle() to fail');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Reconnect is disabled', $e->getMessage());
+            $failure = $e;
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0'], $server->sequenceAndOperations(), 'the EOB commit was not sent');
+        self::assertSame(1, $server->subscribes, 'settle() uses the subscription the batch has');
+        self::assertNotContains($server->sid, self::subscriptionsOf($client), 'the inbox is released');
+
+        $writes = count($transport->writes);
+        foreach ([fn() => $fast->add('fi.events', 'm-2')->await(), fn() => $fast->commit('fi.events', 'm-2')->await(), fn() => $fast->close()->await()] as $call) {
+            try {
+                $call();
+                self::fail('expected the closed publisher to refuse');
+            } catch (JetStreamException $e) {
+                self::assertStringContainsString('is closed: its EOB commit could not be sent', $e->getMessage());
+                self::assertSame($failure, $e->getPrevious());
+            }
+        }
+        self::assertCount($writes, $transport->writes, 'nothing is written after the failed EOB commit');
+    }
+
+    /**
+     * @return iterable<string, array{?string, class-string<\Throwable>|null, string}>
+     */
+    public static function inboxRejectionsAtSettle(): iterable
+    {
+        yield 'the limit gone: the PubAck' => [null, null, ''];
+        yield 'still at the subscription limit: the rejection' => [
+            'maximum subscriptions exceeded',
+            SubscriptionLimitException::class,
+            'because the connection is at its subscription limit',
+        ];
+        yield 'a permissions violation now: the new rejection' => [
+            'Permissions Violation for Subscription to "{subject}"',
+            ConnectionException::class,
+            'Permissions Violation for Subscription to',
+        ];
+    }
+
+    /**
+     * (#326) The server rejected the control inbox of the first add() for the subscription limit, which closed the
+     * publisher with `1.0` sent. settle() subscribes the inbox again, sends the EOB commit `2.3`, and what the new
+     * subscription gets decides, not the earlier rejection: accepted, settle() returns the PubAck count 1 that
+     * answers `2.3` with no failure; rejected again, it throws that rejection within 1 s (ack timeout 1.5 s), a
+     * permissions violation where the first was the limit. Either way the inbox is released.
+     *
+     * @param class-string<\Throwable>|null $class
+     */
+    #[DataProvider('inboxRejectionsAtSettle')]
+    public function testSettleAfterARejectedControlInboxAnswersWithWhatItsNewSubscriptionGets(?string $rejection, ?string $class, string $message): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => []);
+        $server->rejectSubscriptionWith = 'maximum subscriptions exceeded';
+        $fast = $client->jetStream()->fastPublisher(ackTimeoutMs: 1_500);
+        $batchId = $fast->batchId();
+        try {
+            $fast->add('fi.events', 'm-1')->await();
+            self::fail('expected the rejected inbox to fail the add()');
+        } catch (SubscriptionLimitException) {
+            // The publisher is closed, with `1.0` sent.
+        }
+
+        $server->rejectSubscriptionWith = $rejection;
+        $server->respondWith(static fn(array $m): array => $rejection === null && $m['op'] === 3 ? [self::pubAck(1, $batchId, 1)] : []);
+
+        $startNs = hrtime(true);
+        if ($class === null) {
+            $end = $fast->settle()->await();
+            self::assertSame(1, $end->pubAck?->batchCount);
+            self::assertNull($end->failure);
+        } else {
+            try {
+                $fast->settle()->await();
+                self::fail('expected the rejected inbox to fail settle()');
+            } catch (\Throwable $e) {
+                self::assertSame($class, $e::class, $e->getMessage());
+                self::assertStringContainsString('Fast batch publish failed', $e->getMessage());
+                self::assertStringContainsString($message, $e->getMessage());
+            }
+            self::assertLessThan(1.0, (hrtime(true) - $startNs) / 1e9, 'it does not wait for the ack timeout');
+        }
+
+        self::assertSame(['1.0', '2.3'], $server->sequenceAndOperations());
+        self::assertSame(2, $server->subscribes);
+        self::assertNotContains($server->sid, self::subscriptionsOf($client), 'the inbox is released');
+        self::assertTrue($fast->isClosed());
     }
 }

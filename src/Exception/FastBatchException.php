@@ -12,8 +12,11 @@ use IDCT\NATS\JetStream\Models\PubAck;
  *
  * - The batch ended before its commit: {@see $pubAck} is the PubAck the server ended it with. Its `batchCount` is the
  *   batch sequence the server stopped at; in gap mode `fail` every message up to it was stored, in order. That
- *   happens after a gap or a failed per-message check (`Nats-Expected-*`) in gap mode `fail`, and after a repeated
- *   batch sequence in either mode. {@see getPrevious()} is the notice that announced the end, when it came.
+ *   happens in gap mode `fail` after a gap, and after a message the server refused: for a failed per-message check
+ *   (`Nats-Expected-*`), or for a check it makes before the message reaches the batch (a sealed stream, a server or
+ *   account limit, a message over the stream's `max_msg_size`, batch publishing disabled on the stream). It also
+ *   happens after a repeated batch sequence in either mode. {@see getPrevious()} is the notice that announced the
+ *   end, when it came.
  * - A notice: a gap (messages lost between two batch sequences) or a message the stream refused (its `err_code`, for
  *   instance 10071 for a wrong last sequence). {@see $batchSequence} is the batch sequence it is about. In gap mode
  *   `ok` notices go to the publisher's `onError` callback and the batch goes on.
