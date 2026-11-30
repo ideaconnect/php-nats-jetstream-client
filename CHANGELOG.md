@@ -58,6 +58,22 @@ of the next release that names the release and the entry it corrects.
   connection and reconnected. Each now reaches the subscription it matches, with its subject and reply
   subject whole. The split stays one `preg_split()` (#163), and measured no slower.
 
+### Testing & CI
+
+- `[docs]` CI's Mutation job (about 84 minutes) runs on `main` after a merge and on `workflow_dispatch`, not on pull
+  requests; `push` starts CI on `main` only, and a newer commit of a pull request cancels its older run (#308).
+  Before pushing, run Infection on your changed lines: `INFECTION_DIFF_BASE=origin/main composer infection`.
+
+### Documentation
+
+- `[docs]` 2.36.0's "Stream Message Get" README snippet and `examples/stream-message-get.php` ended their walk on
+  any 404, so a stream that does not exist (err_code 10059, "stream not found") looked like the end of the
+  subject (err_code 10037, "no message found"). Both now check `getErrCode() !== 10037` and rethrow every other
+  error, a missing stream included. `testGetNextMessageForSubjectWalksASubjectLive` gained a live assertion that a
+  stream that does not exist still fails with code 404 and err_code 10059 (#302).
+
+## [2.36.2] - 2026-11-29
+
 ### Changed
 
 - Internal: `JetStreamContext::diagnoseNoResponders()`'s question wait and `watchTheConnectionUntil()`'s watch after
@@ -65,6 +81,21 @@ of the next release that names the release and the entry it corrects.
   `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
   which the helper awaits only until the next look, the same way it already awaited the question. No public API or
   wire-format change; behavior is unchanged.
+
+### Fixed
+
+- `[bugfix]` `StreamConfiguration::metadata()` and `ConsumerConfiguration::metadata()` (and the array-based
+  `createStream()`, `updateStream()`, the KV and Object Store bucket `create()` calls that hand their config on to
+  `createStream()`, `createConsumer()`, `createEphemeralConsumer()` and `createPushConsumer()`) sent an array
+  `metadata` as a JSON list whenever it was empty or keyed `0, 1, 2, ...`: the server's `metadata` is a
+  `map[string]string`, so nats-server 2.10 through 2.15 refused the whole stream or consumer create/update (#299).
+  `JetStreamContext` now casts a list `metadata` (empty or keyed `0, 1, ...`) to a JSON object before sending the
+  stream or consumer config to the server; a `stdClass` passed through the typed builders' `set('metadata', ...)`
+  escape hatch (e.g. symfony-nats-messenger's own workaround) is sent unchanged, and so is an array that is not a
+  list (any other key, including one starting with a NUL byte), which `json_encode()` already sends as an object.
+  The Object Store meta record (`publishMeta()`, #109) and the service discovery replies
+  (`encodeDiscoveryPayload()`) had the same gap for keys `0, 1, ...` (an empty map was already sent as an object);
+  both now send any list metadata as an object too.
 
 ## [2.36.1] - 2026-11-28
 
