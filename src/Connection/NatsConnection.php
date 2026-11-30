@@ -7058,7 +7058,7 @@ final class NatsConnection
         // The pool keeps what it has, and the first INFO received inside TLS fills it instead (a 2.12+ server sends
         // one right after the first PONG); an INFO that awaitInitialPong() read inside TLS ahead of the PONG seeds.
         $seedFromPlaintextInfo = $infoReadBeforeTlsUpgrade && $this->serverInfo === $initialInfo;
-        $this->discoveryAwaitsInfoInsideTls = $seedFromPlaintextInfo;
+        $this->discoveryAwaitsInfoInsideTls = $seedFromPlaintextInfo && self::sendsInfoAfterPong($this->serverInfo->version);
         if (!$seedFromPlaintextInfo && $this->serverInfo->connectUrls !== []) {
             $this->knownConnectUrls = $this->serverInfo->connectUrls;
         }
@@ -7101,6 +7101,19 @@ final class NatsConnection
         // Reconnected) for a failed initial connect that recovered here (#161).
         $this->everConnected = true;
         $this->startPingTimer();
+    }
+
+    /**
+     * Whether a server of this version sends an INFO right after the PONG that answers the first PING (nats-server
+     * 2.12 and later, as nats.go's sendsInfoAfterPong()). A version that does not parse counts as older.
+     */
+    private static function sendsInfoAfterPong(string $version): bool
+    {
+        if (preg_match('/^v?(\d+)\.(\d+)\.(\d+)/', $version, $m) !== 1) {
+            return false;
+        }
+
+        return (int) $m[1] > 2 || ((int) $m[1] === 2 && (int) $m[2] >= 12);
     }
 
     /**
