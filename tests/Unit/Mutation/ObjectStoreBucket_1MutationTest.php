@@ -543,7 +543,7 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
      * chunk however the in-loop flush decides, so the boundary stays invisible here under a fake transport.
      * The mutant is killed by testPutStopsPublishingChunksWhenAWindowFlushFails,
      * testASetUploadWindowStopsPublishingChunksWhenItsFlushFails (put() cases) and
-     * testObjectStoreHandsItsUploadWindowToTheHandle (put() case).
+     * testObjectStoreHandsItsUploadWindowToTheHandle (put() case), all in ObjectStoreBucketTest.
      */
     public function testPutPipelineFlushesAtDepthBoundary(): void
     {
@@ -573,7 +573,7 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
      * for the same reason as put()'s: the trailing flush still publishes every chunk, so the boundary stays
      * invisible here. The mutant is killed by testPutStreamStopsPublishingChunksWhenAWindowFlushFails,
      * testASetUploadWindowStopsPublishingChunksWhenItsFlushFails (putStream() cases) and
-     * testObjectStoreHandsItsUploadWindowToTheHandle (putStream() case).
+     * testObjectStoreHandsItsUploadWindowToTheHandle (putStream() case), all in ObjectStoreBucketTest.
      */
     public function testPutStreamPipelineFlushesAtDepthBoundary(): void
     {
