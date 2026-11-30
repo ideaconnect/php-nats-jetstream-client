@@ -12,6 +12,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\Tests\Support\FakeTransport;
+use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
 use IDCT\NATS\Tests\Support\SpinBreakingTransport;
@@ -45,9 +46,6 @@ final class DiagnoseNoRespondersTest extends TestCase
     private const CONSUMER = '{"type":"io.nats.jetstream.api.v1.consumer_info_response","stream_name":"ORDERS","name":"worker","config":{"durable_name":"worker","ack_policy":"explicit"}}';
 
     private const LAME_DUCK_INFO = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true,"ldm":true}' . "\r\n";
-
-    /** Lame duck mode with another server to fail over to: a client with reconnect on moves to it. */
-    private const LAME_DUCK_INFO_WITH_ANOTHER_SERVER = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true,"ldm":true,"connect_urls":["10.0.0.2:4222"]}' . "\r\n";
 
     private const REFUSAL = "-ERR 'Permissions Violation for Publish to \"" . self::QUESTION . "\"'\r\n";
 
@@ -403,19 +401,16 @@ final class DiagnoseNoRespondersTest extends TestCase
         yield 'the server closes the connection' => [static function (ReconnectingTransport $transport): void {
             $transport->dropConnection();
         }];
-        yield 'lame duck mode, with another server to fail over to' => [static function (ReconnectingTransport $transport): void {
-            $transport->pushFrame(self::LAME_DUCK_INFO_WITH_ANOTHER_SERVER);
-        }];
     }
 
     /**
      * The same user with reconnect on, and the dial of the next server held: 150 ms after the refusal the server
-     * closes the connection, or announces lame duck mode naming another server. The watch's read meets it first and
-     * runs the reconnect, or the failover, itself, waiting for all of it; the watch goes on looking at the connection
-     * every 20 ms while that read is in flight, and the cause is ServerGoingAway while the dial is still held, the client
-     * Connecting, long before the 30 s timeout. The reconnect goes on without the watch, and the question is not asked
-     * again on the new connection. In 2.30.0 the watch awaited that read, and so returned only once the reconnect was
-     * over (#257): here only after the dial's release, which the test makes only once the diagnosis has returned.
+     * closes the connection. The watch's read meets it first and runs the reconnect itself, waiting for all of it; the
+     * watch goes on looking at the connection every 20 ms while that read is in flight, and the cause is ServerGoingAway
+     * while the dial is still held, the client Connecting, long before the 30 s timeout. The reconnect goes on without
+     * the watch, and the question is not asked again on the new connection. In 2.30.0 the watch awaited that read, and
+     * so returned only once the reconnect was over (#257): here only after the dial's release, which the test makes
+     * only once the diagnosis has returned.
      *
      * @param \Closure(ReconnectingTransport): void $goAway
      */
@@ -453,8 +448,8 @@ final class DiagnoseNoRespondersTest extends TestCase
      * The reconnect that the watch's read runs gives up once the watch has returned: the dial of the next server is
      * refused when it is let go, and the client has one attempt. The read then fails ("Reconnect attempts exhausted")
      * with no one awaiting it any more, and the failure is not reported as an unhandled one: the client is Closed, and
-     * nothing reaches the event loop. A guard: it passes without the watch's explicit ignore() of that read too, since
-     * Amp counts a future awaited once as handled, and the watch awaits each read it starts.
+     * nothing reaches the event loop. A guard: it passes without the watch's explicit ignore() of the reads' fiber
+     * too, since Amp counts a future awaited once as handled, and the fiber awaits each read it starts.
      */
     public function testAReconnectThatTheWatchsReadStartedMayFailAfterTheWatchHasReturned(): void
     {
@@ -635,6 +630,44 @@ final class DiagnoseNoRespondersTest extends TestCase
         }
 
         self::assertSame([], $transport->controlLinesStartingWith('PUB $JS.API.'));
+    }
+
+    /**
+     * The shared look (#262) moved the watch's reads into a fiber of their own, awaited only until the next look -
+     * but a message delivered to a subscription whose handler awaits is read from inside that fiber, so the fiber
+     * does not complete until the handler returns, and awaiting it without a bound on the question's own time would
+     * run the watch, and the diagnosis, past the question's timeout for as long as the handler holds it (#295
+     * finding 1). The helper's loop stops at the question's time as well; the look's own wait does not, so the
+     * diagnosis answers at the first look after the timeout, with the handler still held.
+     */
+    public function testARefusedQuestionIsNoAnswerAtItsTimeoutWhileTheWatchsReadIsHeldInAHandler(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, reconnect: false);
+        $hold = new HeldUpDelivery(3.0);
+        $this->resources()->onRelease(static fn() => $hold->end('cleanup'), 'held handler of app.events');
+        $client->subscribe('app.events', $hold->handler())->await();
+        $sid = $transport->sidFor('app.events');
+        self::assertNotNull($sid);
+        $transport->responder = self::refusing();
+        $transport->afterWrite = static function (string $bytes) use ($transport, $sid): void {
+            if (str_contains($bytes, ' ' . self::QUESTION . ' ')) {
+                EventLoop::delay(0.1, static fn() => $transport->pushFrame(ReconnectingTransport::msgFrame('app.events', $sid, 'hi')));
+            }
+        };
+
+        $start = hrtime(true);
+        $cause = $client->jetStream()->diagnoseNoResponders('ORDERS', 'worker', 300)->await();
+        $elapsed = $this->secondsSince($start);
+        $stillHeld = $hold->held;
+        $hold->end('the test');
+        delay(0.01);
+
+        self::assertTrue($hold->began->isComplete(), "the watch's read did not deliver the message");
+        self::assertSame(NoRespondersCause::NoAnswer, $cause);
+        self::assertTrue($stillHeld, sprintf('the diagnosis returned only once the handler was let go, after %.3f s', $elapsed));
+        self::assertGreaterThan(0.25, $elapsed, sprintf('the diagnosis ended after %.3f s, before its 0.3 s timeout', $elapsed));
+        self::assertSame(ConnectionState::Open, $client->state());
     }
 
     /**

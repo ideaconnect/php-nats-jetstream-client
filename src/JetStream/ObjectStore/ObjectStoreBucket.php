@@ -9,6 +9,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\DecodesApiErrors;
 use IDCT\NATS\JetStream\JetStreamApi;
@@ -180,11 +181,11 @@ final class ObjectStoreBucket
      * allowed - nats.go permits re-pointing an alias (a link stores no chunks, nothing is
      * orphaned) - or no record at all. The lookup does NOT swallow errors: a transient lookup
      * failure read as "name free" would let the publish overwrite a live object anyway - the exact
-     * loss this guard exists to prevent - so only a definitive 404 means free.
+     * loss this guard exists to prevent - so only a 404 for the record (not for the stream) means free.
      */
     private function assertNameFreeForLink(string $name): void
     {
-        // fetchInfo(swallowErrors: false) maps a definitive 404 to null and PROPAGATES everything
+        // fetchInfo(swallowErrors: false) maps a 404 for the record to null and PROPAGATES everything
         // else (a transient 503 must fail the addLink, not read as "name free").
         $existing = $this->fetchInfo($name, false);
 
@@ -766,6 +767,10 @@ final class ObjectStoreBucket
     /**
      * Retrieves object metadata only.
      *
+     * Returns null when the object has no record. A store whose stream does not exist (never created,
+     * or deleted since this handle was made) fails with a {@see JetStreamException} with code 404 and
+     * err_code {@see ApiErrCode::STREAM_NOT_FOUND} (#303).
+     *
      * @return Future<ObjectInfo|null>
      */
     public function info(string $name): Future
@@ -820,8 +825,9 @@ final class ObjectStoreBucket
 
     /**
      * Leader STREAM.MSG.GET read of the latest meta record under an exact meta SUBJECT, with the
-     * same metadata/seq hydration as {@see fetchInfo()} (which delegates here); a definitive 404
-     * maps to null, every other error propagates. list()'s per-subject 503 fallback must query the
+     * same metadata/seq hydration as {@see fetchInfo()} (which delegates here); a 404 maps to null
+     * unless it says the stream does not exist (err_code 10059, #303), and every other error
+     * propagates. list()'s per-subject 503 fallback must query the
      * subject the stream enumeration reported VERBATIM: decoding its token to a name and letting
      * the padded re-encode rebuild the subject is lossy for non-canonical (unpadded base64url)
      * tokens written by other clients - the rebuilt subject 404s and the record silently vanishes
@@ -832,7 +838,7 @@ final class ObjectStoreBucket
         try {
             $response = $this->requestStreamMessage($subject);
         } catch (JetStreamException $e) {
-            if ($e->getCode() === 404) {
+            if ($e->getCode() === 404 && $e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
                 return null;
             }
 
@@ -1034,21 +1040,22 @@ final class ObjectStoreBucket
 
             // Fast path (#110): one batched multi_last Direct Get (ADR-31) returns the latest meta record
             // of every object in a single request/reply, instead of one Direct Get round-trip per object.
-            // Gated on server support (batched Direct Get needs NATS 2.11+); older servers take the
-            // per-subject fan-out below. The returned objects and deleted-filtering are identical.
+            // It is always tried (#272): the reply, not the connected server's version, shows whether the
+            // server that answers serves batched Direct Get (ADR-44). The returned objects and
+            // deleted-filtering of both paths are identical.
             $infos = null;
-            if ($this->jetStream->supportsBatchedDirectGet()) {
-                try {
-                    /** @var list<?ObjectInfo> $infos */
-                    $infos = $this->listBatched($subjects);
-                } catch (JetStreamException $e) {
-                    if ($e->getCode() !== 503) {
-                        throw $e;
-                    }
-                    // The STREAM (not the server) lacks Direct Get - allow_direct disabled / legacy
-                    // interop bucket, invisible to the server-version gate. Fall through to the
-                    // per-subject fan-out, whose lookups fall back to the leader STREAM.MSG.GET.
+            try {
+                /** @var list<?ObjectInfo> $infos */
+                $infos = $this->listBatched($subjects);
+            } catch (UnsupportedFeatureException) {
+                // The reply shows the server does not serve batched Direct Get (before 2.11). Fall through to
+                // the per-subject fan-out, which every server with Direct Get answers.
+            } catch (JetStreamException $e) {
+                if ($e->getCode() !== 503) {
+                    throw $e;
                 }
+                // The STREAM lacks Direct Get - allow_direct disabled / legacy interop bucket. Fall through
+                // to the per-subject fan-out, whose lookups fall back to the leader STREAM.MSG.GET.
             }
 
             if ($infos === null) {
@@ -1108,7 +1115,8 @@ final class ObjectStoreBucket
      * before the caller's deleted-filtering: each reply body is the raw meta JSON (as with a single
      * Direct Get), the revision is read off the Nats-Sequence header, a nameless/malformed record is
      * dropped, and objects with no stored record are simply absent from the batch reply (mirroring the
-     * fan-out's 404-skip). Only reached when {@see JetStreamContext::supportsBatchedDirectGet()}.
+     * fan-out's 404-skip). Tried first by list(), which takes the fan-out when this throws the
+     * {@see UnsupportedFeatureException} of a server without batched Direct Get.
      *
      * @param list<string> $subjects
      * @return list<ObjectInfo>
@@ -1216,11 +1224,18 @@ final class ObjectStoreBucket
     private function publishMeta(string $name, array $info): void
     {
         // The official Object Store meta schema declares `metadata` as a map with `omitempty`. PHP's
-        // json_encode([]) emits a JSON array (`"metadata":[]`), which the Go client cannot unmarshal into
+        // json_encode() of a list array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
+        // list (`"metadata":[]`, `"metadata":["x"]`), which the Go client cannot unmarshal into
         // map[string]string ("object-store meta information invalid"). Omit an empty map so the record
-        // stays interoperable with the `nats` CLI / nats.go (#109).
+        // stays interoperable with the `nats` CLI / nats.go (#109), and cast any other list metadata to a
+        // JSON object so keys 0, 1, ... survive the round trip too (#299). A non-list array (any other
+        // key, including one starting with a NUL byte) already serializes as a JSON object and is left
+        // alone: casting it to a stdClass would silently drop a NUL-leading name instead, since
+        // json_encode() skips such object properties as private or protected.
         if (($info['metadata'] ?? null) === []) {
             unset($info['metadata']);
+        } elseif (is_array($info['metadata'] ?? null) && array_is_list($info['metadata'])) {
+            $info['metadata'] = (object) $info['metadata'];
         }
 
         // Normalize a no-responders failure to JetStreamException(503) like jsRequest(), so a

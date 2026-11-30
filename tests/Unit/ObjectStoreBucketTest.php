@@ -13,6 +13,7 @@ use IDCT\NATS\JetStream\ObjectStore\ObjectStoreBucket;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreWatchOptions;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
+use IDCT\NATS\Tests\Support\ServerWithoutBatchedDirectGet;
 use PHPUnit\Framework\TestCase;
 
 final class ObjectStoreBucketTest extends TestCase
@@ -318,6 +319,68 @@ final class ObjectStoreBucketTest extends TestCase
 
         $writes = implode('||', $transport->writes);
         self::assertStringContainsString('"metadata":{"team":"brand"}', $writes);
+    }
+
+    public function testPutSerializesMetadataKeyedZeroOneAsJsonObject(): void
+    {
+        // #299: a metadata map keyed 0, 1, ... must serialize as a JSON object too, not just a non-empty one keyed
+        // by strings: json_encode() of ['0' => 'x'] emits a JSON list ("metadata":["x"]) the same way [] does.
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
+            sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($this->pubAck(2)), $this->pubAck(2)),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $this->putWithMetadata($client->jetStream()->objectStore('assets'), 'logo.txt', 'hello', ['0' => 'x']);
+
+        $writes = implode('||', $transport->writes);
+        self::assertStringContainsString('"metadata":{"0":"x"}', $writes);
+    }
+
+    /**
+     * #299 (review on #301, finding 1): a metadata name starting with a NUL byte is never a list key, so it must
+     * reach the wire as `json_encode()` already writes it, with the NUL byte escaped as `\u0000`. Casting the
+     * array to a `stdClass` instead would silently drop that name, because `json_encode()` skips a NUL-leading
+     * object property as private or protected.
+     */
+    public function testPutSerializesMetadataWithNulLeadingKeyAsJsonObject(): void
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
+            sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($this->pubAck(2)), $this->pubAck(2)),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $this->putWithMetadata($client->jetStream()->objectStore('assets'), 'logo.txt', 'hello', ['a' => 'b', "\0k" => 'v']);
+
+        $writes = implode('||', $transport->writes);
+        self::assertStringContainsString('"metadata":{"a":"b","\u0000k":"v"}', $writes);
+        self::assertStringNotContainsString('"metadata":{"a":"b"}', $writes, 'the NUL-leading name must not be dropped');
+    }
+
+    /**
+     * Calls put() with a metadata value typed `mixed`: the literal `['0' => 'x']` is `array<int,string>` to
+     * PHPStan (PHP stores the key '0' as int 0, `#299`'s whole point), while put()'s own docblock says
+     * `array<string,string>` - exactly the caller-side mismatch the bug describes. Routing it through a `mixed`
+     * parameter keeps that mismatch out of the assertion below, without touching put()'s own type.
+     */
+    private function putWithMetadata(ObjectStoreBucket $bucket, string $name, string $data, mixed $metadata): void
+    {
+        $bucket->put($name, $data, $metadata)->await();
     }
 
     public function testPutStreamReChunksAndComputesDigestIncrementally(): void
@@ -1150,8 +1213,8 @@ final class ObjectStoreBucketTest extends TestCase
 
         $emptyPage = '{"state":{"subjects":{}}}';
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -1169,6 +1232,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directMetaReply('logo.txt', $logoExtra, 7),
             $this->directMetaReply('old.txt', $oldExtra, 8),
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -1195,8 +1259,8 @@ final class ObjectStoreBucketTest extends TestCase
         $emptyPage = '{"state":{"subjects":{}}}';
         $extra = ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')];
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -1208,6 +1272,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directMetaReply('a.txt', $extra, 4),
             $this->directMetaReply('b.txt', $extra, 5),
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -1253,7 +1318,7 @@ final class ObjectStoreBucketTest extends TestCase
         ], JSON_THROW_ON_ERROR);
         // One batched reply stream on a single inbox (sid 3); the last frame carries Nats-Num-Pending: 0.
         // TWO active objects so the batch result is not silently truncated to a single entry.
-        $logoHdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $logoEnc . "\r\nNats-Sequence: 3\r\n\r\n";
+        $logoHdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $logoEnc . "\r\nNats-Sequence: 3\r\nNats-Num-Pending: 1\r\n\r\n";
         $docHdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $docEnc . "\r\nNats-Sequence: 4\r\nNats-Num-Pending: 0\r\n\r\n";
         $lh = strlen($logoHdrs);
         $dh = strlen($docHdrs);
@@ -1370,6 +1435,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directStatusReply(1, 503, 'No Responders'),                               // Direct Get -> 503
             sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($meta), $meta),                    // STREAM.MSG.GET fallback
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -1422,6 +1488,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directStatusReply(1, 503, 'No Responders'),                               // Direct Get -> 503
             sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($envelope), $envelope),            // STREAM.MSG.GET fallback
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -2208,8 +2275,8 @@ final class ObjectStoreBucketTest extends TestCase
             'state' => ['subjects' => ['$O.assets.M.' . $this->encodeName('doc.txt') => 1]],
         ], JSON_THROW_ON_ERROR);
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -2219,6 +2286,7 @@ final class ObjectStoreBucketTest extends TestCase
             sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen('{"state":{"subjects":{}}}'), '{"state":{"subjects":{}}}'), // terminator page
             $this->directStatusReply(3, 500, 'boom'),                                 // Direct Get -> non-404 error
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -2338,8 +2406,8 @@ final class ObjectStoreBucketTest extends TestCase
                 '$O.assets.M.' . $this->encodeName('logo.txt') => 1,
             ]],
         ], JSON_THROW_ON_ERROR);
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -2350,6 +2418,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directStatusReply(3, 404, 'message not found'),                    // gone.txt -> 404 (skipped)
             $this->directMetaReply('logo.txt', ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')], 4), // logo.txt -> present
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -2946,6 +3015,115 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * info()'s STREAM.MSG.GET fallback fails when the store's stream does not exist (#303), instead
+     * of reading the server's 404 "stream not found" (err_code 10059) as a missing object.
+     */
+    public function testInfoFallbackFailsWhenTheStoreDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->objectStore('assets')->info('doc.txt')->await();
+            self::fail('a store whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * info()'s STREAM.MSG.GET fallback still returns null for the server's other 404, "no message
+     * found" (err_code 10037), a real server's reply for a missing object.
+     */
+    public function testInfoFallbackReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $result = $client->jetStream()->objectStore('assets')->info('doc.txt')->await();
+
+        self::assertNull($result);
+    }
+
+    /**
+     * get() fails the same way through info()'s fallback (#303) when the store's stream does not
+     * exist.
+     */
+    public function testGetFailsWhenTheStoreDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->objectStore('assets')->get('doc.txt')->await();
+            self::fail('a store whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * get() returns null for the 404 "no message found" through info()'s fallback.
+     */
+    public function testGetReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $result = $client->jetStream()->objectStore('assets')->get('doc.txt')->await();
+
+        self::assertNull($result);
+    }
+
+    /**
      * fetchInfo returns null when decodeMetadataFromApiMessage returns null (empty data field).
      * Triggered via info() 503 fallback -> fetchInfo(name, false); response has no 'data' key.
      */
@@ -3083,8 +3261,8 @@ final class ObjectStoreBucketTest extends TestCase
         $badBody = 'NOT_VALID_JSON';
         $badReply = sprintf("HMSG _INBOX.x 3 %d %d\r\n%s%s\r\n", $bh, $bh + strlen($badBody), $badHdrs, $badBody);
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -3095,6 +3273,7 @@ final class ObjectStoreBucketTest extends TestCase
             $badReply,                                                                  // corrupt.txt -> non-JSON body
             $this->directMetaReply('good.txt', ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')], 4),
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -3955,5 +4134,51 @@ final class ObjectStoreBucketTest extends TestCase
             implode('', $transport->writes),
             'the fallback must query the meta record per subject',
         );
+    }
+
+    /**
+     * The reply decides, not the version (ADR-31, ADR-44, #272): the connected server reports 2.14.10, but the server
+     * that holds the bucket answers the batched multi_last request with ONE meta record and no Nats-Num-Pending
+     * header, as a server without batched Direct Get answers a batch request. list() takes the per-subject fan-out and
+     * lists both objects, instead of reading that lone record as the whole bucket.
+     */
+    public function testListFallsBackToFanOutWhenTheBatchedReplyLacksNumPending(): void
+    {
+        $logoEnc = $this->encodeName('logo.txt');
+        $readmeEnc = $this->encodeName('readme.md');
+        $streamInfo = (string) json_encode([
+            'config' => ['name' => 'OBJ_assets'],
+            'state' => ['subjects' => ['$O.assets.M.' . $logoEnc => 1, '$O.assets.M.' . $readmeEnc => 1]],
+        ], JSON_THROW_ON_ERROR);
+        $emptyPage = '{"state":{"subjects":{}}}';
+        $logo = ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')];
+        $readme = ['nuid' => 'n2', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('world')];
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        // The batched request's reply on the DGET inbox (sid 2: mux SUB=1, DGET SUB=2): one record, no Nats-Num-Pending.
+        $transport->enqueueOnWriteContaining = [
+            'SUB _INBOX.JS.DGET' => [
+                str_replace('HMSG _INBOX.x ', 'HMSG _INBOX.JS.DGET.x ', $this->directMetaReply('logo.txt', $logo, 2)),
+            ],
+        ];
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($streamInfo), $streamInfo),  // metaSubjects() page 1
+            sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($emptyPage), $emptyPage),     // terminator page
+            $this->directMetaReply('logo.txt', $logo, 1),
+            $this->directMetaReply('readme.md', $readme, 1),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $objects = $client->jetStream()->objectStore('assets')->list()->await();
+
+        self::assertSame(['logo.txt', 'readme.md'], array_map(static fn(ObjectInfo $info): string => $info->name, $objects));
+        $writes = implode('', $transport->writes);
+        self::assertSame(1, substr_count($writes, 'multi_last'), 'the batched request is tried once');
+        self::assertStringContainsString('"last_by_subj":"$O.assets.M.' . $readmeEnc . '"', $writes, 'the fan-out reads each object');
     }
 }
