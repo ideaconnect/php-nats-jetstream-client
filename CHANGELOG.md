@@ -18,7 +18,7 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.36.2] - 2026-11-29
 
 ### Security
 
@@ -63,6 +63,21 @@ of the next release that names the release and the entry it corrects.
   `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
   which the helper awaits only until the next look, the same way it already awaited the question. No public API or
   wire-format change; behavior is unchanged.
+
+### Fixed
+
+- `[bugfix]` `StreamConfiguration::metadata()` and `ConsumerConfiguration::metadata()` (and the array-based
+  `createStream()`, `updateStream()`, the KV and Object Store bucket `create()` calls that hand their config on to
+  `createStream()`, `createConsumer()`, `createEphemeralConsumer()` and `createPushConsumer()`) sent an array
+  `metadata` as a JSON list whenever it was empty or keyed `0, 1, 2, ...`: the server's `metadata` is a
+  `map[string]string`, so nats-server 2.10 through 2.15 refused the whole stream or consumer create/update (#299).
+  `JetStreamContext` now casts a list `metadata` (empty or keyed `0, 1, ...`) to a JSON object before sending the
+  stream or consumer config to the server; a `stdClass` passed through the typed builders' `set('metadata', ...)`
+  escape hatch (e.g. symfony-nats-messenger's own workaround) is sent unchanged, and so is an array that is not a
+  list (any other key, including one starting with a NUL byte), which `json_encode()` already sends as an object.
+  The Object Store meta record (`publishMeta()`, #109) and the service discovery replies
+  (`encodeDiscoveryPayload()`) had the same gap for keys `0, 1, ...` (an empty map was already sent as an object);
+  both now send any list metadata as an object too.
 
 ## [2.36.1] - 2026-11-28
 
