@@ -35,6 +35,539 @@ of the next release that names the release and the entry it corrects.
   responders) read behind an `-ERR` for its subject in the same chunk now returns `[]` without throwing, as any
   no-responders scatter does: the 503 shows that its publish got through (#258).
 
+## [2.40.0] - 2026-11-30
+
+### Added
+
+- `[feature]` An opt-in upload window deeper than 16 for the Object Store's `put()` and `putStream()` (#328): the
+  number of chunk publishes an upload keeps in flight is now a setting of the bucket handle,
+  `JetStreamContext::objectStore(string $bucket, int $uploadWindow = 16)` and the new last constructor parameter
+  `ObjectStoreBucket::__construct(..., int $uploadWindow = ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW)`. It takes 1 to
+  `ObjectStoreBucket::MAX_UPLOAD_WINDOW` (64); any other value is refused with a `JetStreamException` that names the
+  range and the value, before anything is sent. The default stays 16 (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`),
+  so nothing changes for a caller who leaves it alone. A deeper window pays at longer round trips (64 MiB through
+  `putStream()` at +20 ms: 0.950 s at 16, 0.348 s at 64) and is the only upload speed-up on servers before 2.14. Each
+  chunk in flight costs about 4.5 times the chunk size of PHP memory (measured: +9.0 MiB at 16 and +36.1 MiB at 64
+  with 128 KiB chunks); for `put()` that comes on top of the object itself. The README's "Upload window" part has
+  the measured table. `putStream()`'s docblock now gives that measured cost instead of "roughly chunkSize plus the
+  pipeline window".
+
+### Testing & CI
+
+- `[docs]` Two new guard tests in `RefusedDirectGetBatchTest` cover a `LogicalAndAllSubExprNegation` mutant of the
+  publish-wait check in `JetStreamContext::directGetBatch()` that Infection's local run found escaping (#320,
+  review of #310): it passed the whole unit suite, since no test staged a batch whose end-of-batch marker and a
+  refusal of the subject arrive in the same chunk while the call's own PUB write is still held, or a stall while
+  that write is held and nothing answers at all. Both pass on 2.38.0's code as well (before #310): they are guards,
+  not regression tests.
+
+## [2.39.1] - 2026-11-30
+
+### Upgrade notes
+
+- Every inbox JetStream subscribes to starts with `NatsOptions::inboxPrefix` now (#283). With the default prefix,
+  `_INBOX`, no subject changes. A connection with a custom `inboxPrefix` whose subscribe grants or account exports
+  reach the JetStream inboxes by their old names (`_INBOX.JS.*`, `_INBOX.KV.*`) has to grant or export `<prefix>.>`
+  instead. `<prefix>.*.*` is not enough: it covers the request inbox, `<prefix>.<id>.*`, but not
+  `<prefix>.JS.FETCH.<id>` or `<prefix>.JS.PULL.<id>.*`. Until the grant covers them, `request()` works,
+  `fetchBatch()`, `fetchNext()` and `directGetBatch()` throw a `ConnectionException` at once and
+  `pullConsumer()->handle()` a `JetStreamException`, each naming the subject; `keys()` and `history()` throw a
+  `JetStreamException` "... stalled: no progress" once their progress timeout is over; and a `watch()`, an ordered
+  consumer or a push subscription without a `deliverSubject` receives nothing, the violation ("Permissions Violation
+  for Subscription to ...") reaching the error listener only.
+
+### Fixed
+
+- `[bugfix]` JetStream's reply and delivery inboxes follow `NatsOptions::inboxPrefix`, as the request inbox always
+  did (#283): `<inboxPrefix>.JS.FETCH.<id>` for `fetchBatch()` and `fetchNext()`, `<inboxPrefix>.JS.PULL.<id>.*` for
+  `pullConsumer()->handle()`, `<inboxPrefix>.JS.DGET.<id>` for `directGetBatch()` and `directGetLastForSubjects()`,
+  `<inboxPrefix>.JS.PUSH.<id>` for `subscribePushConsumer()` and `subscribeEphemeralPushConsumer()` without a
+  `deliverSubject`, `<inboxPrefix>.JS.ORD.<id>` for `subscribeOrderedConsumer()` (its first subscription and every
+  recreate) and the `watch()` of KeyValue and Object Store, `<inboxPrefix>.KV.KEYS.<id>` for `keys()` and
+  `<inboxPrefix>.KV.HIST.<id>` for `history()`. Each of them started with a fixed `_INBOX.` literal, so a user who
+  may subscribe only under its own prefix (`permissions: { subscribe: { allow: ["acc.>"] } }`, `inboxPrefix: 'acc'`)
+  could not fetch, pull, read a Direct Get batch, list keys, read a key's history, or receive anything on a watch, an
+  ordered consumer or a push subscription, and an account import had to export four `_INBOX.*` prefixes that every
+  client of the library shares, which handed the exporting account's own deliveries to the importing account as well.
+  One grant of `<prefix>.>`, or one stream export of `<prefix>.>` per importing account, now covers them all. The
+  pull consumer's permission error names the wildcard in use, `"<inboxPrefix>.JS.PULL.>"`, in place of
+  `"_INBOX.JS.PULL.>" (or the configured inbox prefix)`. Strictly a `[bc-break]` for a setup with a custom prefix
+  whose grants or exports name the old subjects (see the upgrade note), flagged `[bugfix]` per the note above: the
+  option failed at the one job it is set for. The README's option table, Request/Reply (what to grant) and "Account
+  imports" (one prefix export in place of the four) say so.
+
+### Testing & CI
+
+- `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
+  (#306): a guard that `serverAddressKey()` keeps the `:` between the host and the port, so two different
+  `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
+  entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
+- `[docs]` New `JetStreamInboxPrefixTest` (#283): over the scripted JetStream servers, each of the nine places that
+  makes a JetStream inbox (fetch, pull consumer, Direct Get batch, durable and ephemeral push, ordered consumer and its
+  recreate, KV watch, `keys()`, `history()`), with the prefix `acc` and with the default, asserting the whole subject
+  by pattern, the subscription the client writes and, for a push delivery, the `deliver_subject` of the consumer it
+  creates. Each of them fails with `acc` when its own site is left on the `_INBOX.` literal.
+  `PullPipelineTest::testPermissionRejectedPullInboxFailsFastInsteadOfSpinning` runs with both prefixes and pins the
+  new wording. New live `InboxPrefixIntegrationTest`, over the new user `prefixed-user` of `build/nats/userpass.conf`,
+  who may subscribe under `acc.>` only: the seven calls that failed for such a user, each of which fails without this
+  change.
+
+## [2.39.0] - 2026-11-30
+
+### Added
+
+- `[feature]` Fast-ingest batch publish (ADR-50, NATS server 2.14+, #12): `JetStreamContext::fastPublisher(flow: 100,
+  maxOutstandingAcks: 2, continueOnGap: false, ackTimeoutMs: null, onError: null)` returns a `FastPublisher`, an
+  opt-in, flow-controlled, non-atomic batch publisher for a stream created with `allow_batched`. `add()` publishes a
+  message at once and returns a `FastPubAck` (`batchSequence`, `ackSequence`); the first one waits for the server to
+  start the batch, later ones wait only when `maxOutstandingAcks` (1 to 3) flow acks are outstanding, at the flow the
+  server's latest ack sets, pinging the batch every third of the ack timeout. `commit()` stores a last message and
+  returns the batch's `PubAck` (`batchId`, `batchCount`: the commit's batch sequence); `close()` ends the batch
+  without one (EOB). The batch's state travels in the reply subject `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`, on a
+  control inbox of its own (`<inboxPrefix>.<batch id>.>`), released when the batch ends. In gap mode `fail` (the
+  default) a lost message or a failed `Nats-Expected-*` check ends the batch with every earlier message stored in
+  order, and the next call throws the new `FastBatchException` carrying the PubAck it ended with; in gap mode `ok`
+  such notices go to `onError` as `FastBatchException`s and the batch goes on. In both modes `onError` also receives
+  a 503 answering an appended message, a control reply that is not JSON and one of an unknown type, none of which
+  ends the batch. A first message or a commit that cannot be sent, or whose wait meets a failed read, closes the
+  publisher; an appended message that cannot be sent uses no batch sequence and leaves the batch open, as does a
+  failed read in a stalled `add()`. A stream without `allow_batched` fails the first `add()` with err_code 10205, a
+  server older than 2.14 (which stores the message as a plain publish) with an
+  `UnsupportedFeatureException`; the INFO version is never checked. The behaviour follows the Synadia Orbit Go
+  `jetstreamext.FastPublisher` (v0.4.0) and ADR-50 at revision 11; `maxOutstandingAcks` above 3 is refused, as ADR-50
+  requires. `publish()`, `batch()` and the Object Store uploads are unchanged.
+- `[feature]` `allow_batched` is a version-gated stream config field (2.14): `FeatureSupport::requiredVersion()`
+  reports it, and `createStream()`/`addStream()`/`updateStream()`/`createOrUpdateStream()` with it fail with an
+  `UnsupportedFeatureException` against an older server, as for the other gated fields (#266).
+
+## [2.38.1] - 2026-11-30
+
+### Upgrade notes
+
+- A pull consumer run (`PullConsumerIterator::handle()`) whose pulls the server refuses for lack of permission now
+  fails with `PermissionViolationException`, where a finite run returned its count (0) at its pull's expiry and an
+  infinite run went on pulling for ever. Code that awaits `handle()` of a user who may not pull now gets that
+  exception, a `NatsException` and not a `JetStreamException`; `onError` is not called for it.
+- A refused `directGetBatch()`, and so a refused `KeyValueBucket::getAll()` or `ObjectStoreBucket::list()`, which
+  send the batched Direct Get to every server since 2.37.0 (#272), throws `PermissionViolationException` at once,
+  where it threw the `JetStreamException` of a stalled batch after its expiry plus a second. Code that catches
+  `JetStreamException` around them no longer sees the refusal there: catch `PermissionViolationException`, or
+  `NatsException`, as well.
+
+### Fixed
+
+- `[bugfix]` A pull consumer run and a batched Direct Get whose publish the server refuses for lack of permission end
+  at once (#260), as `fetchBatch()` has since 2.36.1 and a refused `request()` since 2.30.0. nats-server answers a
+  pull to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`, or a Direct Get to `$JS.API.DIRECT.GET.<stream>`, by a user
+  who may not publish there with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection
+  open, and no reply ever comes. Both publish with an inbox of their own, so the refusal of requests did not reach
+  them. Measured on `main` at 2.36.1 against nats-server 2.12.15 and 2.14.10 (the same on both): a pull consumer run of
+  one iteration with a 1 s expiry returned 0 after 2.003 s, `onError` not called; an infinite run at depth 1, stopped
+  6 s in, had delivered nothing, `onError` never called, while the error listener heard 3 `-ERR`s (6 at depth 2), one
+  refused pull per depth slot every expiry plus a second; `directGetBatch()` with a 1 s expiry stalled after 2.002 s,
+  and `KeyValueBucket::getAll()` and `ObjectStoreBucket::list()` after 6 s, where `get()` and `info()` of the same user
+  failed at once. Since 2.37.0, which sends their batch to every server (#272), `getAll()` and `list()` stalled for
+  those 6 s on a server before 2.11 as well, where up to 2.36.7 their per-key Direct Get, a request, failed at once.
+
+  The pull consumer engine now watches its pull subject, prefix included, from before its first pull to its end, and a
+  refusal read by whichever fiber's read goes into the latch a rejection of the run's inbox goes into (#206), so it
+  ends the run at the same checks: the pump read and the idle backoff end at once, the guard of each pull's
+  publication refuses the next pull and any retry, and the run hands its handler what the pulls hold (#197) before
+  `handle()` throws a `PermissionViolationException` naming the pull subject, in a finite run and an infinite one
+  alike. `onError` is not called, a `stop()` keeps its precedence, and a handler that throws still ends the run with
+  its own exception. Unlike a fetch, a run is refused also when its pulls have received messages: its next pull goes to
+  the same subject from the same connection, and the permissions are the user's.
+
+  `directGetBatch()` watches its request's subject from the subscribe of its inbox to its end, and a call that has
+  received no reply fails as soon as the `-ERR` is read, with a `PermissionViolationException` naming the subject;
+  `getAll()` and `list()`, which read through it, fail the same way on every server and take neither of their
+  fallbacks to the per-key reads, which catch only the `UnsupportedFeatureException` of a server without batched
+  Direct Get and the 503 of a stream without Direct Get. As for a fetch, what another fiber's read queued for the inbox
+  ahead of the `-ERR` is delivered first, and an end-of-batch marker or an error status there decides as without the
+  refusal; a call waiting for its own `PUB` to complete stops waiting, and a refused call does not wait for its `UNSUB`
+  to complete. A call that has received a reply is not refused: it published once and the reply shows that its publish
+  got through, so the `-ERR` answered another publish, and the call goes on to its end-of-batch marker or its stall
+  (#258). The error listener still hears every `-ERR`. After the fix, on the same servers, each of those calls failed
+  in 0.001 s or less, and `admin`'s were unchanged.
+
+  The limits are #264's: the `-ERR` is matched by subject, so a refused plain publish to the subject, or an `-ERR` left
+  unread from an earlier refused publish, refuses a run, or a call that has received no reply, too (#258); and an
+  `-ERR` for a subject the account maps to another one (#259), which names the mapped subject, refuses nothing: the run
+  goes on pulling, and the batch stalls, as before.
+
+## [2.38.0] - 2026-11-30
+
+### Added
+
+- `[feature]` Typed readers for what a stream info and a consumer info hold (#298). `ConsumerInfo` has `maxDeliver()`
+  (`config.max_deliver` when above 0, otherwise null: the server reports no limit as -1), `filterSubjects()`
+  (`config.filter_subject`, then `config.filter_subjects` in their order, without empty strings and non-strings),
+  `ackPolicy()`, `deliverPolicy()` and `replayPolicy()` (the enum case of the string, null when missing or unknown),
+  `description()` (a non-empty string or null), `numPending()` and `numAckPending()` (the int or 0). `StreamInfo` has
+  `retention()` (`Limits` when the field is missing, the server's default; null for a non-string or a policy this
+  client does not know, so a newer server's policy is not reported as `Limits`), `replicas()` (`config.num_replicas`
+  when above 0, otherwise 1), `clusterName()` (`cluster.name` or null; a single server sends `cluster` with its
+  `leader` only) and `messages()` (`state.messages` or 0). Each reader computes its answer from `raw` at each call,
+  so an object built by hand with `raw` only answers as one from `fromArray()`; the constructors and `fromArray()`
+  are unchanged. A numeric string counter reads as 0: the server sends JSON numbers.
+- `[feature]` `IDCT\NATS\Core\Subject::matches($filter, $subject)` (#298): whether a subject filter takes a subject,
+  or every subject another filter takes (`foo.>` takes `foo.*`; `foo.*` does not take `foo.>`), by the rules of
+  nats-server's `isSubsetMatchTokenized()` at v2.14.10: `*` takes one token, `>` one token or more, a `*` or `>`
+  inside a longer token is a literal, and an empty token gives false, except one that a `>` of the filter takes,
+  which the server does not look at (`foo.>` takes `foo.`). It validates nothing and never throws, so a filter the
+  server accepts but `NatsConnection`'s subject check refuses, such as `foo.*bar`, gets the server's answer.
+
+## [2.37.1] - 2026-11-30
+
+### Upgrade notes
+
+- A lame-duck notice (an async `INFO` with `"ldm":true`) no longer moves the client to another server (#265). The
+  connection stays on the server until the server closes it, at the end of its grace period (10 s by default), and the
+  ordinary reconnect runs then. `LameDuck` is still emitted at the notice; `Disconnected` and `Reconnected` now come
+  at the server's close, not at the notice, and the client moves to another server only then.
+
+### Fixed
+
+- `[bugfix]` The request whose read brings a lame-duck notice gets its reply (#265). With reconnect on and a pool of
+  more than one server, the client failed over at the notice (#47) and closed the socket the reply was coming on:
+  whenever the reply came in a later read than the `INFO`, a `request()` or a JetStream `publish()` timed out after its
+  whole timeout although the server had answered (a published message was stored and not acked), and a
+  `fetchBatch()` ended with a 408, its message delivered again only after `ack_wait`. nats-server keeps the connection
+  for its grace period after the notice and then closes it, and nats.go, nats.java, nats.js and nats.py do not
+  reconnect on the notice either. Measured with three nats-server 2.15.2 containers and a client given the first
+  server only, lame duck mode 6 s into a 25 s run: a JetStream publish every 50 ms lost one publish to a 10 s timeout
+  before and none after (482 acked, 482 stored), and a fetch of one every 50 ms with 600 messages waiting had one 408
+  and one redelivery before and none after; the server closed the connection 10 s after the notice and the reconnect
+  took under 10 ms. Removed with the failover: its start in a fiber of its own for an operation's read (#191), the
+  wait for it in the reads (#203), its own failure report (#201), and the handling of a chunk read on a connection
+  the failover was leaving. Frames read on a connection that was replaced or closed while their chunk was handled are
+  still the old connection's (#182, #205). Strictly a `[bc-break]` for code that relied on the move at the notice (see
+  the upgrade note), flagged `[bugfix]` per the note above.
+
+### Testing & CI
+
+- `[docs]` New `LameDuckNoticeKeepsTheConnectionTest` (#265): over the scripted server, the server answers a
+  `request()`, a JetStream `publish()` and a `fetchBatch()` of one with the lame-duck notice alone and the reply 50 ms
+  later on the same session; each gets its reply with no second dial, your own `processIncoming()` of the notice
+  dials nothing, the connection is still on the first server 0.3 s after the reply, and the server's close then
+  reconnects once, to the server the notice named. Each fails on 2.37.0. Removed with the failover:
+  `OperationReadLameDuckFailoverTest`, `ListenerOperationFailoverTest`, the failover tests of
+  `LameDuckChunkRemainderTest` and `LameDuckAuthenticationReportingTest`,
+  `NatsConnectionTest::testLameDuckWithFailoverEmitsErrorWhenRecoveryFails`,
+  `ZeroReconnectAttemptsTest::testWithOneAttemptALameDuckNoticeFailsOverWithOneDial`, two `ReconnectedListenerTest`
+  tests, `JetStreamPublishResendOnReconnectTest::testALameDuckFailoverSendsTheFrameAgainOnTheServerItFailsOverTo`, and
+  the lame-duck data sets of `OperationRecoveryCompletionTest`, `PullConsumerConnectionLossTest` and
+  `DiagnoseNoRespondersTest`: started by the server's close, each repeated a lost-connection test or data set already
+  there. Two other `ReconnectedListenerTest` tests now leave a reconnect with its dial held instead of a failover, and
+  `LameDuckChunkRemainderTest` has a data set for reconnect on with the notice naming another server.
+
+## [2.37.0] - 2026-11-30
+
+### Upgrade notes
+
+- No call is refused, changed or sent elsewhere any more because of the `version` the connected server reports in
+  INFO (#272, [ADR-44](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-44.md) revision 4).
+  A JetStream request is answered by the meta leader or by the server that hosts the stream, which may run another
+  release than the server the client is connected to; in a cluster under a rolling upgrade, 2.31.0 to 2.36.7
+  refused calls the cluster accepts. Every request now goes out, and the server's answer decides. This replaces the
+  pre-flight parts of the 2.31.0 and 2.32.0 upgrade notes, the 2.33.0 consumer reset refusal and 2.34.0's note that
+  the version checks read the INFO of a leaf node the client is connected to (through a 2.12 leaf node
+  `resetConsumer()` was refused although a 2.14 hub would answer it). What a call on an older server returns now
+  (seen against nats-server 2.10.29, 2.11.17, 2.12.15 and 2.14.10):
+  - A recurring schedule (`@every`, cron, a predefined alias) on 2.12: the server's own 400 `message schedules
+    pattern is invalid` (err_code 10189), a `JetStreamException`; it was an `UnsupportedFeatureException` with code
+    0 and `nothing was published`. An `@at` schedule with `source:` or `rollup: true` on 2.12 is stored, and the
+    server ignores the two headers without an error (it fires as a plain `@at` schedule); it used to be refused. Use
+    them only once the servers that hold the stream run 2.14+ (API level 4, see Added).
+  - A stream or consumer create/update with a version-gated config field on a default 2.10 or a non-strict 2.11,
+    which drop the field: the reply check's `UnsupportedFeatureException` (`... exists without it ...`), after the
+    server set up the stream or consumer without the field; it was refused with `nothing was sent`. The stream or
+    consumer exists then: inspect it before you change or delete it. A strict 2.11 or a 2.12+ server rejects an
+    unknown field itself, mapped as before with code 400 (on a strict 2.11 the pre-flight of 2.32.0 to 2.36.7
+    answered first, with code 0).
+  - An atomic batch on a server before 2.12: the start message is stored as a plain publish, then the reply-shape
+    detection throws `UnsupportedFeatureException` (`allow_atomic`) before the rest of the batch is sent; it was
+    refused before any write when INFO reported an older version (#152). Its message now reads `Atomic batch
+    publish requires NATS server 2.12+, and the server treated the batch as plain publishes (connected server
+    reports X)`. A stream created with `allow_atomic` is protected already: the reply check of its create refuses a
+    server that drops the field.
+  - `directGetBatch()` and `directGetLastForSubjects()` on a server without batched Direct Get (before 2.11) fail at
+    once with `UnsupportedFeatureException` (`direct_get_batch`, 2.11). A `multi_last` request answered `408 Empty
+    Request` used to be a plain `JetStreamException` 408 (the new exception extends it and keeps the code 408); a
+    batch from a `seq` answered by one message without `Nats-Num-Pending` used to wait out the stall interval.
+  - KV `getAll()` and Object Store `list()` always try the batched Direct Get first, and fall back to the
+    per-subject fan-out on that exception: one extra request on a server without batched Direct Get.
+  - `resetConsumer()` on a server before 2.14, which does not answer `$JS.API.CONSUMER.RESET`: the request is sent,
+    and the call fails with the request timeout (a `TimeoutException`), as a reset of a consumer that does not exist
+    does on 2.14; 2.33.0 to 2.36.7 refused it with an `UnsupportedFeatureException` (`consumer_reset`,
+    `... nothing was sent`) when INFO reported a version before 2.14 (#274). A consumer hosted on a 2.14 server
+    behind a connected older one, such as a 2.14 hub behind a 2.12 leaf node, is reset now.
+
+- `UnsupportedFeatureException::$serverVersion` is the version the connected server reports, for information only:
+  the server that answered may run another release.
+
+- Removed internal API: `FeatureSupport::assertSupportedBy()` (the stream/consumer pre-flight),
+  `NatsClient::requestWithHeadersGuarded()` and `NatsConnection::requestWithHeadersGuarded()` (used only by the
+  `publishScheduled()` check), all three `@internal`.
+
+### Added
+
+- `[feature]` `AccountInfo::$apiLevel`: the JetStream API level `$JS.API.INFO` reports (`api.level`; `null` on
+  servers before 2.11, which report none; 1 on 2.11.17, 3 on 2.12.15, 4 on 2.14.10), answered by the meta leader.
+  ADR-44 has clients check this level, not the server version, where an ADR asks for a feature check (ADR-8 and
+  ADR-48 for limit markers), as nats.go does with `AccountInfo.API.Level` (#272).
+
+- `[feature]` The `direct_get_batch` key of `FeatureSupport::REQUIREMENTS` (2.11): `requiredVersion()` now answers for
+  every feature name an `UnsupportedFeatureException` of the library carries, and the batched Direct Get's exception
+  reads its version from there (#272). Like `consumer_reset` it is a JetStream API feature, not a config field.
+
+### Deprecated
+
+- `[docs]` `FeatureSupport::serverIsOlderThan()` and `JetStreamContext::supportsBatchedDirectGet()` (ADR-44): they
+  compare the connected server's INFO version, the library no longer calls either, and both will be removed in the
+  next major release. Read `accountInfo()->apiLevel`, or send the request and judge the reply (#272).
+
+### Fixed
+
+- `[bugfix]` Valid JetStream requests are no longer refused when the connected server is older than the server that
+  answers them (#272). In the issue's live run, a three-node cluster under a rolling upgrade (two nodes on 2.12.15,
+  the connected one on 2.11.17), `createStream()` with `allow_msg_counter` placed on an upgraded node was refused with
+  `nothing was sent` while the same request sent raw was accepted, and `publishScheduled()` with `@every` was refused
+  on a 2.12.15 node of a cluster whose stream host ran 2.14.10. Removed: the stream and consumer pre-flight (#266,
+  `FeatureSupport::assertSupportedBy()` in `createStream()`, `addStream()`, `updateStream()`,
+  `createOrUpdateStream()` and the five consumer create calls), both `publishScheduled()` checks, at the call and
+  before each write (#267), the atomic batch pre-flight in `BatchPublisher::commit()` (#152), the refusal of
+  `resetConsumer()` on an INFO version before 2.14 (#274), and the choice between
+  a batched Direct Get and the per-subject fan-out by version in KV `getAll()` and Object Store `list()` (#110),
+  which now learn it from the reply (ADR-31: `408 Empty Request` to a `multi_last` request, or a first message
+  without `Nats-Num-Pending`). Kept: the reply check of #266 (`FeatureSupport::assertHonored()`), the batch
+  reply-shape detection (#130) and the mapping of a strict server's `unknown field` rejection.
+
+### Testing & CI
+
+- `[docs]` `JetStreamContextTest::testACallIsSentAndSucceedsWhateverServerVersionInfoReports`: 19 calls (every
+  stream and consumer call with each gated field, a recurring schedule, a schedule with `source` and with `rollup`,
+  an atomic batch commit, a consumer reset) on servers whose INFO reports 2.10.29, 2.11.17 and 2.14.10 while the
+  JetStream API answers as a newer server: each is sent once, with the same bytes whatever the version, and
+  succeeds; 15 of the 19 fail on 2.36.7. `testBatchedDirectGetLearnsFromTheReplyWhetherTheServerServesIt` pins the
+  replies that mean "no batched Direct Get" and the 2.11+ replies (408 to a batch without a start, 404 No Results)
+  that do not, as the live servers answered them. New `KeyValueBucketTest` / `ObjectStoreBucketTest` cases fall
+  back to the fan-out on a batched reply without `Nats-Num-Pending` behind a 2.14.10 INFO (both fail on 2.36.7), and
+  the fan-out tests run over `tests/Support/ServerWithoutBatchedDirectGet.php`, which answers the batched request as
+  2.10.29 does. `ConsumerResetTest::testTheResetIsSentWhateverVersionInfoReports` and
+  `testAServerBefore214LetsTheResetTimeOut` replace the two tests of the 2.33.0 refusal and fail on it, and
+  `FeatureSupportTest::testApiFeaturesAreInTheRegistryButAreNotConfigFields` pins `direct_get_batch` and
+  `consumer_reset` in the registry. `ScheduledPublishServerVersionTest`, `GatedConfigFieldServerVersionOnReconnectTest`,
+  the `BatchPublisherTest` and `BatchPublisher_1MutationTest` pre-flight cases and `FeatureSupportTest` now pin that
+  nothing is decided from the version, including across a reconnect to a server of another version. The live
+  `testJetStreamScheduledPublishNeeds214ForRecurringSchedulesAndNewHeaders` and `ConsumerResetIntegrationTest` read
+  the expected answers, and which tests run, from the API level instead of the INFO version;
+  `DurableSourcingIntegrationTest` picks its tests that way too. `JetStreamDomainTest` sends `resetConsumer()` under
+  each prefix on the scripted leaf node's 2.12.0 INFO, as every other call; 2.34.0 to 2.36.7 refused it there, so
+  that case advertised 2.14.0.
+
+### Documentation
+
+- `[docs]` `diagnoseNoResponders()`: two corrections to what its docs and the 2.29.0 entry say about a server
+  going away (#254). The 2.29.0 section stays as released.
+  - After SIGTERM, pulls did not get 503 "from about 100 ms on": that was the figure of another run, with 16
+    consumers and a pull on every consumer in turn (ideaconnect/symfony-nats-messenger#108). In the runs the entry
+    describes, on nats-server 2.15.2 with 48 consumers on a file stream, pulling from one of them, CONSUMER.INFO went
+    unanswered from about 110 ms until the server closed the connection, about 570 ms in, and the pulls got 503
+    between about 300 and 550 ms, at a different moment in each round, always after the API had gone silent.
+  - nats-server 2.14.10 and 2.15.3 changed the order the entry describes: a graceful stop closes the client
+    connections before it stops JetStream, and lame duck mode keeps JetStream running until it has closed them, so a
+    client of such a server sees its connection close and its pulls get no 503 from the stop. Measured on both with
+    48 consumers on a file stream: after SIGTERM the connection closed within 0.5 ms in 11 of 12 rounds and at 50 ms
+    in one, before any 503; after SIGUSR2 the lame duck INFO came within 1 ms, and pulls and CONSUMER.INFO were
+    answered for the 1.5 s watched. Releases before them, 2.15.0 to 2.15.2 and 2.12.15 among them, stop in the order
+    the entry describes. The method's docblock, `NoRespondersCause` and the README's "Fetch Batch" notes now say which
+    releases they describe.
+
+## [2.36.7] - 2026-11-30
+
+### Fixed
+
+- `[bugfix]` A refused request still waited out its timeout when the `-ERR` named the subject in a form
+  `stripcslashes()` does not undo: Go's `%q` writes a character it does not count as printable as `\u` (4 hex
+  digits) or `\U` (8 hex digits), which `stripcslashes()` leaves as literal text (`svc.a\u00a0b` read back as
+  `svc.au00a0b`), so no request was in flight to that reading and the refused one waited out its timeout instead of
+  failing at once. `subjectOfAPublishViolation()` now decodes `\x`, `\u` and `\U` in one left-to-right pass, as well
+  as the `\a \b \f \n \r \t \v` and `\\`/`\"` forms `%q` writes, without `mb_*`, `IntlChar` or `iconv`. A subject the
+  account maps to another one stays a documented limit: the server checks the permission on the mapped subject and
+  names that one in the `-ERR`, not the subject the request published to, so such a request still ends with a
+  `TimeoutException` at its timeout (#259). The same decoding reaches the pulls 2.36.1 refuses at once: a
+  `fetchBatch()` or `fetchNext()` on a stream or consumer whose name holds such a character is refused at once too,
+  where 2.36.1's entry named it as a case that still waits.
+
+## [2.36.6] - 2026-11-30
+
+### Security
+
+- **Discovered servers dialled with the identity their `connect_urls` entry chose, and without TLS behind a
+  `tls://` URL (#306).** Versions 2.3.0 through 2.36.5 dialled a server learned from INFO `connect_urls` with
+  whatever userinfo its entry carried, and URL credentials win over the configured `token`, `username` and
+  `password`: whoever could write `connect_urls` (a server of the cluster, or, up to 2.36.3, anyone able to rewrite
+  an INFO sent before TLS) chose the identity, and so the permissions and the account, the client logged in with
+  on a failover. The same versions dialled every discovered server `nats://`, so behind a `tls://` URL with neither
+  `tlsRequired` nor `tlsContext` the CONNECT with the credentials went out in cleartext to a peer whose INFO did not
+  require TLS, and a client keeping its credentials in the server URL failed over to a discovered server without
+  them. Fixed: a discovered server is dialled at its entry's address only, with the scheme and credentials of the
+  server whose INFO listed it, as nats.go v1.56.0 does. **Upgrading is recommended for anyone connecting to a
+  cluster**, and above all for clients with credentials in a server URL or behind a `tls://` URL. See the Fixed
+  entries below.
+
+### Upgrade notes
+
+- A cluster behind a `tls://` URL whose peers do not offer TLS now fails over only to peers that do: a discovered
+  server is dialled `tls://` behind a `tls://` URL, and a peer without TLS fails that dial instead of receiving the
+  CONNECT in cleartext. Give such peers TLS, or list the servers to dial in `servers`.
+
+### Fixed
+
+- `[bugfix]` The userinfo of an INFO `connect_urls` entry chose the identity the client logged in with (#306): an
+  entry such as `planted@host:4222` or `mallory:planted@host:4222` was dialled with that token or user and
+  password, which replaced the configured `token`, `username` and `password` for that server. An entry's userinfo is
+  now never used: the entry is kept without it, and `discoveredServers()` returns the entries as advertised,
+  without their userinfo. A list that differs from the last one only in its entries' userinfo is the same list and
+  emits no `DiscoveredServers` event.
+- `[bugfix]` Credentials in the server URL (`nats://alice:secret@n1:4222`, `nats://token@n1:4222`, #37) were lost on
+  a failover to a discovered server (#306): a discovered bare `host:port` was dialled with no credentials, and the
+  reconnect, or the lame-duck failover, ended in `Authorization Violation`. A discovered server now gets the
+  scheme and userinfo of the server whose INFO listed it, recorded when that INFO came, so a server listed by
+  another configured server gets that server's credentials, and one listed by a discovered server the credentials
+  that server inherited. `connectedUrl()` shows the URL dialled, so after such a failover it shows the inherited
+  credentials, as it shows a configured URL's own.
+- `[bugfix]` A server that lists itself in `connect_urls`, as nats-server does, added a twin of the configured entry
+  without its credentials (#306): with the configured URL `nats://alice:secret@n1:4222`, the pool became that URL,
+  `nats://n1:4222` and the peers, and a reconnect dialled that twin without credentials, which a server requiring
+  them refuses. Discovered entries are now compared with the pool by address (the host in lower case and the port,
+  4222 when none is given), and a configured server's address is dialled as configured.
+- `[bugfix]` Behind a `tls://` URL, a discovered server was dialled `nats://` (#306): with neither `tlsRequired` nor
+  `tlsContext` it was upgraded to TLS only when its own INFO said `tls_required`, so the CONNECT carrying the
+  credentials could go out in cleartext. It is now dialled with the scheme of the server that listed it, `tls://`
+  here. See the upgrade note above.
+
+## [2.36.5] - 2026-11-30
+
+### Upgrade notes
+
+- Key-Value `get()` and `getRevision()`, and Object Store `info()`, `get()` and `getToCallback()`, on a bucket whose
+  stream does not exist now throw a `JetStreamException` with code 404 and err_code 10059
+  (`ApiErrCode::STREAM_NOT_FOUND`) instead of returning `null` (#303). Code that took that `null` for "the bucket is
+  gone" catches the exception instead.
+
+### Fixed
+
+- `[bugfix]` Key-Value `get()` and `getRevision()`, and Object Store `info()`, `get()` and `getToCallback()`, on a
+  bucket whose stream does not exist (never created, or deleted since the handle was made) fail with a
+  `JetStreamException` with code 404 and err_code 10059 (`ApiErrCode::STREAM_NOT_FOUND`, "stream not found"), as
+  `getAll()`, `keys()`, `history()`, `watch()`, `list()` and `getStatus()` already did (#303). They returned `null`,
+  the answer for a missing key or object, so a mistyped bucket name or a bucket another process deleted read as
+  empty. Their leader `STREAM.MSG.GET` read, which Key-Value `get()` and Object Store `info()` take when Direct Get
+  has no responder, as it has none for a stream that does not exist, took every 404 for a missing record. Object
+  Store `updateMeta()` and `addLink()`, which read through `info()`, fail with the same error instead of "Object not
+  found" and "Cannot link to ...". A missing key, revision or object still reads as `null`. Strictly a
+  `[bc-break]` for code that relied on the `null` (see the upgrade note), flagged `[bugfix]` per the note on flags:
+  it corrects a documented contract, `get()`'s "Returns null only when the key has no record at all". Measured
+  against nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3, which answer alike.
+
+## [2.36.4] - 2026-11-30
+
+### Security
+
+- **Reconnect pool filled from the plaintext INFO (#307).** On a connection that starts TLS after the server's INFO -
+  a `tls://` URL, `tlsRequired`, `tlsContext`, or a server whose INFO requires TLS, without `tlsHandshakeFirst` -
+  versions up to 2.36.3 filled the reconnect pool from the `connect_urls` of the INFO read in plaintext before the TLS
+  handshake. Nothing authenticates that INFO: an on-path attacker who rewrites its `connect_urls` still lets the TLS
+  handshake with the real server succeed, and the client's next reconnect or lame-duck failover can then dial a host
+  the attacker named and send it the CONNECT frame with the credentials. Over TLS that takes a host whose certificate
+  verifies, which a host with a publicly trusted certificate for its own name has when the client trusts the system
+  CAs and sets no `tlsPeerName`; with a `tls://` URL and neither `tlsRequired` nor `tlsContext`, a discovered server
+  is dialled as `nats://` and the CONNECT went in plaintext to a host that did not ask for TLS. Fixed: such a
+  connection takes discovered servers only from an INFO received inside TLS, as nats.go v1.56.0 does, so a planted
+  server no longer enters the pool (how a server named inside TLS is dialled is #306's). `wss://` and
+  `tlsHandshakeFirst` connections read their INFO inside TLS and were not affected. **Upgrading is recommended for
+  anyone connecting over TLS without `tlsHandshakeFirst`.** See the Fixed entry and the upgrade note below.
+
+### Upgrade notes
+
+- With TLS after INFO (no `tlsHandshakeFirst`, not `wss://`), a client with a single configured URL connected to a
+  nats-server before 2.12 has no discovered servers after `connect()`: those servers send no INFO inside TLS right
+  after the first PONG, so the client cannot fail over to the cluster's other servers until the server sends a later
+  INFO (a cluster change, a lame-duck notice). Configure more than one URL to keep failover from the start.
+  nats-server 2.12 and later sends its server list inside TLS right after the first PONG, and `discoveredServers()`
+  lists it once that INFO is read (#307).
+
+### Fixed
+
+- `[bugfix]` With TLS after INFO, discovered servers come only from an INFO received inside TLS (#307). The connect no
+  longer seeds the reconnect pool from the INFO it read before `upgradeTls()`, and the pool keeps what an earlier INFO
+  inside TLS put there: a reconnect's plaintext INFO neither adds to it nor clears it. An INFO received inside TLS
+  ahead of the first PONG still seeds it, as before. The first INFO after a seed left out this way fills the pool
+  without a `DiscoveredServers` event, as the seed does, only on a server that sends an INFO right after the PONG
+  (nats-server 2.12 and later) - in the PONG's chunk or in a later read; on a server before 2.12, which sends no
+  such INFO, the first later INFO instead announces its list, as nats.go does. The INFOs after it announce a
+  changed list as before. Plain `nats://`,
+  `tlsHandshakeFirst` and `wss://` connections still seed from their initial INFO. A custom transport that does not
+  implement `TlsAwareTransportInterface` is taken for TLS after INFO whenever the upgrade runs.
+
+## [2.36.3] - 2026-11-30
+
+### Security
+
+- **A subject with a vertical tab, a form feed or a lone carriage return reached the wrong subscription or
+  dropped the connection (#278).** All versions before this one split every `MSG` and `HMSG` line on any
+  whitespace byte, while nats-server accepts these three bytes inside a subject or reply subject from any
+  non-pedantic publisher (the default of nats.go and the nats CLI) and delivers them to matching
+  subscriptions. A wildcard subscriber was handed `MSG feed.a\v2 1 2` as subject `feed.a`, sid 2 and reply
+  subject `1`: the message ran the handler of whichever subscription had sid 2, under a subject it never
+  subscribed to, and `respond()` answered to `1`. When the shifted token was not a number, the line failed
+  with a `ProtocolException` and the client dropped the connection and reconnected, losing what was in
+  flight. Anyone allowed to publish into a subject space that a PHP service subscribes to with a wildcard
+  could do either, by mistake or on purpose. Fixed: the arguments are split on space and tab only, as ADR-6
+  revision 2 asks. **Upgrading is recommended for anyone whose wildcard subscriptions take messages from
+  publishers they do not control.** See the Fixed entry below.
+
+### Upgrade notes
+
+- A wildcard subscription now receives a subject that holds a vertical tab, a form feed or a lone carriage
+  return whole, as it already received every other control byte. A line that used one of these bytes as a
+  separator is a protocol error now; nats-server sends none.
+- What the client publishes and subscribes to is checked as before: a subject with any whitespace byte is
+  refused. A handler that receives a reply subject holding one of these bytes therefore cannot answer it:
+  `respond()` fails with "Subject must not contain whitespace", as it does for any reply subject the client
+  refuses.
+
+### Fixed
+
+- `[bugfix]` `MSG` and `HMSG` arguments are split on runs of space and tab only (#278), as ADR-6 revision 2
+  asks of a client: "When parsing `MSG` and `HMSG`, clients should split arguments on space and tab only,
+  because a subject can contain other characters that some parsers treat as whitespace, such as form feed or
+  vertical tab." `ProtocolParser` split them on `preg_split('/\s+/')` since 1.0.0, which also takes a vertical
+  tab, a form feed, CR and LF; nats-server 2.10 to 2.15 deliver 253 of the 256 byte values inside a subject
+  token, all but space, tab and LF. Measured against those five releases with a raw non-pedantic publisher:
+  `MSG feed.a\v2 1 2` and its `HMSG` and lone-CR twins ran the handler of sid 2 with reply subject `1`, and
+  `MSG feed.a\fb 1 2`, its `HMSG` twin and a reply subject holding `\v` or `\f` failed the line, dropped the
+  connection and reconnected. Each now reaches the subscription it matches, with its subject and reply
+  subject whole. The split stays one `preg_split()` (#163), and measured no slower.
+
+### Testing & CI
+
+- `[docs]` CI's Mutation job (about 84 minutes) runs on `main` after a merge and on `workflow_dispatch`, not on pull
+  requests; `push` starts CI on `main` only, and a newer commit of a pull request cancels its older run (#308).
+  Before pushing, run Infection on your changed lines: `INFECTION_DIFF_BASE=origin/main composer infection`.
+
+### Documentation
+
+- `[docs]` 2.36.0's "Stream Message Get" README snippet and `examples/stream-message-get.php` ended their walk on
+  any 404, so a stream that does not exist (err_code 10059, "stream not found") looked like the end of the
+  subject (err_code 10037, "no message found"). Both now check `getErrCode() !== 10037` and rethrow every other
+  error, a missing stream included. `testGetNextMessageForSubjectWalksASubjectLive` gained a live assertion that a
+  stream that does not exist still fails with code 404 and err_code 10059 (#302).
+
+## [2.36.2] - 2026-11-29
+
 ### Changed
 
 - Internal: `JetStreamContext::diagnoseNoResponders()`'s question wait and `watchTheConnectionUntil()`'s watch after
@@ -42,6 +575,21 @@ of the next release that names the release and the entry it corrects.
   `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
   which the helper awaits only until the next look, the same way it already awaited the question. No public API or
   wire-format change; behavior is unchanged.
+
+### Fixed
+
+- `[bugfix]` `StreamConfiguration::metadata()` and `ConsumerConfiguration::metadata()` (and the array-based
+  `createStream()`, `updateStream()`, the KV and Object Store bucket `create()` calls that hand their config on to
+  `createStream()`, `createConsumer()`, `createEphemeralConsumer()` and `createPushConsumer()`) sent an array
+  `metadata` as a JSON list whenever it was empty or keyed `0, 1, 2, ...`: the server's `metadata` is a
+  `map[string]string`, so nats-server 2.10 through 2.15 refused the whole stream or consumer create/update (#299).
+  `JetStreamContext` now casts a list `metadata` (empty or keyed `0, 1, ...`) to a JSON object before sending the
+  stream or consumer config to the server; a `stdClass` passed through the typed builders' `set('metadata', ...)`
+  escape hatch (e.g. symfony-nats-messenger's own workaround) is sent unchanged, and so is an array that is not a
+  list (any other key, including one starting with a NUL byte), which `json_encode()` already sends as an object.
+  The Object Store meta record (`publishMeta()`, #109) and the service discovery replies
+  (`encodeDiscoveryPayload()`) had the same gap for keys `0, 1, ...` (an empty map was already sent as an object);
+  both now send any list metadata as an object too.
 
 ## [2.36.1] - 2026-11-28
 

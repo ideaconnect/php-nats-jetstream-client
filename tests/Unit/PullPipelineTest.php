@@ -13,6 +13,7 @@ use IDCT\NATS\JetStream\Consumers\PullPipelineControl;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\PullServerTrait;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 use function Amp\delay;
@@ -232,30 +233,40 @@ final class PullPipelineTest extends TestCase
      * A permission-rejected pull reply inbox can never deliver a reply: every pull retires as a
      * silent client-side deadline (classified routine), so pre-fix the engine spun FOREVER with
      * zero signal on any channel - handle() never returned and onError never fired. It must fail
-     * fast with a clear, catchable configuration error (#167's pull twin).
+     * fast with a clear, catchable configuration error (#167's pull twin). The message names the
+     * wildcard of the connection's own inbox prefix, the one the pull inbox is under (#283):
+     * `_INBOX.JS.PULL.>` by default, `acc.JS.PULL.>` with the prefix `acc`.
      */
-    public function testPermissionRejectedPullInboxFailsFastInsteadOfSpinning(): void
+    #[DataProvider('inboxPrefixes')]
+    public function testPermissionRejectedPullInboxFailsFastInsteadOfSpinning(?string $inboxPrefix, string $wildcard): void
     {
         $transport = new FakeTransport($this->infoAndPong());
-        $this->pullServer($transport, 'S', 'C', []);
 
-        // Chain onto the harness responder: answer the pull-inbox SUB with the server's async
-        // permissions -ERR naming the exact subject, as a real server does.
-        $inner = $transport->onWrite;
+        // The pull harness's responder, for a pull nothing answers, under the connection's prefix: the
+        // PING behind the pull inbox's SUB and behind an UNSUB is answered, and the SUB gets the
+        // server's async permissions -ERR naming the exact subject, as a real server does.
+        $pullInboxSub = 'SUB ' . ($inboxPrefix ?? '_INBOX') . '.JS.PULL.';
         $rejectedSubject = null;
-        $transport->onWrite = static function (string $bytes) use ($inner, &$rejectedSubject): array {
-            $frames = $inner !== null ? $inner($bytes) : [];
+        $transport->onWrite = static function (string $bytes) use ($pullInboxSub, &$rejectedSubject): array {
             $head = strtok($bytes, "\r\n");
-            if (is_string($head) && str_starts_with($head, 'SUB _INBOX.JS.PULL.')) {
-                $subject = explode(' ', $head)[1] ?? '';
-                $rejectedSubject = $subject;
-                $frames[] = "-ERR 'Permissions Violation for Subscription to \"" . $subject . "\"'\r\n";
+            if (is_string($head) && str_starts_with($head, 'UNSUB ')) {
+                return self::pongsFor($bytes);
             }
 
-            return $frames;
+            if (!is_string($head) || !str_starts_with($head, $pullInboxSub)) {
+                return [];
+            }
+
+            $subject = explode(' ', $head)[1] ?? '';
+            $rejectedSubject = $subject;
+
+            return [...self::pongsFor($bytes), "-ERR 'Permissions Violation for Subscription to \"" . $subject . "\"'\r\n"];
         };
 
-        $js = $this->context($transport);
+        $options = $inboxPrefix === null ? new NatsOptions() : new NatsOptions(inboxPrefix: $inboxPrefix);
+        $client = $this->own(new NatsClient($options, $transport));
+        $client->connect()->await();
+        $js = $client->jetStream();
 
         $startedNs = hrtime(true);
         try {
@@ -272,13 +283,28 @@ final class PullPipelineTest extends TestCase
                 'Pull consumer reply inbox "' . $rejectedSubject . '" was rejected by server permissions: '
                 . "'Permissions Violation for Subscription to \"" . $rejectedSubject . "\"'"
                 . '. Grant the account subscribe permission for the pull '
-                . 'reply-inbox wildcard "_INBOX.JS.PULL.>" (or the configured inbox prefix) '
+                . 'reply-inbox wildcard "' . $wildcard . '" '
                 . 'to use pull consumers.',
                 $e->getMessage(),
             );
+            if ($inboxPrefix !== null) {
+                self::assertStringNotContainsString('_INBOX', $e->getMessage());
+            }
         }
 
         self::assertLessThan(8.0, (hrtime(true) - $startedNs) / 1e9, 'the failure must be prompt, not an eventual timeout');
+    }
+
+    /**
+     * The connection's inbox prefix (null: none, the default `_INBOX`) and the pull inbox wildcard the
+     * rejection names under it.
+     *
+     * @return iterable<string, array{?string, string}>
+     */
+    public static function inboxPrefixes(): iterable
+    {
+        yield 'default' => [null, '_INBOX.JS.PULL.>'];
+        yield 'acc' => ['acc', 'acc.JS.PULL.>'];
     }
 
     public function testStopAbandonsRemainingBatch(): void

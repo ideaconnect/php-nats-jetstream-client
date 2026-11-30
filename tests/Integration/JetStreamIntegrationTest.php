@@ -15,8 +15,8 @@ use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
+use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
-use IDCT\NATS\JetStream\FeatureSupport;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\KeyValue\KeyValueEntry;
 use IDCT\NATS\JetStream\KeyValue\KeyWatchOptions;
@@ -407,6 +407,47 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * Verifies put() and putStream() at the largest upload window (#328) round-trip intact: 64-byte
+     * chunks over more than two full windows of MAX_UPLOAD_WINDOW, each object read back byte for byte
+     * (get() also checks the digest), so the stored chunks kept their order across window boundaries.
+     */
+    public function testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'uw' . strtolower(bin2hex(random_bytes(2)));
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), $bucket, 64, ObjectStoreBucket::MAX_UPLOAD_WINDOW);
+        $store->create()->await();
+
+        // 8400 bytes in 64-byte chunks => 132 chunks, more than two windows of 64.
+        $payload = bin2hex(random_bytes(4200));
+
+        $info = $store->put('put.bin', $payload)->await();
+        self::assertGreaterThan(2 * ObjectStoreBucket::MAX_UPLOAD_WINDOW, $info->chunks);
+        $data = $store->get('put.bin')->await();
+        self::assertNotNull($data);
+        self::assertSame($payload, $data->data);
+
+        // Unaligned producer blocks, so putStream() re-chunks across window boundaries too.
+        $blocks = str_split($payload, 1000);
+        $i = 0;
+        $streamed = $store->putStream('stream.bin', static function () use (&$i, $blocks): ?string {
+            return $blocks[$i++] ?? null;
+        })->await();
+        self::assertGreaterThan(2 * ObjectStoreBucket::MAX_UPLOAD_WINDOW, $streamed->chunks);
+        $streamedData = $store->get('stream.bin')->await();
+        self::assertNotNull($streamedData);
+        self::assertSame($payload, $streamedData->data);
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies putStream() uploads from a producer callback (memory-bounded), re-chunking blocks of
      * varying size, and round-trips intact (exact bytes + internal digest verification on download).
      */
@@ -602,12 +643,14 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
-     * Verifies the 2.14 pre-flight of publishScheduled() against the live server (#267). nats-server 2.12 (the
-     * fixture's version) rejects "@every" and cron schedules with an opaque 400 and stores an "@at" schedule while
-     * ignoring Nats-Schedule-Source and Nats-Schedule-Rollup: the client refuses all four calls before anything is
-     * stored. A 2.14+ server accepts and stores all four, so the test follows the version the server advertises: on
-     * 2.14+ each schedule is read back from its own schedule subject (a whole-stream count would also take in a message
-     * a schedule fired into the target subject meanwhile).
+     * Verifies that publishScheduled() sends every schedule whatever the server's version, and that the server's
+     * answer decides (ADR-44, #272). The JetStream API level ($JS.API.INFO `api.level`, read through accountInfo())
+     * says what to expect: a level-3 server (2.12, the default `nats` fixture) rejects "@every" and cron schedules
+     * with a 400 "message schedules pattern is invalid" and stores an "@at" schedule while ignoring
+     * Nats-Schedule-Source and Nats-Schedule-Rollup; a level-4+ server (2.14+) accepts and stores all four. Each
+     * stored schedule is read back from its own schedule subject (a whole-stream count would also take in a message a
+     * schedule fired into the target subject meanwhile). Up to 2.36.7 the client refused all four calls on a 2.12 INFO
+     * version (#267).
      */
     public function testJetStreamScheduledPublishNeeds214ForRecurringSchedulesAndNewHeaders(): void
     {
@@ -629,11 +672,12 @@ final class JetStreamIntegrationTest extends TestCase
             ['allow_msg_schedules' => true],
         )->await();
 
-        $version = $client->serverInfo()?->version;
-        $older = FeatureSupport::serverIsOlderThan($version, '2.14');
+        $apiLevel = $js->accountInfo()->await()->apiLevel;
+        self::assertNotNull($apiLevel, 'a server with message schedules (2.12+) reports its JetStream API level');
+        $recurringRejected = $apiLevel < 4;
         $later = Schedule::atTimestamp(time() + 3600);
-        // Each call's schedule subject and payload: on a 2.14 server each schedule is looked up on its own subject,
-        // since a schedule may fire into the target subject while the test runs (the cron one at 03:00 Warsaw time).
+        // Each call's schedule subject and payload: each stored schedule is looked up on its own subject, since a
+        // schedule may fire into the target subject while the test runs (the cron one at 03:00 Warsaw time).
         $calls = [
             'schedule_every' => [$prefix . 'every', '{"event":"tick"}', static fn(string $subject, string $payload): Future => $js->publishScheduled($subject, $targetSubject, $payload, Schedule::every('1h'))],
             'schedule_cron' => [$prefix . 'cron', '{"event":"report"}', static fn(string $subject, string $payload): Future => $js->publishScheduled(
@@ -653,27 +697,25 @@ final class JetStreamIntegrationTest extends TestCase
             'schedule_rollup' => [$prefix . 'rollup', '{"event":"latest"}', static fn(string $subject, string $payload): Future => $js->publishScheduled($subject, $targetSubject, $payload, $later, rollup: true)],
         ];
 
+        $stored = [];
         foreach ($calls as $feature => [$subject, $payload, $call]) {
+            $recurring = $feature === 'schedule_every' || $feature === 'schedule_cron';
             try {
                 $ack = $call($subject, $payload)->await();
-                self::assertFalse($older, sprintf('%s must be refused on server %s', $feature, (string) $version));
+                self::assertFalse($recurring && $recurringRejected, sprintf('%s must be rejected by a level-%d server', $feature, $apiLevel));
                 self::assertSame($stream, $ack->stream);
-            } catch (UnsupportedFeatureException $e) {
-                self::assertTrue($older, sprintf('%s must be published on server %s', $feature, (string) $version));
-                self::assertSame($feature, $e->feature);
-                self::assertSame('2.14', $e->requiredVersion);
-                self::assertSame($version, $e->serverVersion);
+                $stored[$feature] = [$subject, $payload];
+            } catch (JetStreamException $e) {
+                self::assertNotInstanceOf(UnsupportedFeatureException::class, $e, 'the client decides nothing before the request');
+                self::assertTrue($recurring && $recurringRejected, sprintf('%s must be stored by a level-%d server: %s', $feature, $apiLevel, $e->getMessage()));
+                self::assertSame(400, $e->getCode());
+                self::assertStringContainsString('message schedules pattern is invalid', $e->getMessage());
             }
         }
 
-        if ($older) {
-            $state = $js->getStream($stream)->await()->raw['state'] ?? [];
-            $messages = is_array($state) ? (int) ($state['messages'] ?? -1) : -1;
-            self::assertSame(0, $messages, 'a refused schedule must leave nothing in the stream');
-        } else {
-            foreach ($calls as $feature => [$subject, $payload]) {
-                self::assertSame($payload, $js->getLastMessageForSubject($stream, $subject)->await()->payload, sprintf('%s is stored on %s', $feature, $subject));
-            }
+        self::assertCount($recurringRejected ? 2 : 4, $stored);
+        foreach ($stored as $feature => [$subject, $payload]) {
+            self::assertSame($payload, $js->getLastMessageForSubject($stream, $subject)->await()->payload, sprintf('%s is stored on %s', $feature, $subject));
         }
 
         $js->deleteStream($stream)->await();
@@ -1890,6 +1932,98 @@ final class JetStreamIntegrationTest extends TestCase
 
         $store->deleteBucket()->await();
         $client->disconnect()->await();
+    }
+
+    /**
+     * A Key-Value bucket whose stream does not exist (deleted under the handle, or never created) fails get() and
+     * getRevision() with the server's 404 "stream not found" (err_code 10059) instead of reading as a missing key
+     * (#303), with Direct Get on and off, as its other reads already did. A missing key and a missing revision of a
+     * live bucket still read as null.
+     */
+    public function testJetStreamKeyValueReadsOfABucketThatDoesNotExistFail(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+
+        foreach ([[], ['allow_direct' => false]] as $options) {
+            $bucket = 'gone' . strtolower(bin2hex(random_bytes(3)));
+            $kv = $js->keyValue($bucket);
+            $kv->create($options)->await();
+            $kv->put('k', 'v')->await();
+            self::assertNull($kv->get('missing')->await());
+            self::assertNull($kv->getRevision('k', 99)->await());
+
+            $kv->deleteBucket()->await();
+
+            $this->assertStreamNotFound(static fn() => $kv->get('k')->await());
+            $this->assertStreamNotFound(static fn() => $kv->getRevision('k', 1)->await());
+            $this->assertStreamNotFound(static fn() => $js->keyValue($bucket)->get('k')->await());
+            // Already so before #303; asserted here because the README says every read fails.
+            $this->assertStreamNotFound(static fn() => $js->keyValue($bucket)->bind()->await());
+            $this->assertStreamNotFound(static fn() => $kv->getAll()->await());
+            $this->assertStreamNotFound(static fn() => $kv->keys()->await());
+            $this->assertStreamNotFound(static fn() => $kv->history('k')->await());
+            $this->assertStreamNotFound(static fn() => $kv->watch(static function (): void {})->await());
+            $this->assertStreamNotFound(static fn() => $kv->getStatus()->await());
+        }
+
+        $client->disconnect()->await();
+    }
+
+    /**
+     * An Object Store whose stream does not exist fails info(), get(), getToCallback(), updateMeta() and addLink()
+     * with the server's 404 "stream not found" (err_code 10059) instead of reading as a missing object (#303), with
+     * Direct Get on and off, as list(), watch() and getStatus() already did. A missing object of a live store still
+     * reads as null.
+     */
+    public function testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+
+        foreach ([[], ['allow_direct' => false]] as $options) {
+            $bucket = 'gone' . strtolower(bin2hex(random_bytes(3)));
+            $store = $js->objectStore($bucket);
+            $store->create($options)->await();
+            $store->put('o', 'data')->await();
+            self::assertNull($store->info('missing')->await());
+            self::assertNull($store->get('missing')->await());
+
+            $store->deleteBucket()->await();
+
+            $this->assertStreamNotFound(static fn() => $store->info('o')->await());
+            $this->assertStreamNotFound(static fn() => $store->get('o')->await());
+            $this->assertStreamNotFound(static fn() => $store->getToCallback('o', static function (string $chunk): void {})->await());
+            $this->assertStreamNotFound(static fn() => $store->updateMeta('o', 'o2')->await());
+            $this->assertStreamNotFound(static fn() => $store->addLink('l', 'o')->await());
+            $this->assertStreamNotFound(static fn() => $js->objectStore($bucket)->info('o')->await());
+            // Already so before #303; asserted here because the README says every read fails.
+            $this->assertStreamNotFound(static fn() => $store->list()->await());
+            $this->assertStreamNotFound(static fn() => $store->watch(static function (): void {})->await());
+            $this->assertStreamNotFound(static fn() => $store->getStatus()->await());
+        }
+
+        $client->disconnect()->await();
+    }
+
+    /**
+     * @param callable(): mixed $call
+     */
+    private function assertStreamNotFound(callable $call): void
+    {
+        try {
+            $call();
+            self::fail('a call on a bucket whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(ApiErrCode::STREAM_NOT_FOUND, $e->getErrCode(), $e->getMessage());
+        }
     }
 
     /**

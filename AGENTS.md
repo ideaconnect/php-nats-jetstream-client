@@ -110,6 +110,14 @@ Use this file as the authoritative project guide for coding agents working in th
 - Enforce coverage threshold:
   `composer coverage:check`
 
+- Run mutation testing (Infection) on the lines you changed, against `origin/main`; it fails below a 90% MSI. Needs
+  PHP 8.3+, a coverage driver (Xdebug or PCOV) and Infection, which is not in `require-dev`
+  (`composer require --dev infection/infection:^0.33`; do not commit the change it makes to `composer.json`):
+  `INFECTION_DIFF_BASE=origin/main composer infection`
+
+- Run mutation testing on the whole unit-covered tree (well over an hour):
+  `composer infection`
+
 ### JWT fixture commands
 
 - Regenerate JWT fixtures intentionally:
@@ -142,6 +150,11 @@ Choose the narrowest useful test first, then broaden only as needed.
 
 - Changes to `docker-compose.yml`, `build/nats/*.conf`, JWT fixtures, or integration bootstrap:
   Run `composer fixture:jwt:check` if JWT-related, then `composer test:e2e`.
+
+- Any change to `src/`, before you push:
+  Run `INFECTION_DIFF_BASE=origin/main composer infection`. CI's `mutation` job runs only after the merge, on `main`
+  (and `mutation-nightly.yml` every day), not on pull requests, so this local run is the only mutation check a pull
+  request gets.
 
 ### Integration test facts
 
@@ -217,6 +230,9 @@ Choose the narrowest useful test first, then broaden only as needed.
 ### Existing workflow expectations
 
 - CI uses the same compose stack and readiness script as local integration runs.
+- CI (`.github/workflows/ci.yml`) runs for every pull request and for every push to `main`; a newer commit of a pull
+  request cancels the run of the older one. Its `mutation` job (the full Infection run, about 84 minutes) runs only
+  for a push to `main` and for a manual `workflow_dispatch`; `mutation-nightly.yml` runs it every day.
 - Scripts in `scripts/` are part of the supported workflow. Prefer reusing them over duplicating their logic in new commands.
 
 ## How Agents Should Work In This Repo
