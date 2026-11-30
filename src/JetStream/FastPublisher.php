@@ -77,7 +77,9 @@ use function Amp\delay;
  * Not safe for concurrent use: await each add(), commit(), close() and settle() before the next one (one fiber per
  * publisher). A call made while another is still running fails without sending anything. The server abandons a batch
  * it has not heard of for the time its `jetstream { limits { batch { timeout } } }` setting gives, 10 seconds by
- * default (https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2604-L2606,
+ * default (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L501-L511,
+ * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L526-L536; read in
+ * https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2604-L2606,
  * https://github.com/nats-io/nats-server/blob/v2.15.3/server/opts.go#L2623-L2625); the next message, commit or ping
  * then fails with err_code 10208.
  *
@@ -375,9 +377,11 @@ final class FastPublisher
      * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8194-L8231).
      *
      * Only a missing answer throws, and the inbox is released: a {@see TimeoutException} after the ack timeout, the
-     * subscribe's {@see ConnectionException} on a client that is not connected, or the error of a read that failed
-     * while settle() waited. A failed settle() may be called again: it sends a new EOB commit at the next batch
-     * sequence.
+     * subscribe's {@see ConnectionException} on a client that is not connected, the error of a read that failed
+     * while settle() waited, or the server's rejection of the control inbox that settle() subscribed again (a
+     * {@see SubscriptionLimitException} or a {@see ConnectionException}, as add() and commit() throw it; a rejection
+     * of an earlier subscription does not count). A failed settle() may be called again: it sends a new EOB commit at
+     * the next batch sequence.
      *
      * @return Future<FastBatchEnd>
      */
@@ -484,6 +488,8 @@ final class FastPublisher
     private function sendSettlingCommit(): void
     {
         if ($this->sid === null) {
+            // A rejection of the earlier subscription says nothing about this one: the new subscribe records its own.
+            $this->inboxRejection = null;
             $this->subscribeControlInbox();
         }
 

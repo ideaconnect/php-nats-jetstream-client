@@ -2860,4 +2860,111 @@ final class FastPublisherTest extends TestCase
         self::assertCount(1, $notices);
         self::assertSame(3, $notices[0]->batchSequence);
     }
+
+    /**
+     * (#326) An EOB commit of settle() that cannot be sent, on an open batch after one add(): settle() fails with the
+     * send's error and closes the publisher; only `1.0` was sent, its inbox is released, and add(), commit() and
+     * close() then fail with "is closed: its EOB commit could not be sent", that error as their previous, without
+     * writing anything.
+     */
+    public function testAnEobCommitOfSettleThatCannotBeSentClosesThePublisher(): void
+    {
+        [$client, $server, $transport] = $this->connect(static fn(array $m): array => $m['op'] === 0 ? [self::ack(0, 10)] : [], options: ['reconnectEnabled' => false]);
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $fast->add('fi.events', 'm-1')->await();
+        $transport->throwOnWriteContaining = '.2.3.$FI';
+
+        $failure = null;
+        try {
+            $fast->settle()->await();
+            self::fail('expected settle() to fail');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Reconnect is disabled', $e->getMessage());
+            $failure = $e;
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0'], $server->sequenceAndOperations(), 'the EOB commit was not sent');
+        self::assertSame(1, $server->subscribes, 'settle() uses the subscription the batch has');
+        self::assertNotContains($server->sid, self::subscriptionsOf($client), 'the inbox is released');
+
+        $writes = count($transport->writes);
+        foreach ([fn() => $fast->add('fi.events', 'm-2')->await(), fn() => $fast->commit('fi.events', 'm-2')->await(), fn() => $fast->close()->await()] as $call) {
+            try {
+                $call();
+                self::fail('expected the closed publisher to refuse');
+            } catch (JetStreamException $e) {
+                self::assertStringContainsString('is closed: its EOB commit could not be sent', $e->getMessage());
+                self::assertSame($failure, $e->getPrevious());
+            }
+        }
+        self::assertCount($writes, $transport->writes, 'nothing is written after the failed EOB commit');
+    }
+
+    /**
+     * @return iterable<string, array{?string, class-string<\Throwable>|null, string}>
+     */
+    public static function inboxRejectionsAtSettle(): iterable
+    {
+        yield 'the limit gone: the PubAck' => [null, null, ''];
+        yield 'still at the subscription limit: the rejection' => [
+            'maximum subscriptions exceeded',
+            SubscriptionLimitException::class,
+            'because the connection is at its subscription limit',
+        ];
+        yield 'a permissions violation now: the new rejection' => [
+            'Permissions Violation for Subscription to "{subject}"',
+            ConnectionException::class,
+            'Permissions Violation for Subscription to',
+        ];
+    }
+
+    /**
+     * (#326) The server rejected the control inbox of the first add() for the subscription limit, which closed the
+     * publisher with `1.0` sent. settle() subscribes the inbox again, sends the EOB commit `2.3`, and what the new
+     * subscription gets decides, not the earlier rejection: accepted, settle() returns the PubAck count 1 that
+     * answers `2.3` with no failure; rejected again, it throws that rejection within 1 s (ack timeout 1.5 s), a
+     * permissions violation where the first was the limit. Either way the inbox is released.
+     *
+     * @param class-string<\Throwable>|null $class
+     */
+    #[DataProvider('inboxRejectionsAtSettle')]
+    public function testSettleAfterARejectedControlInboxAnswersWithWhatItsNewSubscriptionGets(?string $rejection, ?string $class, string $message): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => []);
+        $server->rejectSubscriptionWith = 'maximum subscriptions exceeded';
+        $fast = $client->jetStream()->fastPublisher(ackTimeoutMs: 1_500);
+        $batchId = $fast->batchId();
+        try {
+            $fast->add('fi.events', 'm-1')->await();
+            self::fail('expected the rejected inbox to fail the add()');
+        } catch (SubscriptionLimitException) {
+            // The publisher is closed, with `1.0` sent.
+        }
+
+        $server->rejectSubscriptionWith = $rejection;
+        $server->respondWith(static fn(array $m): array => $rejection === null && $m['op'] === 3 ? [self::pubAck(1, $batchId, 1)] : []);
+
+        $startNs = hrtime(true);
+        if ($class === null) {
+            $end = $fast->settle()->await();
+            self::assertSame(1, $end->pubAck?->batchCount);
+            self::assertNull($end->failure);
+        } else {
+            try {
+                $fast->settle()->await();
+                self::fail('expected the rejected inbox to fail settle()');
+            } catch (\Throwable $e) {
+                self::assertSame($class, $e::class, $e->getMessage());
+                self::assertStringContainsString('Fast batch publish failed', $e->getMessage());
+                self::assertStringContainsString($message, $e->getMessage());
+            }
+            self::assertLessThan(1.0, (hrtime(true) - $startNs) / 1e9, 'it does not wait for the ack timeout');
+        }
+
+        self::assertSame(['1.0', '2.3'], $server->sequenceAndOperations());
+        self::assertSame(2, $server->subscribes);
+        self::assertNotContains($server->sid, self::subscriptionsOf($client), 'the inbox is released');
+        self::assertTrue($fast->isClosed());
+    }
 }

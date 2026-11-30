@@ -2276,7 +2276,9 @@ the one call that works on a closed publisher, and it tells three outcomes apart
 - **Nothing sent**, `nothingSent()`: the publisher never sent a message (a fresh one, or a first `add()` or a lone
   `commit()` whose control inbox could not be subscribed), so there is no batch on the server.
 - **No answer**: `settle()` throws, a `TimeoutException` after the ack timeout, the subscribe's `ConnectionException` on
-  a client that is not connected, or the error of a read that failed while it waited. It may be called again.
+  a client that is not connected, the error of a read that failed while it waited, or the server's rejection of the
+  control inbox it subscribed again (a `SubscriptionLimitException` or a `ConnectionException`, as `add()` throws it;
+  a rejection of an earlier subscription does not count). It may be called again.
 
 An end the publisher knows already (the commit's PubAck, the error or the PubAck a failed call threw) is returned at
 once, without sending anything. Otherwise `settle()` subscribes the control inbox again when it was released, sends an
@@ -2311,13 +2313,17 @@ commit with an error and leave the batch open until the server abandons it.
   `errorListener`. The ack timeout still bounds the whole wait: a reconnect that takes longer ends the `add()` with a
   `TimeoutException` and closes the batch.
 - **Idle batches.** The server abandons a batch that has had no message for the time its
-  `jetstream { limits { batch { timeout } } }` setting gives, 10 seconds by default ([opts.go
-  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2604-L2606),
+  `jetstream { limits { batch { timeout } } }` setting gives, 10 seconds by default ([stream.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L501-L511),
+  [v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L526-L536); the setting is read in
+  [opts.go v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2604-L2606),
   [v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/server/opts.go#L2623-L2625)), without a word; what it
   stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
   unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
-- **Limits.** By default 1,000 fast-ingest batches in flight per stream and 50,000 per server: the server settings
-  `max_inflight_per_stream` and `max_inflight_total` in the same `batch {}` block ([opts.go
+- **Limits.** By default 1,000 fast-ingest batches in flight per stream and 50,000 per server ([stream.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L501-L511),
+  [v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L526-L536)): the server settings
+  `max_inflight_per_stream` and `max_inflight_total` in the same `batch {}` block (read in [opts.go
   v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2598-L2601), applied in [stream.go
   v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7979-L7989)). The first message of a
   batch past either fails with 10211. A batch has no size limit.
@@ -2341,7 +2347,7 @@ declare(strict_types=1);
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\FastBatchException;
-use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\NatsThrowable;
 
 $client = new NatsClient(new NatsOptions());
 $client->connect()->await();
@@ -2364,17 +2370,19 @@ try {
 }
 
 // A batch that must be all or nothing: after a failure, settle() before the cleanup. Once it returns, the server
-// stores nothing more of the batch, so the purge does not race a message still on its way.
+// stores nothing more of the batch, so the purge does not race a message still on its way. The batch writes to a
+// subject nothing else writes to, so that the purge removes this batch's messages and no others.
 $fast = $js->fastPublisher();
+$subject = 'metrics.upload.' . $fast->batchId();
 try {
 	foreach (['part-1', 'part-2', 'part-3'] as $part) {
-		$fast->add('metrics.upload', $part)->await();
+		$fast->add($subject, $part)->await();
 	}
-	$fast->commit('metrics.upload', 'last')->await();
-} catch (JetStreamException $e) {
+	$fast->commit($subject, 'last')->await();
+} catch (NatsThrowable $e) {   // an ack timeout and a failed read included, not only a JetStreamException
 	$end = $fast->settle()->await();   // throws only when the server does not answer; it may be called again
 	if (!$end->nothingSent()) {
-		$js->purgeStream('METRICS', ['filter' => 'metrics.upload'])->await();
+		$js->purgeStream('METRICS', ['filter' => $subject])->await();
 	}
 }
 

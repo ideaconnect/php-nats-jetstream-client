@@ -33,14 +33,22 @@ of the next release that names the release and the entry it corrects.
   not end that wait, in either gap mode. `failure` is null when the PubAck counts every message sent (the batch
   sequence of the commit it answers, or of the EOB commit it answers minus one), and otherwise the exception `add()` and
   `commit()` throw for that end. Only a missing answer throws: a `TimeoutException` after the ack timeout, the
-  subscribe's `ConnectionException` on a client that is not connected, or the error of a read that failed while it
-  waited; the inbox is released, and `settle()` may be called again, with a new EOB commit at the next batch sequence.
-  When it returns, the server has handled every message the publisher sent and the publisher sends nothing more, so a
-  caller can clean up what the batch stored without waiting out the server's idle abandonment. It does not promise
-  that the server's batch has ended: a check the server makes before a message reaches the batch can answer the EOB
-  commit with an error and leave the batch open until the server abandons it. A `settle()` made while another call
-  runs is refused like the others, and the refusal now reads "another add(), commit(), close() or settle() is still
-  running".
+  subscribe's `ConnectionException` on a client that is not connected, the error of a read that failed while it
+  waited, or the server's rejection of the control inbox it subscribed again (a `SubscriptionLimitException` or a
+  `ConnectionException`; a rejection of an earlier subscription does not count); the inbox is released, and
+  `settle()` may be called again, with a new EOB commit at the next batch sequence. When it returns, the server has
+  handled every message the publisher sent and the publisher sends nothing more, so a caller can clean up what the
+  batch stored without waiting out the server's idle abandonment. It does not promise that the server's batch has
+  ended: a check the server makes before a message reaches the batch can answer the EOB commit with an error and leave
+  the batch open until the server abandons it. A `settle()` made while another call runs is refused like the others,
+  and the refusal now reads "another add(), commit(), close() or settle() is still running".
+
+### Testing & CI
+
+- `[docs]` `FastPublisherTest::testACommitOrACloseWhileAnAddRunsIsRefused` is now
+  `testACommitACloseOrASettleWhileAnAddRunsIsRefused`: it also makes a `settle()` while the `add()` runs, and checks
+  the refusal's new wording (#326). `testANoRespondersStatusAnsweringTheCommitNamesTheCommitsSubject` also checks the
+  message of the exception's previous, whose line #326 touched.
 
 ### Documentation
 
@@ -51,13 +59,6 @@ of the next release that names the release and the entry it corrects.
   abandons an idle batch are the default of its `jetstream { limits { batch { timeout } } }` setting, and the 1,000
   batches per stream and 50,000 per server the defaults of `max_inflight_per_stream` and `max_inflight_total` in the
   same block, with links to nats-server's source (#326).
-
-### Testing & CI
-
-- `[docs]` `FastPublisherTest::testACommitOrACloseWhileAnAddRunsIsRefused` is now
-  `testACommitACloseOrASettleWhileAnAddRunsIsRefused`: it also makes a `settle()` while the `add()` runs, and checks
-  the refusal's new wording (#326). `testANoRespondersStatusAnsweringTheCommitNamesTheCommitsSubject` also checks the
-  message of the exception's previous, whose line #326 touched.
 
 ## [2.40.4] - 2026-11-30
 
