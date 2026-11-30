@@ -375,6 +375,58 @@ final class DiscoveredServerCredentialsTest extends TestCase
     }
 
     /**
+     * Guard: a configured server written without a scheme (`127.0.0.1:4222`) passes `nats://` and no userinfo on to
+     * the servers it lists, so a listed server is dialled `tcp://` with the configured token.
+     */
+    public function testAServerListedByAConfiguredServerWithoutASchemeIsDialledNatsWithTheConfiguredToken(): void
+    {
+        $transport = new DiscoveryDialTransport([
+            [self::info([self::HOST . ':4223']), self::PONG, self::EOF],
+            [self::info(), self::PONG],
+        ]);
+        $connection = $this->connection($transport, [self::HOST . ':4222'], token: 'configured');
+
+        $this->failOverTo($connection, $transport, 2);
+
+        self::assertSame([self::HOST . ':4222', 'tcp://' . self::HOST . ':4223'], $transport->dials);
+        self::assertFalse($transport->upgraded[1]);
+        self::assertSame(['auth_token' => 'configured'], $transport->credentials(1));
+    }
+
+    /**
+     * An address that `parse_url()` refuses (here a port out of range) compares by its whole text, the host in lower
+     * case: `Bad.Example:99999` and `bad.example:99999` are one server, `bad.example:99998` is another. Dials 2 and 3
+     * fail their handshake, so the pool's order shows in the dials.
+     */
+    public function testAnAddressThatCannotBeParsedComparesByItsTextInLowerCase(): void
+    {
+        $transport = new DiscoveryDialTransport([
+            [
+                self::info(['Bad.Example:99999', 'bad.example:99999', 'bad.example:99998', self::HOST . ':4223']),
+                self::PONG,
+                self::EOF,
+            ],
+            [DiscoveryDialTransport::THROW],
+            [DiscoveryDialTransport::THROW],
+            [self::info(), self::PONG],
+        ]);
+        $connection = $this->connection($transport, ['nats://' . self::HOST . ':4222']);
+
+        $this->failOverTo($connection, $transport, 4);
+
+        self::assertSame(
+            [
+                'tcp://' . self::HOST . ':4222',
+                'tcp://Bad.Example:99999',
+                'tcp://bad.example:99998',
+                'tcp://' . self::HOST . ':4223',
+            ],
+            $transport->dials,
+        );
+        self::assertSame([], $transport->credentials(3));
+    }
+
+    /**
      * Connects, then reads until the connection has dialled $dials times, each read taking one chunk of the current
      * dial's queue; a close in the queue starts the reconnect, which that read runs.
      */
