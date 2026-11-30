@@ -147,6 +147,17 @@ The application's own read - processIncoming() or readIncoming() - finding the s
 - `testFullSubscriptionQueueDoesNotEndTheConnection` - Guard: a full subscription queue under the Error policy still fails the read with SlowConsumerException, and the connection stays Open with its socket.
 - `testFatalErrDuringDrainDoesNotReconnect` - Guard: a fatal -ERR answering drain()'s flush PING does not reconnect (no second dial); drain() reports it and closes.
 
+### tests/Unit/ConsumerInfoTest.php
+The readers of `ConsumerInfo` (#298). Each case asks an object from `fromArray()` and one built with the same `raw` only, and both answer alike.
+- `testTheReadersOfAServerReply` - The CONSUMER.INFO reply of nats-server 2.14.10 for a pull consumer with explicit acks, `max_deliver` 5, two filters and three messages pending reads as 5, the two filters, `AckPolicy::Explicit`, `DeliverPolicy::All`, `ReplayPolicy::Instant`, no description, 3 pending and 0 waiting for an ack.
+- `testMaxDeliverIsAPositiveIntOrNull` (-1 / 0 / 1 / 5 / missing / `'5'` / 5.0) - `maxDeliver()` is null, null, 1, 5, null, null, null: an int above 0, otherwise null (the server reports no limit as -1).
+- `testFilterSubjectsListsTheNonEmptyFilters` (8 configs) - `filterSubjects()` gives `filter_subject` first, then `filter_subjects` in their order, leaves out empty strings and non-strings, gives `[]` for a config with neither, ignores a `filter_subjects` that is not an array, and returns a list for one with keys of its own.
+- `testAPolicyIsTheEnumCaseOfItsString` (13 rows) - `ackPolicy()`, `deliverPolicy()` and `replayPolicy()` are the enum case of their string (`flow_control` and `last_per_subject` among them), null for an unknown string, a non-string and a missing field; each row sets one field and the other two readers stay null.
+- `testDescriptionIsANonEmptyStringOrNull` (a description / `''` / missing / 42) - `description()` is the string, otherwise null.
+- `testTheCountersAreIntsOrZero` (7 / 0 / `'5'` / 5.0) - `numPending()` and `numAckPending()` are the int, otherwise 0, each read from its own field.
+- `testMissingCountersAreZero` - Without `num_pending` and `num_ack_pending` both readers give 0.
+- `testAConfigThatIsNotAnArrayLeavesEveryReaderAtItsDefault` - With `config` a string, null or an int, every reader gives its default (null, `[]`, 0).
+
 ### tests/Unit/ConsumerResetTest.php
 The consumer delivery state reset of ADR-60 (#274), `$JS.API.CONSUMER.RESET.<stream>.<consumer>` (nats-server 2.14+): `JetStreamContext::resetConsumer()` and the consumes whose consumer another client resets. Over `tests/Support/FakeTransport.php` with replies taken from a live nats-server 2.14.10 run; the ordered consumer over `tests/Support/OrderedConsumerResetServer.php`, a scripted server that answers each CONSUMER.CREATE with the consumer it names, delivers from its start with consumer sequences from 1, and has the first consumer send what a reset makes it send. Ten sabotage variants of the change (the ordered heartbeat check back to `>`, no version pre-flight, `<= 0` or no negative check, a sequence sent without one, no reply check, no `reset_seq` or a numeric-string one read, no stream-name check, the old push wording) each fail at least one test here.
 - `testAResetWithoutASequenceSendsAnEmptyRequest` - resetConsumer('ORDERS', 'PROC') on a 2.14.10 server sends `{}` to `$JS.API.CONSUMER.RESET.ORDERS.PROC` (`JetStreamApi::CONSUMER_RESET_PREFIX`).
@@ -3365,6 +3376,15 @@ Your own read already waiting is woken when another fiber's read stops a subscri
 - `testCallerCancellationWinsWhenTheStopWakeupAlsoFires` (socket / slot wait x stop first / caller first) - The read throws `CancelledException` whose previous is the caller's reason, the read itself settled.
 - `testAReportedFailureDeliversItsRemainderAndDoesNotWakeAnApplicationRead` - Control: under the default options an operation's read reports the failure and delivers the rest at once; your idle read is not woken.
 
+### tests/Unit/StreamInfoTest.php
+The readers of `StreamInfo` (#298). Each case asks an object from `fromArray()` and one built with the same `raw` only, and both answer alike.
+- `testTheReadersOfAServerReply` - The STREAM.INFO reply of a single nats-server 2.14.10 for an interest stream holding three messages, whose `cluster` has a `leader` and no `name`, reads as `RetentionPolicy::Interest`, 1 replica, no cluster name and 3 messages.
+- `testRetentionIsTheEnumCaseOfItsStringAndLimitsWhenMissing` (missing / limits / interest / workqueue / `'future'` / null / 1) - `retention()` is `Limits` for a missing field (the server's default), the enum case of a known string, and null for an unknown string or a non-string.
+- `testReplicasIsAPositiveIntOrOne` (missing / 0 / -1 / 1 / 3 / `'3'`) - `replicas()` is the int when above 0, otherwise 1.
+- `testClusterNameIsANonEmptyStringOrNull` (missing / a leader only / a name / `''` / 5 / a string cluster) - `clusterName()` is `'east'` for `['name' => 'east']`, otherwise null.
+- `testMessagesIsAnIntOrZero` (3 / `'5'` / missing from the state / no state / a state that is not an array) - `messages()` is 3, otherwise 0.
+- `testAConfigThatIsNotAnArrayLeavesEveryReaderAtItsDefault` - With `config` a string, null or an int: `Limits`, 1, null, 0.
+
 ### tests/Unit/StreamSourceTest.php
 - `testMirrorMinimal` - Asserts StreamSource::mirror('ORIGIN')->toArray() yields exactly ['name' => 'ORIGIN'].
 - `testMirrorWithStartSeq` - Asserts startSeq(42) on a mirror sets opt_start_seq=42 alongside the name.
@@ -3380,6 +3400,11 @@ Your own read already waiting is woken when another fiber's read stops a subscri
 - `testConsumerClashNamesEverySetterThatClashes` - A mirror with all three setters and consumer() is refused with a message naming startSeq(), startTime(), filterSubject().
 - `testConsumerNeedsAName` - consumer() with an empty name throws a JetStreamException ("A stream source consumer needs a name").
 - `testConsumerNeedsADeliverSubject` - consumer() with an empty deliver subject throws a JetStreamException ("A stream source consumer needs a deliver subject").
+
+### tests/Unit/SubjectTest.php
+`Subject::matches($filter, $subject)` against the rules of nats-server's `isSubsetMatchTokenized()` at v2.14.10 (#298). Eight wrong shapes each fail rows here: symfony-nats-messenger's `subjectMatches()` (a4 a8 a9 a11) and its #100 version (a8 a9), a regex, `fnmatch()`, the arguments swapped, no token count check (a3 a6), a `>` taking zero tokens (a1), a `*` taking a `>` (a4 a11).
+- `testMatchesAnswersAsTheServer` (38 rows) - s1 to s18 are the rows of the server's `TestIsSubsetMatch`, in its order (filter = its `test`, subject = its `subject`); a1 to a15 pin a `>` that needs one token or more, the token count both ways, a filter as the subject (`foo.>` takes `foo.*`, `foo.*` does not take `foo.>`, `*` does not take `>`), empty tokens and two empty strings (false) and a `*` inside a token (a literal); e1 to e3 are the server's answer for an empty token under a `>` of the filter, which it does not look at (`>` takes `''`, `foo.>` takes `foo.` and `foo..bar`); k1 and k2 pin that the tokens after a `*` of the filter are still compared (`*.bar` does not take `foo.baz`, found by mutation testing).
+- `testAFilterTheClientWouldRefuseIsMatchedAsALiteral` - `p298.v*`, which the server accepts as a consumer filter and the client's subject check refuses, takes itself and not `p298.v1`, and `p298.*` takes `p298.*bar`; nothing throws.
 
 ### tests/Unit/SubscriptionLimitExceptionTest.php
 The type of the server's subscription-limit `-ERR` (#242), over `tests/Support/SubscriptionLimitServer.php`. The errors the client builds for a reply inbox the `-ERR` dropped are pinned in `MuxInboxRejectionTest` and `JetStreamInboxRejectionTest`. Each test but the guards fails on 2.26.8, where the class does not exist.
@@ -3774,6 +3799,10 @@ JetStream through a leaf node (#273), over the `nats-hub` (JetStream with `jetst
 - `testAPullConsumerRestartedWithStopAndHandleInOneTickHandsWhatFollowsToTheNewHandler` - `stop()` and `handle()` in one tick on a durable consumer with explicit acks, the first run's pull waiting on the empty stream (batch 1, depth 1, expiry 30 s): the first run returns 0 at once, the server then holds only the second run's request, and the second run's handler alone gets and acks m-1 to m-4, in order; the consumer counts four delivered and none pending. Before (nats-server 2.12.15): the first run did not end at its stop, and the two handlers split the stream (#189).
 - `testAFailedPullConsumerRunLeavesWhatIsPublishedDuringItsHandOverForTheNextPull` - (ack_policy none / explicit acks with max_deliver 1) A worker with handlerErrorsFailOperations runs a pull consumer (batch 3, depth 1, expiry 30 s) whose pull holds m-1 and m-2 when a message on a subscription whose handler throws ends the run; on m-1 the handler has m-3 published and waits 300 ms. The handler gets m-1 and m-2, handle() throws the subscription handler's exception, the consumer counts two delivered and one pending, and fetchNext() then gets m-3. Before (nats-server 2.12): the server delivered m-3 to the failed run's pull (delivered 3), and it was lost (#212).
 - `testAPullConsumerRunEndedByATerminalStatusHandsOverWhatALaterPullReceivedAfterIt` - (ack_policy none / explicit acks with max_deliver 1) The worker reads one protocol frame at a time (`tests/Support/FrameAtATimeTransport.php`), a deliberate read boundary between the status and what follows it. An infinite run (batch 1, depth 2, expiry 30 s) gets m-1 while its second pull waits; on m-1 the handler waits for that pull to be waiting, has the consumer deleted, recreated under the same name (deliver_policy new) and m-2 published. The handler gets m-1 and m-2, onError the 409 Consumer Deleted once, and handle() returns 2. Before (nats-server 2.12): the handler got m-1 only; m-2 was read after the run's UNSUB and dropped (#211).
+
+### tests/Integration/ModelReadersIntegrationTest.php
+The readers of `StreamInfo` and `ConsumerInfo` against a live server (#298), in both `composer test:e2e` integration stages (`nats`, 2.12, and `nats-214`, 2.14; checked against nats-server 2.12.15 and 2.14.10).
+- `testTheReadersAnswerWhatTheServerReports` - An interest stream, then a durable consumer with explicit acks, `maxDeliver(5)` and two filters that do not overlap, then three messages that the first filter takes: `getStream()` reads as `Interest`, 1 replica, no cluster name, 3 messages; `getConsumer()` as 5, the two filters in their order, `Explicit`, `All`, `Instant`, no description, 3 pending, 0 waiting for an ack.
 
 ### tests/Integration/MultiConsumerIntegrationTest.php
 - `testTwoDurableConsumersOnSameStreamEachReceiveAllMessages` - two independent durable consumers on one stream each receive the full message set in order (fan-out independence; one consumer acking does not consume the other's copy).
