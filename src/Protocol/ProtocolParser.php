@@ -168,11 +168,11 @@ final class ProtocolParser
                 $line = substr($this->buffer, $offset, $lineEndPos - $offset);
                 $nextOffset = $lineEndPos + 2;
 
-                // Operation verbs are matched case-insensitively and separated from their arguments by any
-                // whitespace (space or tab), matching the NATS wire spec; argument separators within the
-                // line are also whitespace-tolerant (see splitControlLine()). Real servers always send
-                // upper-case verbs, so the case fold below only adds leniency - and is skipped when the
-                // verb already matches a canonical form, avoiding a strtoupper() per frame (#140).
+                // Operation verbs are matched case-insensitively and separated from their arguments by a
+                // space or a tab, matching the NATS wire spec; the arguments within the line are separated
+                // by runs of space and tab as well, and by nothing else (see splitControlLine()). Real
+                // servers always send upper-case verbs, so the case fold below only adds leniency - and is
+                // skipped when the verb already matches a canonical form, avoiding a strtoupper() per frame (#140).
                 $verb = substr($line, 0, strcspn($line, " \t"));
                 if (
                     $verb !== 'MSG' && $verb !== 'HMSG' && $verb !== 'PING' && $verb !== 'PONG'
@@ -282,24 +282,29 @@ final class ProtocolParser
     }
 
     /**
-     * Tokenizes a MSG/HMSG control line on runs of whitespace (space, tab, and the other ASCII
-     * whitespace bytes), so any whitespace run - not just a single space - separates arguments,
-     * matching the NATS wire spec's leniency (see the note in push()). Consecutive whitespace
-     * collapses to one separator.
+     * Tokenizes a MSG/HMSG control line on runs of space and tab, and on nothing else: a run of
+     * either byte, not just a single space, separates two arguments (see the note in push()).
+     * ADR-6 revision 2 asks exactly this of a client, because a subject can hold bytes that other
+     * definitions of whitespace take as separators, and nats-server delivers them inside a subject
+     * or reply subject token: a vertical tab, a form feed or a lone carriage return there stays
+     * part of the token (#278). Splitting on them handed the message to the subscription whose sid
+     * a subject happened to hold, with a made-up reply subject, or failed the line and the
+     * connection with it. The line itself cannot hold a CRLF, since it ends at the first one.
      *
-     * preg_split('/\s+/') is used rather than a hand-rolled tokenizer: PCRE's JIT (on by default
-     * since PHP 7.3; this package requires 8.2+) makes it the fastest strategy on the measured
-     * hot path, and it is the reference definition of the whitespace semantics the callers and the
-     * differential fuzz pin. This restores the pre-#140 split after that release's explode() +
-     * canonical-scan fast path measured ~9% slower per message on a PCRE-JIT build (#163); the two
-     * are byte-identical (the fast path already fell back to this exact preg_split off the canonical
-     * path), so the revert changes speed only, not behaviour.
+     * The pattern has no `u` modifier on purpose: a subject is bytes, and in UTF-8 mode preg_split()
+     * fails on any line that is not valid UTF-8.
+     *
+     * preg_split() is used rather than a hand-rolled tokenizer: PCRE's JIT (on by default since
+     * PHP 7.3; this package requires 8.2+) makes it the fastest strategy on the measured hot path.
+     * This restores the pre-#140 split after that release's explode() + canonical-scan fast path
+     * measured ~9% slower per message on a PCRE-JIT build (#163); the set of separators was
+     * narrowed later (#278) without a change in speed.
      *
      * @return list<string>
      */
     private function splitControlLine(string $line): array
     {
-        $parts = preg_split('/\s+/', $line);
+        $parts = preg_split('/[ \t]+/', $line);
 
         // preg_split() only returns false on a compile/backtrack error, which the constant
         // pattern cannot hit; an empty list fails the caller's count check exactly like the
