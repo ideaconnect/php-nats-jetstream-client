@@ -833,6 +833,15 @@ final class ClientParityIntegrationTest extends TestCase
         self::assertSame($sequences[3], $fromFourth->sequence);
         self::assertSame($base . '.c', $fromFourth->subject);
 
+        // A stream that does not exist answers 404 too, with err_code 10059: not the end of a walk.
+        try {
+            $js->getNextMessageForSubject($stream . '_MISSING', $base . '.a')->await();
+            self::fail('getNextMessageForSubject() on a stream that does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+        }
+
         $js->deleteStream($stream)->await();
         $client->disconnect()->await();
     }
