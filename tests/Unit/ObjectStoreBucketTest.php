@@ -4063,6 +4063,20 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * objectStore() without a window builds the handle the constructor builds without one (#333): the factory's own
+     * default is the constructor's, DEFAULT_UPLOAD_WINDOW. assertEquals() compares every property, the window included.
+     */
+    public function testObjectStoreKeepsTheDefaultUploadWindow(): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        self::assertEquals(
+            new ObjectStoreBucket($client, $client->jetStream(), 'assets'),
+            $client->jetStream()->objectStore('assets'),
+        );
+    }
+
+    /**
      * The order check covers the whole upload, not each window on its own (#328): at window 1 every
      * chunk is its own window, and acks with the sequences 2, 1, 3 still fail the upload as reordered,
      * purge the partial NUID and publish no meta record.
