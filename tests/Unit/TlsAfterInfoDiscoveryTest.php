@@ -295,9 +295,9 @@ final class TlsAfterInfoDiscoveryTest extends TestCase
 
     /**
      * T14: the list inside TLS names n2, then a lame-duck INFO and the server's close: the connection moves to n2, and
-     * never to evil. Today the client fails over at the notice itself, and its dial of n2 reads the server's close
-     * from the fake's one read queue, so it dials n1 once more; once it waits for the server's close (#265), it dials
-     * n1 and n2. The first two dials are the same either way.
+     * never to evil. The notice starts no failover (#265): the connection stays on n1 until the server's close, and
+     * the reconnect after it dials n2, so the dials are n1 and n2 and nothing else. A failover at the notice itself
+     * would read the server's close from the fake's one read queue during its dial of n2 and dial n1 a third time.
      */
     public function testALameDuckAfterAListInsideTlsMovesToTheServerItNamed(): void
     {
@@ -318,7 +318,7 @@ final class TlsAfterInfoDiscoveryTest extends TestCase
         $connection->processIncoming()->await();
 
         $dials = self::dials($transport);
-        self::assertSame(['n1.example:4222', 'n2.example:4222'], array_slice($dials, 0, 2));
+        self::assertSame(['n1.example:4222', 'n2.example:4222'], $dials);
         self::assertNotContains('evil.example:4222', $dials);
     }
 
