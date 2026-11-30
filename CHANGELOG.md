@@ -18,6 +18,30 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.36.5] - 2026-11-30
+
+### Upgrade notes
+
+- Key-Value `get()` and `getRevision()`, and Object Store `info()`, `get()` and `getToCallback()`, on a bucket whose
+  stream does not exist now throw a `JetStreamException` with code 404 and err_code 10059
+  (`ApiErrCode::STREAM_NOT_FOUND`) instead of returning `null` (#303). Code that took that `null` for "the bucket is
+  gone" catches the exception instead.
+
+### Fixed
+
+- `[bugfix]` Key-Value `get()` and `getRevision()`, and Object Store `info()`, `get()` and `getToCallback()`, on a
+  bucket whose stream does not exist (never created, or deleted since the handle was made) fail with a
+  `JetStreamException` with code 404 and err_code 10059 (`ApiErrCode::STREAM_NOT_FOUND`, "stream not found"), as
+  `getAll()`, `keys()`, `history()`, `watch()`, `list()` and `getStatus()` already did (#303). They returned `null`,
+  the answer for a missing key or object, so a mistyped bucket name or a bucket another process deleted read as
+  empty. Their leader `STREAM.MSG.GET` read, which Key-Value `get()` and Object Store `info()` take when Direct Get
+  has no responder, as it has none for a stream that does not exist, took every 404 for a missing record. Object
+  Store `updateMeta()` and `addLink()`, which read through `info()`, fail with the same error instead of "Object not
+  found" and "Cannot link to ...". A missing key, revision or object still reads as `null`. Strictly a
+  `[bc-break]` for code that relied on the `null` (see the upgrade note), flagged `[bugfix]` per the note on flags:
+  it corrects a documented contract, `get()`'s "Returns null only when the key has no record at all". Measured
+  against nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3, which answer alike.
+
 ## [2.36.4] - 2026-11-30
 
 ### Security
