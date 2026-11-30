@@ -38,12 +38,18 @@ use function Amp\delay;
  * message's ack: it waits only once `ackSequence + msgs * maxOutstandingAcks <= sequence`, pinging the batch every
  * third of the ack timeout to recover a lost ack, and gives up after the ack timeout.
  *
- * Gap mode `fail` (the default) ends the batch at the first lost message or refused per-message check: every message
- * up to the end was stored, in order, and the next call throws a {@see FastBatchException} carrying the PubAck the
- * server ended the batch with. Gap mode `ok` (`continueOnGap: true`) lets the batch go on past them: each gap and
- * each refused message is handed to `onError` as a {@see FastBatchException}, and some messages may be missing.
- * In both modes `onError` also receives the notices that never end a batch: a status (503) answering an appended
- * message, a control reply that is not JSON, and one of a type the client does not know.
+ * The server refuses a message that fails its per-message checks (`Nats-Expected-*` headers), and one that fails a
+ * check it makes before the message reaches the batch: a sealed stream, a server or account limit, a message over the
+ * stream's `max_msg_size`, batch publishing disabled on the stream. Gap mode `fail` (the default) ends the batch at
+ * the first lost or refused message: every message up to the end was stored, in order. The call that reads the end
+ * waits for the PubAck the server ends the batch with (it comes with the next message or the commit, or else with the
+ * call's first ping), and that call and every later one throw a {@see FastBatchException} carrying it, the gap or the
+ * refusal as its previous. Gap mode `ok` (`continueOnGap: true`) lets the batch go on past them: each gap and each
+ * refused message is handed to `onError` as a {@see FastBatchException}, and some messages may be missing. Two errors
+ * end the batch in both modes, because the server has dropped it: 10208 (the batch is unknown) and 10185 (a
+ * `Nats-Required-Api-Level` the server does not meet). So does an error answering the start, the commit, an EOB
+ * commit or a ping. In both modes `onError` also receives the notices that never end a batch: a status (503)
+ * answering an appended message, a control reply that is not JSON, and one of a type the client does not know.
  *
  * A call that fails leaves the batch open or closes it. Closed: the start's or the commit's message could not be
  * sent, a read failed or a ping could not be sent while the start or the commit waited for the server (its reply may
@@ -86,6 +92,20 @@ final class FastPublisher
     private const OP_COMMIT = 2;
     private const OP_COMMIT_EOB = 3;
     private const OP_PING = 4;
+
+    /**
+     * The err_codes of an error PubAck that ends the batch even when it answers an appended message, because the
+     * server has dropped the batch: 10208, the server no longer knows the batch
+     * (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7974-L7977,
+     * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8256-L8259), and 10185, a
+     * `Nats-Required-Api-Level` the server does not meet, after which it cleans the batch up and answers every later
+     * message with 10208 (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L8012-L8018,
+     * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8294-L8300). Any other error answering an
+     * appended message comes from a check the server makes before the message reaches the batch, which leaves the batch
+     * open (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7915-L7949,
+     * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8194-L8231).
+     */
+    private const BATCH_DROPPED_ERR_CODES = [10208, 10185];
 
     /** The atomic batch headers: a fast-ingest message must not carry them. */
     private const ATOMIC_BATCH_HEADERS = ['nats-batch-id', 'nats-batch-sequence', 'nats-batch-commit'];
@@ -640,17 +660,9 @@ final class FastPublisher
         }
 
         if ($type === 'err') {
-            $sequence = self::intField($reply, 'seq');
             /** @var array<string,mixed> $error */
             $error = is_array($reply['error'] ?? null) ? $reply['error'] : [];
-            $this->notice(new FastBatchException(
-                sprintf('Fast batch %s: message %d was refused: %s', $this->batchId, $sequence, (string) ($error['description'] ?? 'unknown error')),
-                self::intField($error, 'code'),
-                null,
-                ApiErrCode::fromEnvelope($error),
-                null,
-                $sequence,
-            ));
+            $this->notice($this->refusedMessage(self::intField($reply, 'seq'), $error));
 
             return;
         }
@@ -661,8 +673,55 @@ final class FastPublisher
             return;
         }
 
-        // No type: a PubAck, which always ends the batch.
+        // No type: a PubAck, or an error PubAck. An error answering an appended message comes from a check the server
+        // makes before the message reaches the batch (a sealed stream, a limit, max_msg_size, batch publishing
+        // disabled), which leaves the batch open: a refused message, as an `err` notice is, unless its err_code says
+        // the server has dropped the batch. Its body's `seq` is 0: the batch sequence is the reply subject's.
+        if (is_array($reply['error'] ?? null)) {
+            /** @var array<string,mixed> $error */
+            $error = $reply['error'];
+            [$sequence, $operation] = self::sequenceAndOperation($message->subject);
+            if ($operation === (string) self::OP_APPEND && !in_array(ApiErrCode::fromEnvelope($error), self::BATCH_DROPPED_ERR_CODES, true)) {
+                $this->notice($this->refusedMessage($sequence, $error));
+
+                return;
+            }
+        }
+
+        // Any other reply without a type ends the batch.
         $this->endReply = $reply;
+    }
+
+    /**
+     * The notice for a message the server refused: its description, `code`, err_code and batch sequence.
+     *
+     * @param array<string,mixed> $error The reply's `error` object.
+     */
+    private function refusedMessage(int $sequence, array $error): FastBatchException
+    {
+        return new FastBatchException(
+            sprintf('Fast batch %s: message %d was refused: %s', $this->batchId, $sequence, (string) ($error['description'] ?? 'unknown error')),
+            self::intField($error, 'code'),
+            null,
+            ApiErrCode::fromEnvelope($error),
+            null,
+            $sequence,
+        );
+    }
+
+    /**
+     * The batch sequence and the operation a control reply answers, read from its subject: the reply subject of the
+     * message it answers, `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`. A status has no body, and an error PubAck's `seq`
+     * is 0.
+     *
+     * @return array{int, string}
+     */
+    private static function sequenceAndOperation(string $replySubject): array
+    {
+        $tokens = explode('.', $replySubject);
+        $count = count($tokens);
+
+        return $count >= 3 ? [(int) $tokens[$count - 3], $tokens[$count - 2]] : [0, ''];
     }
 
     /**
@@ -671,10 +730,7 @@ final class FastPublisher
      */
     private function onStatus(string $replySubject, string $status): void
     {
-        $tokens = explode('.', $replySubject);
-        $count = count($tokens);
-        $operation = $count >= 3 ? $tokens[$count - 2] : '';
-        $sequence = $count >= 3 ? (int) $tokens[$count - 3] : 0;
+        [$sequence, $operation] = self::sequenceAndOperation($replySubject);
 
         if ($operation === (string) self::OP_APPEND || $operation === (string) self::OP_PING) {
             $this->notices[] = new FastBatchException(

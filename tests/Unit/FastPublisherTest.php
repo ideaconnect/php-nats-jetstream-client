@@ -39,6 +39,12 @@ final class FastPublisherTest extends TestCase
 
     private const INFO_2_14 = 'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true,"proto":1}';
 
+    /** The server's answer to a message over the stream's max_msg_size: an error PubAck, a reply without `type`. */
+    private const MESSAGE_TOO_BIG = '{"error":{"code":400,"err_code":10054,"description":"message size exceeds maximum allowed"},"stream":"FI","seq":0}';
+
+    /** The server's answer to a message of a batch it does not know (abandoned or dropped). */
+    private const UNKNOWN_BATCH = '{"error":{"code":400,"err_code":10208,"description":"batch publish ID unknown"},"stream":"FI","seq":0}';
+
     /** Reconnect at once (three attempts), for the tests whose connection the server ends with a fatal -ERR. */
     private const RECONNECTING = ['reconnectEnabled' => true, 'maxReconnectAttempts' => 3, 'reconnectDelayMs' => 1, 'reconnectMaxDelayMs' => 1, 'reconnectJitterMs' => 0];
 
@@ -709,6 +715,272 @@ final class FastPublisherTest extends TestCase
         self::assertSame(10071, $notices[0]->getErrCode());
         self::assertSame(2, $notices[0]->batchSequence);
         self::assertStringContainsString('wrong last sequence: 46', $notices[0]->getMessage());
+    }
+
+    /**
+     * T1 (#330, case K): in gap mode `ok`, an error PubAck (a reply without `type`) answering an appended message, the
+     * 10054 of a message over the stream's max_msg_size, is a refused message: onError gets it with the batch sequence
+     * of its reply subject (the body's `seq` is 0), then the gap notice the server sends for the next message, and the
+     * commit at 7 returns count 7.
+     */
+    public function testAnErrorPubAckAnsweringAnAppendedMessageInOkModeIsARefusedMessageAndTheBatchCommits(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['seq']) {
+                1 => [self::ack(0, 10)],
+                4 => [self::MESSAGE_TOO_BIG],
+                5 => ['{"type":"gap","last_seq":4,"seq":5}'],
+                7 => [self::pubAck(6, $batchId, 7)],
+                default => [],
+            };
+        });
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 10, continueOnGap: true, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $batchId = $fast->batchId();
+
+        for ($i = 1; $i <= 6; ++$i) {
+            $fast->add('fi.events', 'm-' . $i)->await();
+        }
+        $pubAck = $fast->commit('fi.events', 'm-7')->await();
+
+        self::assertSame(7, $pubAck->batchCount);
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1', '3.1', '4.1', '5.1', '6.1', '7.2'], $server->sequenceAndOperations());
+        self::assertCount(2, $notices);
+        self::assertSame(10054, $notices[0]->getErrCode());
+        self::assertSame(400, $notices[0]->getCode());
+        self::assertSame(4, $notices[0]->batchSequence);
+        self::assertNull($notices[0]->pubAck);
+        self::assertStringContainsString('message 4 was refused: message size exceeds maximum allowed', $notices[0]->getMessage());
+        self::assertSame(5, $notices[1]->batchSequence);
+        self::assertNull($notices[1]->getErrCode());
+    }
+
+    /**
+     * T2 (#330, case J): in gap mode `fail`, the same error PubAck for message 4, read while the commit at 5 waits,
+     * ends the batch: the commit throws a FastBatchException with the PubAck count 3 that the server sent after the
+     * gap at 5, and the refusal (err_code 10054, batch sequence 4) as its previous.
+     */
+    public function testAnErrorPubAckAnsweringAnAppendedMessageInFailModeEndsTheBatchWithThePubAckAtTheCommit(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['seq']) {
+                1 => [self::ack(0, 10)],
+                4 => [self::MESSAGE_TOO_BIG],
+                5 => ['{"type":"gap","last_seq":4,"seq":5}', self::pubAck(3, $batchId, 3)],
+                default => [],
+            };
+        });
+        $fast = $client->jetStream()->fastPublisher(flow: 10);
+        $batchId = $fast->batchId();
+
+        for ($i = 1; $i <= 4; ++$i) {
+            $fast->add('fi.events', 'm-' . $i)->await();
+        }
+
+        try {
+            $fast->commit('fi.events', 'm-5')->await();
+            self::fail('expected the batch to have ended');
+        } catch (FastBatchException $e) {
+            self::assertSame(3, $e->pubAck?->batchCount);
+            $refused = $e->getPrevious();
+            self::assertInstanceOf(FastBatchException::class, $refused);
+            self::assertSame(10054, $refused->getErrCode());
+            self::assertSame(400, $refused->getCode());
+            self::assertSame(4, $refused->batchSequence);
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1', '3.1', '4.1', '5.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * T3 (#330, case L): in gap mode `fail`, an error PubAck read in a stall (flow 1, 1 outstanding ack) ends the
+     * batch, and the stall waits for its PubAck: nothing follows the refused message, so the PubAck count 1 comes with
+     * the gap notice that answers the first ping, `2.4`. The add() throws with count 1 and the 10054 as its previous.
+     */
+    public function testAnErrorPubAckReadInAStallInFailModeWaitsForThePubAckItsPingBrings(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match (true) {
+                $m['op'] === 0 => [self::ack(0, 1)],
+                $m['op'] === 4 => ['{"type":"gap","last_seq":2,"seq":3}', self::pubAck(1, $batchId, 1)],
+                $m['seq'] === 2 => [self::MESSAGE_TOO_BIG],
+                default => [],
+            };
+        }, blockWhenEmpty: true);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the batch to have ended');
+        } catch (FastBatchException $e) {
+            self::assertSame(1, $e->pubAck?->batchCount);
+            $refused = $e->getPrevious();
+            self::assertInstanceOf(FastBatchException::class, $refused);
+            self::assertSame(10054, $refused->getErrCode());
+            self::assertSame(2, $refused->batchSequence);
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * @return iterable<string, array{string, int, int}>
+     */
+    public static function errorsThatDropTheBatch(): iterable
+    {
+        yield '10208 batch publish ID unknown' => [self::UNKNOWN_BATCH, 400, 10208];
+        yield '10185 JetStream minimum api level required' => [
+            '{"error":{"code":412,"err_code":10185,"description":"JetStream minimum api level required"},"stream":"FI","seq":0}',
+            412,
+            10185,
+        ];
+    }
+
+    /**
+     * T4 (#330, case R): an error PubAck whose err_code says the server has dropped the batch ends it even in gap mode
+     * `ok`, answering an appended message: the commit (which the server answers with 10208) throws a
+     * JetStreamException with that err_code, the publisher is closed, and onError gets nothing.
+     */
+    #[DataProvider('errorsThatDropTheBatch')]
+    public function testAnErrorThatDropsTheBatchEndsItInOkMode(string $reply, int $code, int $errCode): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => match ($m['seq']) {
+            1 => [self::ack(0, 10)],
+            2 => [$reply],
+            3 => [self::UNKNOWN_BATCH],
+            default => [],
+        });
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 10, continueOnGap: true, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $fast->add('fi.events', 'm-1')->await();
+        $fast->add('fi.events', 'm-2')->await();
+
+        try {
+            $fast->commit('fi.events', 'm-3')->await();
+            self::fail('expected the commit to fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame($errCode, $e->getErrCode());
+            self::assertSame($code, $e->getCode());
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame([], $notices);
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function gapModes(): iterable
+    {
+        yield 'gap mode fail' => [false];
+        yield 'gap mode ok' => [true];
+    }
+
+    /**
+     * T5 (#330, case O): an error PubAck answering the commit's own message ends the commit at once in both gap modes:
+     * it throws err_code 10054, and nothing follows the commit, no ping either.
+     */
+    #[DataProvider('gapModes')]
+    public function testAnErrorPubAckAnsweringTheCommitEndsItAtOnce(bool $continueOnGap): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => match ($m['op']) {
+            0 => [self::ack(0, 10)],
+            2 => [self::MESSAGE_TOO_BIG],
+            default => [],
+        }, blockWhenEmpty: true);
+        $fast = $client->jetStream()->fastPublisher(flow: 10, continueOnGap: $continueOnGap, ackTimeoutMs: 600);
+        $fast->add('fi.events', 'm-1')->await();
+
+        try {
+            $fast->commit('fi.events', 'm-2')->await();
+            self::fail('expected the commit to fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10054, $e->getErrCode());
+            self::assertSame(400, $e->getCode());
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.2'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * T6 (#330): in gap mode `ok`, an error PubAck answering a ping (10109, a sealed stream) still ends the stalled
+     * add(): it throws err_code 10109, and the publisher is closed.
+     */
+    public function testAnErrorPubAckAnsweringAPingEndsTheStalledAddInOkMode(): void
+    {
+        [$client, $server] = $this->connect(static fn(array $m): array => match ($m['op']) {
+            0 => [self::ack(0, 1)],
+            4 => ['{"error":{"code":400,"err_code":10109,"description":"invalid operation on sealed stream"},"stream":"FI","seq":0}'],
+            default => [],
+        }, blockWhenEmpty: true);
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, continueOnGap: true, ackTimeoutMs: 600, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $fast->add('fi.events', 'm-1')->await();
+
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the add() to fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10109, $e->getErrCode());
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame([], $notices);
+        self::assertSame(['1.0', '2.1', '2.4'], $server->sequenceAndOperations());
+    }
+
+    /**
+     * T7 (#330, case N): in gap mode `ok`, an error PubAck read in a stall is a notice and the stall goes on: the ping
+     * `2.4` gets a gap notice and the ack for 2, add() returns ackSequence 2, and the commit at 3 returns count 3.
+     * onError gets the 10054, then the gap notice, which has no err_code.
+     */
+    public function testAnErrorPubAckReadInAStallInOkModeLetsTheStallGoOnToItsAck(): void
+    {
+        $batchId = '';
+        [$client, $server] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match (true) {
+                $m['op'] === 0 => [self::ack(0, 1)],
+                $m['op'] === 4 => ['{"type":"gap","last_seq":2,"seq":3}', self::ack(2, 1)],
+                $m['op'] === 2 => [self::pubAck(2, $batchId, 3)],
+                $m['seq'] === 2 => [self::MESSAGE_TOO_BIG],
+                default => [],
+            };
+        }, blockWhenEmpty: true);
+        $notices = [];
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, continueOnGap: true, ackTimeoutMs: 600, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+
+        self::assertSame(2, $fast->add('fi.events', 'm-2')->await()->ackSequence);
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+
+        self::assertSame(['1.0', '2.1', '2.4', '3.2'], $server->sequenceAndOperations());
+        self::assertCount(2, $notices);
+        self::assertSame(10054, $notices[0]->getErrCode());
+        self::assertSame(2, $notices[0]->batchSequence);
+        self::assertNull($notices[1]->getErrCode());
+        self::assertSame(3, $notices[1]->batchSequence);
     }
 
     /**
