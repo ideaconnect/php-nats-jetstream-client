@@ -172,6 +172,39 @@ final class JetStreamContext
     }
 
     /**
+     * Starts a fast-ingest batch (ADR-50, NATS server 2.14+): an opt-in, flow-controlled, non-atomic batch publisher
+     * for callers who need throughput and accept the gap mode they pick. The target stream must be created with
+     * `allow_batched` enabled. publish() and batch() are unchanged.
+     *
+     * The first add() waits for the server to start the batch; later ones wait only when $maxOutstandingAcks flow
+     * acks are outstanding. commit() stores a last message and returns the batch's PubAck; close() ends the batch
+     * without one. In gap mode `fail` (the default) the first lost or refused message ends the batch, with every
+     * earlier message stored in order; with $continueOnGap the batch goes on and $onError receives each gap and each
+     * refused message. In both modes $onError also receives a 503 answering an appended message, a control reply that
+     * is not JSON and one of an unknown type, none of which ends the batch. Nothing is checked against the server's
+     * INFO version: a server that predates fast ingest stores the first message as a plain publish, and add() then
+     * fails with an UnsupportedFeatureException.
+     *
+     * @param int $flow Ask the server for at most one flow ack every this many messages (1..65535).
+     * @param int $maxOutstandingAcks Flow acks that may be outstanding before add() waits (1..3; ADR-50 allows no more).
+     * @param bool $continueOnGap Gap mode `ok` instead of `fail`.
+     * @param int|null $ackTimeoutMs How long one call waits for the server in all; null = the request timeout.
+     * @param (\Closure(\IDCT\NATS\Exception\FastBatchException): void)|null $onError Receives the notices that do not
+     *        end the batch, in the fiber of the next add(), commit() or close(): in gap mode `ok` each gap and each
+     *        refused message, in both modes a 503 answering an appended message and an unreadable control reply.
+     * @throws JetStreamException When a setting is out of range (nothing is sent).
+     */
+    public function fastPublisher(
+        int $flow = FastPublisher::DEFAULT_FLOW,
+        int $maxOutstandingAcks = FastPublisher::DEFAULT_MAX_OUTSTANDING_ACKS,
+        bool $continueOnGap = false,
+        ?int $ackTimeoutMs = null,
+        ?\Closure $onError = null,
+    ): FastPublisher {
+        return new FastPublisher($this->client, $flow, $maxOutstandingAcks, $continueOnGap, $ackTimeoutMs, $onError);
+    }
+
+    /**
      * Retrieves account-wide JetStream metrics and limits.
      *
      * @return Future<AccountInfo>
@@ -919,6 +952,19 @@ final class JetStreamContext
      * setup and covers reconnect and SUB/PUB backpressure. Each reply renews it, including replies
      * dispatched by another reader while publication is pending; an incomplete batch stalls with an error.
      *
+     * A request whose publish the server refuses for lack of permission (-ERR 'Permissions Violation for Publish to
+     * "$JS.API.DIRECT.GET.<stream>"') fails at once with a {@see PermissionViolationException} naming that subject,
+     * which is not a JetStreamException, instead of stalling out its no-progress interval (#260); KV
+     * {@see KeyValueBucket::getAll()} and Object Store {@see ObjectStoreBucket::list()}, which read through it, fail the
+     * same way and take neither of their fallbacks, which catch an {@see UnsupportedFeatureException} and a 503. A
+     * call that has received a reply is not refused: the reply shows that its own publish got through, so the -ERR
+     * answered another publish to the subject, and the call goes on to its end-of-batch marker or its stall. Replies
+     * that came ahead of the -ERR and another fiber's read had not delivered yet are delivered first, and an
+     * end-of-batch marker or an error status among them decides as it would without the -ERR. The -ERR names the
+     * subject and not the request, so one left unread from an earlier refused publish to the subject refuses the call
+     * too (#258), and one for a subject the account maps to another one (#259), which names the mapped subject,
+     * refuses nothing: the call stalls as one nothing answers.
+     *
      * Requires NATS server 2.11+ and a stream created with `allow_direct`. A server without batched Direct
      * Get is told by its reply, not by its version (ADR-31, ADR-44, #272): it answers a `multi_last` request
      * with `408 Empty Request`, and any other batch request (`batch` > 0) with a single message that lacks the
@@ -1044,6 +1090,15 @@ final class JetStreamContext
                 // marker still arrives, so the call would return a TRUNCATED result presented as complete.
                 // Memory stays bounded by the requested batch size.
                 $this->client->markSubscriptionUnbounded($sid);
+                // Watched before the request is published (#260): nats-server answers a Direct Get the connection's user
+                // may not publish with -ERR 'Permissions Violation for Publish to "<subject>"' and keeps the connection
+                // open, so no reply can come for it. Whichever fiber's read meets the -ERR records it and ends this
+                // call's read, and the call fails at once instead of stalling out its no-progress interval. The refusal
+                // also cancels $finished, so that a call still waiting for its PUB to complete - the bytes on the wire,
+                // the writer not resumed yet - stops waiting too, as a pull fetch does.
+                $this->client->watchPublishRefusal($sid, $subject, static function () use ($finished): void {
+                    $finished->cancel();
+                });
 
                 try {
                     // Rejected while this fiber waited for the SUB write: no request is sent on a dead inbox.
@@ -1064,7 +1119,9 @@ final class JetStreamContext
                         )->await();
                     } catch (TimeoutException $e) {
                         $this->throwIfInboxRejected($operation, $inbox, $inboxRejection, $e);
-                        if (!$done) {
+                        // A refusal cancels the wait for the publish through $finished: it is settled below, once what
+                        // is queued for the inbox has been delivered, and is no stall.
+                        if (!$done && $this->client->publishRefusalOf($sid) === null) {
                             throw $this->directGetStall($stream, $expiresMs, count($messages), $e);
                         }
                     }
@@ -1078,6 +1135,27 @@ final class JetStreamContext
                     while (!$done) {
                         // The inbox was rejected, by an -ERR another fiber's read met: no reply can come on it (#175).
                         $this->throwIfInboxRejected($operation, $inbox, $inboxRejection);
+
+                        // An -ERR refused a publish to the request's subject (#260). What another fiber's read queued for
+                        // the inbox ahead of it and has not delivered yet is delivered first, as for a pull fetch, and an
+                        // end-of-batch marker or an error status there decides as it would without the -ERR. With no reply
+                        // the request is refused, whichever publish the -ERR answered, and the call fails below. A reply
+                        // shows that this call's own publish got through, and the call publishes once: the -ERR answered
+                        // another publish to the subject, so the call goes on to its end-of-batch marker or its stall, and
+                        // no later -ERR for the subject refuses it (as for requestMany(), #258). A refusal for a
+                        // subject the account maps to another one (#259) names the mapped subject and is not
+                        // recorded: the call stalls as one nothing answers.
+                        if ($this->client->publishRefusalOf($sid) !== null) {
+                            $this->client->deliverWhatIsQueuedFor($sid);
+                            // An end-of-batch marker or an error status delivered here decides below, as after the loop.
+                            if ($messages === []) {
+                                break;
+                            }
+
+                            $this->client->unwatchPublishRefusal($sid);
+
+                            continue;
+                        }
 
                         if ($budget->remainingNs() === 0 || $budget->cancellation()->isRequested()) {
                             throw $this->directGetStall($stream, $expiresMs, count($messages));
@@ -1102,7 +1180,11 @@ final class JetStreamContext
 
                     }
                 } finally {
-                    $this->client->releaseSubscriptionWithin($sid, $budget->cancellation())->await();
+                    $refusal = $this->client->publishRefusalOf($sid);
+                    $this->client->unwatchPublishRefusal($sid);
+                    // Once the server has refused the request, the call does not wait for its UNSUB's write to complete:
+                    // it finishes in the background, and the refusal, which cancelled $finished, ends the wait at once.
+                    $this->client->releaseSubscriptionWithin($sid, $refusal === null ? $budget->cancellation() : $finished->getCancellation())->await();
                 }
 
                 if ($unbatched) {
@@ -1114,6 +1196,11 @@ final class JetStreamContext
                         $error['description'] !== '' ? $error['description'] : 'JetStream direct get batch error',
                         $error['code'],
                     );
+                }
+
+                // The loop ends before the end-of-batch marker only on a refusal of a call that has received nothing.
+                if (!$done && $refusal !== null) {
+                    throw $this->publishRefusedException('Direct Get batch request', $subject, $refusal);
                 }
 
                 return $messages;
@@ -3257,6 +3344,24 @@ final class JetStreamContext
      * deadline (setExpiresMs() plus a second); on a server with leaf nodes or gateways, nats-server serves a pull younger
      * than 2 s whose reply subject has no local interest, so such a pull could take a batch nobody received.
      *
+     * A refusal of the run's pulls for lack of permission (#260) - nats-server answers a pull the connection's user may
+     * not publish to "$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>" with -ERR 'Permissions Violation for Publish to
+     * "<subject>"' and keeps the connection open - ends the run the same way, whichever fiber's read meets the -ERR:
+     * the connection watches the run's pull subject, prefix included, from before the first pull to the run's end
+     * ({@see \IDCT\NATS\Core\NatsClient::watchPublishRefusal()}), and the refusal goes into the latch a rejection goes
+     * into ({@see PullInboxRejection::refusePublish()}), so that it reaches every check above, the guard of each pull's
+     * publication and the wake-up of the pump read and the idle backoff included. The handler gets what the pulls hold,
+     * no pull and no retry goes out once the refusal is recorded, and handle() throws a
+     * {@see PermissionViolationException} naming the pull subject, in a finite run and an infinite one alike; onError
+     * is not called, a stop() keeps its precedence, and a handler or onError that throws still ends the run with its
+     * own exception. Unlike a fetch, the run is refused also when its pulls have received messages: its next pull goes
+     * to the same subject from the same connection, and the permissions are the user's. The -ERR is matched by subject,
+     * so a refused plain publish to the pull subject, or one left unread from an earlier refused pull, ends the run too
+     * (#258), and one for a subject the account maps to another one (#259), which names the mapped subject, ends
+     * nothing. Such a run used to go on pulling: a finite run ended at its pull's expiry as if the stream were empty,
+     * and an infinite one sent a refused pull per depth slot every expiry plus a second, for ever, only the error
+     * listener hearing of each -ERR.
+     *
      * The pump reports nonfatal server -ERR failures to the error listener and logger without ending a
      * finite or infinite run or retiring its partial batch (#209). The run's own inbox rejection still
      * ends it through its rejection latch, while fatal frames and configured overflow/handler failures
@@ -3605,11 +3710,12 @@ final class JetStreamContext
             // The guard of every pull's publication (#206): a rejection recorded while the pull's write waited for the
             // socket, or for the recovery a failed write ran, whose replay of the inbox the new server rejected, fails
             // the write before a retry or a fresh write goes out, rather than sending a pull no reply can reach. On a
-            // server with leaf nodes or gateways, such a pull could take a batch nobody receives.
-            $unlessRejected = function () use ($inboxRejection, $base): void {
+            // server with leaf nodes or gateways, such a pull could take a batch nobody receives. A refusal of the
+            // run's pulls (#260) fails it the same way, with the refusal: the next pull would be refused too.
+            $unlessRejected = function () use ($inboxRejection, $base, $subject): void {
                 $rejection = $inboxRejection->error();
                 if ($rejection !== null) {
-                    throw $this->pullInboxRejectedException($base, $rejection);
+                    throw $this->pullRunEndedByTheServerException($inboxRejection, $base, $subject, $rejection);
                 }
             };
             $this->client->markSubscriptionUnbounded($sid);
@@ -3658,6 +3764,21 @@ final class JetStreamContext
             });
             $drainParticipantId = $this->client->addDrainParticipant($drainParticipant);
 
+            // Watched from here, before the first pull, to the finally below (#260): nats-server answers a pull the
+            // connection's user may not publish with -ERR 'Permissions Violation for Publish to "<subject>"' and keeps
+            // the connection open, so no message and no status can come for it. Whichever fiber's read meets the -ERR
+            // records the refusal into the run's latch, as a rejection of the inbox is recorded, and fires its wake-up:
+            // the run then ends as it ends on a rejection (#206), at the first of the same checks, with what its pulls
+            // hold handed over first (#197) and no pull, nor retry, written after it, and throws a
+            // PermissionViolationException naming the subject. It used to go on pulling: a finite run ended at its
+            // pull's expiry as if the stream were empty, and an infinite one sent a refused pull per depth slot every
+            // expiry plus a second for ever, only the error listener hearing of it. Unlike a fetch that holds a
+            // message, a run that has received messages is refused too: its next pull goes to the same subject from
+            // the same connection, and the permissions are the user's, so it would be refused again.
+            $this->client->watchPublishRefusal($sid, $subject, function () use ($inboxRejection, $sid): void {
+                $inboxRejection->refusePublish((string) $this->client->publishRefusalOf($sid));
+            });
+
             try {
                 while (true) {
                     // stop(): abandon the whole in-flight generation immediately, issue nothing more.
@@ -3698,10 +3819,12 @@ final class JetStreamContext
                     // before the pump read; the guard of each pull's write refuses it, and the idle backoff and the
                     // pump read end at once. It used to see it here only, after the next pulls, written on the dead
                     // inbox, had waited out their deadline, and a finite run with no pull left to issue, or one a
-                    // later pull's terminal status ended, returned its count without the error.
+                    // later pull's terminal status ended, returned its count without the error. A refusal of the run's
+                    // pulls for lack of permission (#260) is recorded in the same latch and ends the run here the same
+                    // way, with a PermissionViolationException naming the pull subject.
                     $rejection = $inboxRejection->error();
                     if ($rejection !== null) {
-                        $rejected = $this->pullInboxRejectedException($base, $rejection);
+                        $rejected = $this->pullRunEndedByTheServerException($inboxRejection, $base, $subject, $rejection);
                         $this->deliverReceivedBeforeFailing($sid, $drainParticipant, $inflight, $issueOrder, $overflow, $handler, $ctl);
 
                         throw $rejected;
@@ -4339,6 +4462,9 @@ final class JetStreamContext
 
                 return $totalProcessed;
             } finally {
+                // The watch of the run's pulls goes first (#260): it does not suspend, and it leaves nothing behind
+                // for the inbox, whichever way the run ends.
+                $this->client->unwatchPublishRefusal($sid);
                 // However the run ends, a drain() no longer asks it, and one that has asked stops waiting for it: the
                 // hand-over is over, or the run's end left the rest undelivered (#207). Before the inbox's UNSUB, which
                 // can suspend.
@@ -5387,9 +5513,19 @@ final class JetStreamContext
             return;
         }
 
-        throw new PermissionViolationException(
-            'The server refused the pull to "' . $subject . '": ' . trim($serverError, "' ") . '. No message was delivered'
-            . ' for it. Grant this connection\'s user permission to publish to "' . $subject . '".',
+        throw $this->publishRefusedException('pull', $subject, $serverError, $previous);
+    }
+
+    /**
+     * The error of an operation with a reply inbox of its own whose publish to $subject the server refused for lack of
+     * permission (#260): a pull or a Direct Get batch request, $what naming it. It carries the server's text and names
+     * the permission needed, as the error of a refused request does.
+     */
+    private function publishRefusedException(string $what, string $subject, string $serverError, ?\Throwable $previous = null): PermissionViolationException
+    {
+        return new PermissionViolationException(
+            'The server refused the ' . $what . ' to "' . $subject . '": ' . trim($serverError, "' ") . '. No message was'
+            . ' delivered for it. Grant this connection\'s user permission to publish to "' . $subject . '".',
             0,
             $previous,
             $subject,
@@ -5465,6 +5601,21 @@ final class JetStreamContext
             0,
             $previous,
         );
+    }
+
+    /**
+     * The error a pull consumer run fails with once its latch holds the server's word ({@see PullInboxRejection}): for
+     * a refusal of its pulls for lack of permission (#260), the {@see PermissionViolationException} of a refused pull,
+     * naming $subject, the subject the run pulls on, prefix included; for a rejection of its reply inbox, the
+     * JetStreamException of {@see pullInboxRejectedException()}.
+     *
+     * @param string $error The -ERR text the latch recorded.
+     */
+    private function pullRunEndedByTheServerException(PullInboxRejection $latch, string $base, string $subject, string $error): NatsException
+    {
+        return $latch->isPublishRefusal()
+            ? $this->publishRefusedException('pull', $subject, $error)
+            : $this->pullInboxRejectedException($base, $error);
     }
 
     /**
