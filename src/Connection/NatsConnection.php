@@ -9418,8 +9418,9 @@ final class NatsConnection
         // meanwhile: the failover is then not for the connection the reconnect opened, which it would fail over again.
         $generation = $this->connectionGeneration;
 
-        // The first INFO after a seed left out for a plaintext INFO (#307) stands in for that seed: its list fills
-        // the pool without a DiscoveredServers event, as the seed's does. The INFOs after it announce theirs.
+        // On a 2.12+ server ({@see sendsInfoAfterPong()}), the first INFO after a seed left out for a plaintext INFO
+        // (#307) stands in for that seed: its list fills the pool without a DiscoveredServers event, as the seed's
+        // does. The INFOs after it announce theirs, as does every INFO of a server before 2.12.
         $standsInForTheSeed = $this->discoveryAwaitsInfoInsideTls;
         $this->discoveryAwaitsInfoInsideTls = false;
 

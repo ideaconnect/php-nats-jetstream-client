@@ -23,16 +23,17 @@ of the next release that names the release and the entry it corrects.
 ### Security
 
 - **Discovered servers dialled with the identity their `connect_urls` entry chose, and without TLS behind a
-  `tls://` URL (#306).** Versions 2.3.0 through 2.36.2 dialled a server learned from INFO `connect_urls` with
+  `tls://` URL (#306).** Versions 2.3.0 through 2.36.4 dialled a server learned from INFO `connect_urls` with
   whatever userinfo its entry carried, and URL credentials win over the configured `token`, `username` and
-  `password`: whoever could write `connect_urls` (a server of the cluster, or anyone able to rewrite an INFO sent
-  before TLS) chose the identity, and so the permissions and the account, the client logged in with on a failover.
-  The same versions dialled every discovered server `nats://`, so behind a `tls://` URL with neither `tlsRequired`
-  nor `tlsContext` the CONNECT with the credentials went out in cleartext to a peer whose INFO did not require
-  TLS, and a client keeping its credentials in the server URL failed over to a discovered server without them.
-  Fixed: a discovered server is dialled at its entry's address only, with the scheme and credentials of the server
-  whose INFO listed it, as nats.go v1.56.0 does. **Upgrading is recommended for anyone connecting to a cluster**,
-  and above all for clients with credentials in a server URL or behind a `tls://` URL. See the Fixed entries below.
+  `password`: whoever could write `connect_urls` (a server of the cluster, or, up to 2.36.3, anyone able to rewrite
+  an INFO sent before TLS) chose the identity, and so the permissions and the account, the client logged in with
+  on a failover. The same versions dialled every discovered server `nats://`, so behind a `tls://` URL with neither
+  `tlsRequired` nor `tlsContext` the CONNECT with the credentials went out in cleartext to a peer whose INFO did not
+  require TLS, and a client keeping its credentials in the server URL failed over to a discovered server without
+  them. Fixed: a discovered server is dialled at its entry's address only, with the scheme and credentials of the
+  server whose INFO listed it, as nats.go v1.56.0 does. **Upgrading is recommended for anyone connecting to a
+  cluster**, and above all for clients with credentials in a server URL or behind a `tls://` URL. See the Fixed
+  entries below.
 
 ### Upgrade notes
 
