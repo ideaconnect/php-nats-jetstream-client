@@ -2196,15 +2196,24 @@ outstanding (1 to 3, default 2), pinging the batch every third of the ack timeou
 in headers: the batch's state is in each message's reply subject, `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`, on a control
 inbox of the batch's own (`<inboxPrefix>.<batch id>.>`), which is released when the batch ends.
 
-The gap mode decides what a lost message or a failed per-message check (`Nats-Expected-*` headers) does:
+The gap mode decides what a lost message or a refused one does. The server refuses a message that fails its own
+check (`Nats-Expected-*` headers), and one that fails a check it makes before the message reaches the batch: a sealed
+stream, a server or account limit, a message over the stream's `max_msg_size`, or batch publishing disabled on the
+stream.
 
-- `fail` (the default): it ends the batch. Every message up to the end was stored, in order. The next call throws a
-  `FastBatchException` whose `pubAck` is the PubAck the server ended the batch with (`batchCount`: the last batch
-  sequence stored) and whose previous exception is the gap or error notice; every later call throws the same way
-  without sending anything.
+- `fail` (the default): it ends the batch. Every message up to the end was stored, in order. The call that reads the
+  end waits for the PubAck the server ends the batch with: it comes with the next message or the commit, or else with
+  the call's first ping, a third of the ack timeout later. That call throws a `FastBatchException` whose `pubAck` is
+  that PubAck (`batchCount`: the last batch sequence stored) and whose previous exception is the gap or error notice
+  (with the refused message's `batchSequence` and `getErrCode()`, for instance 10054 for a message over
+  `max_msg_size`); every later call throws the same way without sending anything.
 - `ok` (`continueOnGap: true`): the batch goes on, and `onError` receives each gap and each refused message as a
   `FastBatchException` (`batchSequence`, `getErrCode()`, for instance 10071 for a wrong last sequence). Some messages
   may be missing.
+
+Two errors end the batch in both modes, because the server has dropped it: 10208 (`batch publish ID unknown`) and
+10185 (a `Nats-Required-Api-Level` the server does not meet). The call that reads one throws a `JetStreamException`
+with that `err_code`, and so does a call whose first message, commit, `close()` or ping is answered with an error.
 
 In both modes `onError` also receives the notices that never end a batch: a 503 status answering an appended message
 (no stream captures its subject, so that message is lost; in gap mode `fail` the gap at the next message then ends the

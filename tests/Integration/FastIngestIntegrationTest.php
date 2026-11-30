@@ -148,6 +148,63 @@ final class FastIngestIntegrationTest extends TestCase
     }
 
     /**
+     * #330, case K: in gap mode `ok`, a message over the stream's `max_msg_size` (the fourth of seven, 300 bytes) is
+     * answered with an error PubAck that leaves the batch open: onError gets the 10054 at 4 and the server's gap
+     * notice at 5, the commit returns count 7, and the stream holds 6 messages.
+     */
+    public function testAMessageOverMaxMsgSizeInOkModeIsANoticeAndTheBatchCommits(): void
+    {
+        $js = $this->fastIngestServer();
+        [$stream, $subject] = $this->stream($js, allowBatched: true, options: ['max_msg_size' => 200]);
+
+        $notices = [];
+        $fast = $js->fastPublisher(continueOnGap: true, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        for ($i = 1; $i <= 6; ++$i) {
+            $fast->add($subject, $i === 4 ? str_repeat('x', 300) : 'm-' . $i)->await();
+        }
+        $pubAck = $fast->commit($subject, 'm-7')->await();
+
+        self::assertSame(7, $pubAck->batchCount);
+        self::assertCount(2, $notices);
+        self::assertSame(10054, $notices[0]->getErrCode());
+        self::assertSame(4, $notices[0]->batchSequence);
+        self::assertNull($notices[1]->getErrCode());
+        self::assertSame(5, $notices[1]->batchSequence);
+        self::assertSame(6, $this->storedMessages($js, $stream));
+    }
+
+    /**
+     * #330, case J: in gap mode `fail` the same message ends the batch at the message before it: the commit throws a
+     * FastBatchException with count 3 and the 10054 as its previous, and the stream holds 3 messages.
+     */
+    public function testAMessageOverMaxMsgSizeInFailModeEndsTheBatchWithThePubAck(): void
+    {
+        $js = $this->fastIngestServer();
+        [$stream, $subject] = $this->stream($js, allowBatched: true, options: ['max_msg_size' => 200]);
+
+        $fast = $js->fastPublisher();
+        for ($i = 1; $i <= 6; ++$i) {
+            $fast->add($subject, $i === 4 ? str_repeat('x', 300) : 'm-' . $i)->await();
+        }
+
+        try {
+            $fast->commit($subject, 'm-7')->await();
+            self::fail('expected the batch to have ended');
+        } catch (FastBatchException $e) {
+            self::assertSame(3, $e->pubAck?->batchCount);
+            $refused = $e->getPrevious();
+            self::assertInstanceOf(FastBatchException::class, $refused);
+            self::assertSame(10054, $refused->getErrCode());
+            self::assertSame(4, $refused->batchSequence);
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(3, $this->storedMessages($js, $stream));
+    }
+
+    /**
      * A server that predates fast ingest (the 2.12 fixture) stores the first message as a plain publish: the first
      * add() fails as unsupported, and the stream holds that one message. The second e2e stage leaves it out.
      */
@@ -210,15 +267,17 @@ final class FastIngestIntegrationTest extends TestCase
     }
 
     /**
-     * A new stream on one subject, with or without `allow_batched`; tearDown() deletes it.
+     * A new stream on one subject, with or without `allow_batched`, and any more stream config in $options;
+     * tearDown() deletes it.
      *
+     * @param array<string,mixed> $options
      * @return array{string, string}
      */
-    private function stream(JetStreamContext $js, bool $allowBatched): array
+    private function stream(JetStreamContext $js, bool $allowBatched, array $options = []): array
     {
         $stream = 'ITFI' . strtoupper(bin2hex(random_bytes(3)));
         $subject = 'it.' . strtolower($stream) . '.events';
-        $js->createStream($stream, [$subject], $allowBatched ? ['allow_batched' => true] : [])->await();
+        $js->createStream($stream, [$subject], ($allowBatched ? ['allow_batched' => true] : []) + $options)->await();
         $this->streams[] = $stream;
 
         return [$stream, $subject];

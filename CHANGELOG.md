@@ -20,6 +20,31 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- `FastPublisher` (#330): a message the server refuses before it reaches the batch (a sealed stream, a server or
+  account limit, a message over the stream's `max_msg_size`, batch publishing disabled) no longer ends the call with a
+  bare `JetStreamException` carrying the server's err_code. In gap mode `fail` the call now waits for the PubAck that
+  ends the batch and throws a `FastBatchException` whose `pubAck` carries it; the server's error (for instance 10054)
+  is its previous exception, no longer the top-level err_code. A `catch (JetStreamException)` still catches it; code
+  that reads `getErrCode()` of the thrown exception reads it from `getPrevious()` now. When nothing follows the
+  refused message, the PubAck comes with the call's first ping, a third of the ack timeout later (3.3 s at the default
+  10 s). In gap mode `ok`, `commit()` now returns the batch's PubAck, and `onError` receives the refusal.
+
+### Fixed
+
+- `[bugfix]` `FastPublisher` took every control reply without a `type` for the end of the batch (#330). An error
+  PubAck that answers an appended message comes from a check the server makes before the message reaches the batch (a
+  sealed stream, a server or account limit, a message over the stream's `max_msg_size`, batch publishing disabled),
+  and the server keeps the batch open: in gap mode `ok` it stored the messages after the refused one and committed,
+  while `commit()` threw the error and the publisher was closed; in gap mode `fail` the exception had no count. Such an
+  error is now a refused message, as an `err` notice is: in gap mode `ok` it reaches `onError` with its batch sequence
+  (from the reply subject; the body's `seq` is 0) and the batch goes on, and in gap mode `fail` it ends the batch with
+  the PubAck, as the class docblock and the README promised. Two err_codes still end the batch in both modes, because
+  the server has dropped it: 10208 (the batch is unknown) and 10185 (a `Nats-Required-Api-Level` the server does not
+  meet). An error answering the first message, the commit, an EOB commit or a ping still ends the call. Measured on
+  nats-server 2.14.10 and 2.15.3.
+
 ### Testing & CI
 
 - `[docs]` Two new guard tests in `RefusedDirectGetBatchTest` cover a `LogicalAndAllSubExprNegation` mutant of the
