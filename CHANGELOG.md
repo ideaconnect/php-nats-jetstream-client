@@ -48,10 +48,10 @@ of the next release that names the release and the entry it corrects.
   the call with its error. The ack timeout still bounds the whole wait. A failed `add()` now leaves the batch open
   only when its message could not be sent or the control inbox could not be subscribed, neither of which puts the
   message in the batch, and, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on, when another
-  subscription's overflow or failing handler is read in the stall. A commit whose ping cannot be sent now closes the
-  publisher, as a failed read there does: in 2.39.0 it threw and left the publisher open, contrary to the README. The
-  README's "A call that fails", the new "A stall across a reconnect" bullet and the `FastPublisher` docblocks say, for
-  each failure, whether the call's message is in the batch.
+  subscription's overflow or failing handler is read in the stall, with the call's message in the batch. A commit
+  whose ping cannot be sent now closes the publisher, as a failed read there does: in 2.39.0 it threw and left the
+  publisher open, contrary to the README. The README's "A call that fails", the new "A stall across a reconnect"
+  bullet and the `FastPublisher` docblocks say, for each failure, whether the call's message is in the batch.
 
 ### Testing & CI
 

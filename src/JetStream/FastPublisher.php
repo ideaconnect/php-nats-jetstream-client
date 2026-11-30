@@ -551,7 +551,11 @@ final class FastPublisher
         }
 
         // Still reconnecting: sit out this wait segment. A read fails at once while waitForReconnect is off, and
-        // reading again at once would keep the event loop too busy for the reconnect to run.
+        // reading again at once would keep the event loop too busy for the reconnect to run. The delay is the ack
+        // timeout, longer than any segment, so $wait always ends it first: any length past the segment's end behaves
+        // the same. Do not replace it with a wait on $wait alone: Amp's TimeoutCancellation unreferences its timer, so
+        // with nothing else referenced the event loop would end without resuming this fiber. The delay's own timer is
+        // referenced.
         try {
             delay($this->ackTimeoutMs / 1000, cancellation: $wait);
         } catch (CancelledException) {
