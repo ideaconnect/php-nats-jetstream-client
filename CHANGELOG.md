@@ -37,6 +37,15 @@ of the next release that names the release and the entry it corrects.
   `drain()`, which lost its only tests with the failover's. New
   `ServerErrorKeepingConnectionTest::testAnErrCoalescedBehindTheHandshakePongFailsConnectEvenOneThatKeepsTheConnectionOpenAtRuntime`
   covers `dispatchFrames()`'s `$reportServerErrors` default at `connect()`.
+- `[docs]` `ObjectStoreBucketTest::testObjectStoreKeepsTheDefaultUploadWindow` pins `JetStreamContext::objectStore()`'s
+  own default upload window to `ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW` (#333): until now nothing failed when that
+  default changed, even though it is how every README example gets an Object Store handle. Also corrects what
+  `ObjectStoreBucket_1MutationTest` said about the upload-window mutants: the two in-loop-flush docblocks and their
+  inline comments called the `GreaterThanOrEqualTo` mutants equivalent, but the window-failure tests of
+  `ObjectStoreBucketTest` kill them, as #332's review measured; the comments now name those tests instead. The same file
+  wrongly called `putStream()`'s two chunk-size-gate `>` mutants equivalent for the same reason; a new test,
+  `testPutStreamPublishesWholeChunksBeforeAProducerFailure`, kills them by failing the producer before the trailing
+  flush can re-emit a chunk a `>` gate left unpublished. No change to `src/`.
 
 ## [2.40.4] - 2026-11-30
 
