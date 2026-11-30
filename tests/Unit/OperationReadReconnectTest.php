@@ -769,6 +769,74 @@ final class OperationReadReconnectTest extends TestCase
         }
     }
 
+    /** @return iterable<string, array{string, list<string>}> */
+    public static function collectionsEndedByTheApplicationsOwnClose(): iterable
+    {
+        foreach (['disconnect()' => 'disconnect', 'drain()' => 'drain'] as $name => $close) {
+            yield 'requestMany(max 3), two replies collected, then ' . $name => [$close, ['r-1', 'r-2']];
+            yield 'requestMany(max 3), nothing collected, then ' . $name => [$close, []];
+        }
+    }
+
+    /**
+     * A requestMany() for three replies, its deadline 30 s away, has received two, each in a read of its own, when
+     * the application closes the connection for good: a disconnect(), or a drain() with nothing to deliver and no
+     * participant to hold its delivery phase open. Both cancel the connection's request lifetime before the close
+     * itself is awaited, so the collection's own read - parked on the socket for the third reply - ends there rather
+     * than waiting for the close to finish, and the collection returns the two it already has, as it does when its
+     * read fails with the connection going any other way. With nothing collected it fails with "Connection is not
+     * open". Both close well within the collection's 30 s deadline.
+     *
+     * @param list<string> $received
+     */
+    #[DataProvider('collectionsEndedByTheApplicationsOwnClose')]
+    public function testARequestManyWhoseReadMeetsTheApplicationsOwnCloseReturnsWhatItCollected(string $close, array $received): void
+    {
+        $watched = new WatchedTransport($transport = new ReconnectingTransport());
+        $client = $this->connectWatched($watched);
+        $inbox = new class {
+            /** Where the collection receives what it waits for: its reply subject, and that sid. */
+            public ?string $subject = null;
+            public int $sid = 0;
+        };
+        $transport->responder = static function (string $subject, ?string $replyTo) use ($transport, $inbox): array {
+            if ($replyTo === null) {
+                return [];
+            }
+
+            if ($subject === 'svc.warm') {
+                return $transport->replyFrame($replyTo, 'ok');
+            }
+
+            $inbox->subject = $replyTo;
+            $inbox->sid = (int) $transport->sidFor($replyTo);
+
+            return [];
+        };
+        $client->request('svc.warm', 'x', 1_000)->await();
+
+        $result = $client->requestMany('svc.many', 'y', null, 3, 30_000)->map(self::payloads(...));
+        $this->waitUntil(static fn(): bool => $inbox->subject !== null && $watched->readsUnderWay === 1);
+        foreach ($received as $payload) {
+            $this->pushToCollection($transport, $watched, ReconnectingTransport::msgFrame((string) $inbox->subject, $inbox->sid, $payload));
+        }
+
+        $start = hrtime(true);
+        $close === 'disconnect' ? $client->disconnect()->await() : $client->drain()->await();
+        [$payloads, $elapsed, $error] = $this->settle($result, $start);
+
+        self::assertLessThan(1.0, $elapsed, sprintf('%s() returned the collection after %.3f s', $close, $elapsed));
+        if ($received !== []) {
+            self::assertNull($error, sprintf('%s threw %s', $close, $error?->getMessage() ?? ''));
+            self::assertSame($received, $payloads);
+
+            return;
+        }
+
+        self::assertInstanceOf(ConnectionException::class, $error, sprintf('%s threw %s', $close, $error?->getMessage() ?? 'nothing'));
+        self::assertSame('Connection is not open', $error->getMessage());
+    }
+
     /** @return iterable<string, array{string, string, string, bool, list<string>}> */
     public static function collectionsWhoseReadMeetsAFatalError(): iterable
     {

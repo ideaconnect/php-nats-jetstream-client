@@ -87,6 +87,34 @@ final class ServerErrorKeepingConnectionTest extends TestCase
     }
 
     /**
+     * connect() dispatches what the server coalesces behind the handshake PONG without passing
+     * $reportServerErrors, so its default - false - decides: a conforming server sends nothing it could
+     * reject ahead of the PONG (#157), so an -ERR there fails the connect attempt even when it is one that
+     * keeps the connection open at runtime (#171) - the replay poll, not connect(), reports those instead
+     * (dispatchFrames()'s doc comment above, #144). A true default would report it to the error listener
+     * and let connect() succeed Open.
+     */
+    public function testAnErrCoalescedBehindTheHandshakePongFailsConnectEvenOneThatKeepsTheConnectionOpenAtRuntime(): void
+    {
+        $recorder = new LifecycleRecorder();
+        $transport = new FakeTransport([self::INFO, "PONG\r\n-ERR 'maximum subscriptions exceeded'\r\n"]);
+        $connection = $this->own(new NatsConnection(new NatsOptions(
+            reconnectEnabled: false,
+            pingIntervalSeconds: 0,
+            errorListener: $recorder->errorListener(),
+        ), $transport));
+
+        try {
+            $connection->connect()->await();
+            self::fail('expected the coalesced -ERR to fail the connect attempt');
+        } catch (ConnectionException $e) {
+            self::assertSame("Server sent error frame: 'maximum subscriptions exceeded'", $e->getMessage());
+        }
+
+        self::assertSame(ConnectionState::Closed, $connection->state());
+    }
+
+    /**
      * Guard: an -ERR the server closes the connection after still ends it (#171).
      */
     #[DataProvider('errorsTheServerClosesTheConnectionAfter')]

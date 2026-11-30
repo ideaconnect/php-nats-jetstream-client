@@ -7304,11 +7304,11 @@ final class NatsConnection
         if ($inProgress !== null) {
             // A recover requested re-entrantly from WITHIN the active recovery fiber must not await its
             // own in-progress future - that would suspend this fiber on a deferred only this fiber can
-            // complete (a deadlock). This reached here when a lame-duck INFO, which failed the connection
-            // over until #265, was dispatched from inside the recovery fiber - coalesced behind the
-            // reconnect handshake PONG during connectOnce (#157), or read during the subscription-replay
-            // poll drainImmediateServerFrames (#166): the recovery is already underway on this very
-            // fiber, so the nested request is a no-op.
+            // complete (a deadlock). No known path reaches here since #265, which removed the failover
+            // that asked for a reconnect from inside the recovery fiber - coalesced behind the reconnect
+            // handshake PONG during connectOnce (#157), or read during the subscription-replay poll
+            // drainImmediateServerFrames (#166). Kept all the same: a nested request from that fiber
+            // would await a deferred that only that fiber can complete.
             if ($this->recoveryFiber !== null && $this->recoveryFiber === \Fiber::getCurrent()) {
                 return;
             }
