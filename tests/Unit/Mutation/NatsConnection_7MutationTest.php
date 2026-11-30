@@ -210,7 +210,6 @@ final class NatsConnection_7MutationTest extends TestCase
         $transport = new FakeTransport([self::INFO, "PONG\r\n", $ldm, $ldm]);
 
         $connection = $this->own(new NatsConnection(
-            // reconnectEnabled:false isolates the latch from the lame-duck auto-failover (#47).
             new NatsOptions(reconnectEnabled: false, connectionListener: static function (ConnectionEvent $e) use (&$events): void {
                 $events[] = $e;
             }),
@@ -226,11 +225,8 @@ final class NatsConnection_7MutationTest extends TestCase
     }
 
     /**
-     * handleServerInfoUpdate(): lame-duck auto-failover only triggers when the pool has MORE THAN one
-     * endpoint. With a single configured server, a lame-duck INFO must NOT start a reconnect dial.
-     * The >= 1 mutant would dial on a single-server pool.
-     *
-     * kills GreaterThan @ 1922 (count(serverPool()) > 1 -> >= 1)
+     * handleServerInfoUpdate(): since #265 no pool size starts a reconnect dial on a lame-duck INFO. A
+     * single-server pool is the cheapest case to pin, and still true of every pool size.
      */
     public function testLameDuckDoesNotFailoverWithSingleServerPool(): void
     {
@@ -240,7 +236,7 @@ final class NatsConnection_7MutationTest extends TestCase
             self::INFO,
             "PONG\r\n",
             $ldm,
-            // Spare handshake frames the >=1 mutant would consume during its (wrong) reconnect dial.
+            // Spare handshake frames, unused: no second dial follows the lame-duck INFO.
             self::INFO,
             "PONG\r\n",
         ]);
@@ -253,8 +249,8 @@ final class NatsConnection_7MutationTest extends TestCase
 
         $connection->processIncoming()->await(); // lame-duck INFO
 
-        // Real code: no failover -> exactly one dial. >=1 mutant: a second (reconnect) dial happens.
-        self::assertCount(1, $transport->connectCalls, 'single-server pool must not auto-failover on lame-duck');
+        // Real code: no failover -> exactly one dial.
+        self::assertCount(1, $transport->connectCalls, 'a lame-duck notice on a single-server pool must not dial');
     }
 
     /**
