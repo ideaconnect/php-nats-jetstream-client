@@ -9,17 +9,20 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
-use IDCT\NATS\JetStream\FeatureSupport;
 use IDCT\NATS\JetStream\JetStreamContext;
 use PHPUnit\Framework\TestCase;
 
 /**
  * Fast-ingest batch publish (ADR-50, #12) against a live server: nats-server 2.14+ (the `nats-214` fixture, in the
- * second stage of `composer test:e2e`), and the 2.12 fixture for what an older server does.
+ * second stage of `composer test:e2e`), and the 2.12 fixture for what an older server does. Which tests run is
+ * decided by the API level `$JS.API.INFO` reports (4 from 2.14 on), not by the INFO version.
  */
 final class FastIngestIntegrationTest extends TestCase
 {
     use IntegrationTestBootstrap;
+
+    /** The JetStream API level of nats-server 2.14, the first with fast ingest. */
+    private const FAST_INGEST_API_LEVEL = 4;
 
     private ?NatsClient $client = null;
 
@@ -148,15 +151,72 @@ final class FastIngestIntegrationTest extends TestCase
     }
 
     /**
+     * #330, case K: in gap mode `ok`, a message over the stream's `max_msg_size` (the fourth of seven, 300 bytes) is
+     * answered with an error PubAck that leaves the batch open: onError gets the 10054 at 4 and the server's gap
+     * notice at 5, the commit returns count 7, and the stream holds 6 messages.
+     */
+    public function testAMessageOverMaxMsgSizeInOkModeIsANoticeAndTheBatchCommits(): void
+    {
+        $js = $this->fastIngestServer();
+        [$stream, $subject] = $this->stream($js, allowBatched: true, options: ['max_msg_size' => 200]);
+
+        $notices = [];
+        $fast = $js->fastPublisher(continueOnGap: true, onError: static function (FastBatchException $notice) use (&$notices): void {
+            $notices[] = $notice;
+        });
+        for ($i = 1; $i <= 6; ++$i) {
+            $fast->add($subject, $i === 4 ? str_repeat('x', 300) : 'm-' . $i)->await();
+        }
+        $pubAck = $fast->commit($subject, 'm-7')->await();
+
+        self::assertSame(7, $pubAck->batchCount);
+        self::assertCount(2, $notices);
+        self::assertSame(10054, $notices[0]->getErrCode());
+        self::assertSame(4, $notices[0]->batchSequence);
+        self::assertNull($notices[1]->getErrCode());
+        self::assertSame(5, $notices[1]->batchSequence);
+        self::assertSame(6, $this->storedMessages($js, $stream));
+    }
+
+    /**
+     * #330, case J: in gap mode `fail` the same message ends the batch at the message before it: the commit throws a
+     * FastBatchException with count 3 and the 10054 as its previous, and the stream holds 3 messages.
+     */
+    public function testAMessageOverMaxMsgSizeInFailModeEndsTheBatchWithThePubAck(): void
+    {
+        $js = $this->fastIngestServer();
+        [$stream, $subject] = $this->stream($js, allowBatched: true, options: ['max_msg_size' => 200]);
+
+        $fast = $js->fastPublisher();
+        for ($i = 1; $i <= 6; ++$i) {
+            $fast->add($subject, $i === 4 ? str_repeat('x', 300) : 'm-' . $i)->await();
+        }
+
+        try {
+            $fast->commit($subject, 'm-7')->await();
+            self::fail('expected the batch to have ended');
+        } catch (FastBatchException $e) {
+            self::assertSame(3, $e->pubAck?->batchCount);
+            $refused = $e->getPrevious();
+            self::assertInstanceOf(FastBatchException::class, $refused);
+            self::assertSame(10054, $refused->getErrCode());
+            self::assertSame(4, $refused->batchSequence);
+        }
+
+        self::assertTrue($fast->isClosed());
+        self::assertSame(3, $this->storedMessages($js, $stream));
+    }
+
+    /**
      * A server that predates fast ingest (the 2.12 fixture) stores the first message as a plain publish: the first
      * add() fails as unsupported, and the stream holds that one message. The second e2e stage leaves it out.
      */
     public function testAServerBefore214StoresTheFirstMessageAsAPlainPublish(): void
     {
         $js = $this->client()->jetStream();
-        $version = $this->client?->serverInfo()?->version;
-        if (!FeatureSupport::serverIsOlderThan($version, '2.14')) {
-            self::markTestSkipped(sprintf('Needs a server older than 2.14; the server reports %s.', (string) $version));
+        $apiLevel = $js->accountInfo()->await()->apiLevel;
+        if ($apiLevel !== null && $apiLevel >= self::FAST_INGEST_API_LEVEL) {
+            self::markTestSkipped(sprintf('Needs a server older than 2.14; the server reports API level %d.', $apiLevel));
         }
 
         [$stream, $subject] = $this->stream($js, allowBatched: false);
@@ -174,10 +234,12 @@ final class FastIngestIntegrationTest extends TestCase
         self::assertTrue($fast->isClosed());
         self::assertSame(1, $this->storedMessages($js, $stream));
 
-        // A stream that asks for allow_batched is refused on such a server, as every version-gated field is (#266).
+        // A stream that asks for allow_batched is refused on such a server, as every version-gated field is (#266). A
+        // default 2.10 or a non-strict 2.11 server has created it without the field by then: tearDown() deletes it
+        // whatever the create does.
+        $this->streams[] = $stream . 'B';
         try {
             $js->createStream($stream . 'B', ['it.' . strtolower($stream) . '.batched'], ['allow_batched' => true])->await();
-            $this->streams[] = $stream . 'B';
             self::fail('expected UnsupportedFeatureException for allow_batched');
         } catch (UnsupportedFeatureException $e) {
             self::assertSame('allow_batched', $e->feature);
@@ -197,28 +259,37 @@ final class FastIngestIntegrationTest extends TestCase
         return $this->client;
     }
 
-    /** The JetStream context of a connected client, the test skipped unless the server is 2.14+. */
+    /**
+     * The JetStream context of a connected client, the test skipped unless the server is 2.14+: decided by the API
+     * level `$JS.API.INFO` reports (ADR-44), not by the INFO version.
+     */
     private function fastIngestServer(): JetStreamContext
     {
-        $client = $this->client();
-        $version = $client->serverInfo()?->version;
-        if (FeatureSupport::serverIsOlderThan($version, '2.14')) {
-            self::markTestSkipped(sprintf('Fast-ingest batch publish needs NATS server 2.14+; the server reports %s.', (string) $version));
+        $js = $this->client()->jetStream();
+        $apiLevel = $js->accountInfo()->await()->apiLevel;
+        if ($apiLevel === null || $apiLevel < self::FAST_INGEST_API_LEVEL) {
+            self::markTestSkipped(sprintf(
+                'Fast-ingest batch publish needs NATS server 2.14+ (API level %d); the server reports %s.',
+                self::FAST_INGEST_API_LEVEL,
+                $apiLevel === null ? 'no API level' : 'API level ' . $apiLevel,
+            ));
         }
 
-        return $client->jetStream();
+        return $js;
     }
 
     /**
-     * A new stream on one subject, with or without `allow_batched`; tearDown() deletes it.
+     * A new stream on one subject, with or without `allow_batched`, and any more stream config in $options;
+     * tearDown() deletes it.
      *
+     * @param array<string,mixed> $options
      * @return array{string, string}
      */
-    private function stream(JetStreamContext $js, bool $allowBatched): array
+    private function stream(JetStreamContext $js, bool $allowBatched, array $options = []): array
     {
         $stream = 'ITFI' . strtoupper(bin2hex(random_bytes(3)));
         $subject = 'it.' . strtolower($stream) . '.events';
-        $js->createStream($stream, [$subject], $allowBatched ? ['allow_batched' => true] : [])->await();
+        $js->createStream($stream, [$subject], ($allowBatched ? ['allow_batched' => true] : []) + $options)->await();
         $this->streams[] = $stream;
 
         return [$stream, $subject];
