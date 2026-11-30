@@ -990,7 +990,7 @@ final class JetStreamContext
             // to one but not the other would make that budget under-count and let a chunk overflow.
             $json = json_encode($body, JSON_THROW_ON_ERROR);
             $subject = $this->apiSubject(JetStreamApi::STREAM_DIRECT_GET_PREFIX) . $stream;
-            $inbox = Inbox::generate('_INBOX.JS.DGET');
+            $inbox = Inbox::generate($this->client->options()->inboxPrefix . '.JS.DGET');
 
             $budget = new BatchReadBudget($expiresMs + 1000, rolling: true);
             $finished = new DeferredCancellation();
@@ -1397,7 +1397,7 @@ final class JetStreamContext
         self::assertValidJsName($consumer, 'consumer');
 
         return async(function () use ($stream, $consumer, $handler, $deliverSubject, $filterSubject, $consumerOptions): int {
-            $deliver = $deliverSubject ?? Inbox::generate('_INBOX.JS.PUSH');
+            $deliver = $deliverSubject ?? Inbox::generate($this->client->options()->inboxPrefix . '.JS.PUSH');
 
             $this->createPushConsumer($stream, $consumer, $deliver, $filterSubject, $consumerOptions)->await();
 
@@ -1541,7 +1541,7 @@ final class JetStreamContext
         self::assertValidJsName($stream, 'stream');
 
         return async(function () use ($stream, $handler, $deliverSubject, $filterSubject, $consumerOptions, $onConsumerCreated): int {
-            $deliver = $deliverSubject ?? Inbox::generate('_INBOX.JS.PUSH');
+            $deliver = $deliverSubject ?? Inbox::generate($this->client->options()->inboxPrefix . '.JS.PUSH');
 
             $consumer = $this->createEphemeralPushConsumer($stream, $deliver, $filterSubject, $consumerOptions)->await();
 
@@ -1599,7 +1599,7 @@ final class JetStreamContext
         $idleHeartbeatNs ??= self::ORDERED_IDLE_HEARTBEAT_NS;
 
         return async(function () use ($stream, $handler, $filterSubject, $idleHeartbeatNs, $consumerOverrides, $onConsumerCreated): int {
-            $deliver = Inbox::generate('_INBOX.JS.ORD');
+            $deliver = Inbox::generate($this->client->options()->inboxPrefix . '.JS.ORD');
             // Ordered delivery is tracked by the CONSUMER sequence, which increments by one per
             // delivery even for a filtered consumer over a stream that also carries non-matching
             // messages (whose STREAM sequence would be non-contiguous). The STREAM sequence is used
@@ -1701,7 +1701,7 @@ final class JetStreamContext
                 // control-frame subject.
                 $oldSid = $state->deliverSid;
                 $oldConsumerName = $consumerName;
-                $newDeliver = Inbox::generate('_INBOX.JS.ORD');
+                $newDeliver = Inbox::generate($this->client->options()->inboxPrefix . '.JS.ORD');
                 $newSid = null;
 
                 // Deferral rewind snapshot (2nd-round review): the retry loop adopts each candidate
@@ -2790,7 +2790,7 @@ final class JetStreamContext
             $finished = new DeferredCancellation();
             $sendBudget = new CompositeCancellation($budget->cancellation(), $finished->getCancellation());
 
-            $inbox = Inbox::generate('_INBOX.JS.FETCH');
+            $inbox = Inbox::generate($this->client->options()->inboxPrefix . '.JS.FETCH');
             $messages = [];
             /** @var array{code: int, description: string}|null $terminalStatus */
             $terminalStatus = null;
@@ -3281,7 +3281,7 @@ final class JetStreamContext
      * single-shot {@see fetchBatch()} to up to `depth` CONSUMER.MSG.NEXT requests in flight at once,
      * overlapping their network round-trips with handler processing while preserving delivery order.
      *
-     * One long-lived, slow-consumer-EXEMPT pull inbox ("_INBOX.JS.PULL.<nuid>.*") is subscribed for
+     * One long-lived, slow-consumer-EXEMPT pull inbox ("<inboxPrefix>.JS.PULL.<nuid>.*") is subscribed for
      * the whole run and UNSUBbed once in finally. A non-suspending router buffers each status frame by
      * its reply-suffix token into the owning {@see PullInFlight} (status 100 absorbed, >=400 captured
      * raw), and each message, which carries no token, into the oldest pull still open (received>=batch
@@ -3526,7 +3526,7 @@ final class JetStreamContext
 
         return async(function () use ($stream, $consumer, $cfg, $handler, $ctl): int {
             $subject = $this->apiSubject(JetStreamApi::CONSUMER_MSG_NEXT_PREFIX) . $stream . '.' . $consumer;
-            $base = Inbox::generate('_INBOX.JS.PULL');
+            $base = Inbox::generate($this->client->options()->inboxPrefix . '.JS.PULL');
             $prefix = $base . '.';
 
             /** @var array<string, PullInFlight> $inflight */
@@ -5596,7 +5596,7 @@ final class JetStreamContext
         return new JetStreamException(
             'Pull consumer reply inbox "' . $base . '.*" was rejected by server permissions: '
             . $inboxRejection . '. Grant the account subscribe permission for the pull '
-            . 'reply-inbox wildcard "_INBOX.JS.PULL.>" (or the configured inbox prefix) '
+            . 'reply-inbox wildcard "' . $this->client->options()->inboxPrefix . '.JS.PULL.>" '
             . 'to use pull consumers.',
             0,
             $previous,
