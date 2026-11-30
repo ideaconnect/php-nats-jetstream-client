@@ -143,7 +143,7 @@ final class DiscoveredServerCredentialsTest extends TestCase
     }
 
     /** P07: as P03, the entry coming in a lame-duck INFO, then the server's close. */
-    public function testUserAndPasswordInTheServerUrlGoToTheServerOfALameDuckFailover(): void
+    public function testUserAndPasswordInTheServerUrlGoToTheServerALameDuckInfoNamed(): void
     {
         $transport = new DiscoveryDialTransport([
             [self::info(), self::PONG, self::info([self::HOST . ':4223'], lameDuck: true), self::EOF],

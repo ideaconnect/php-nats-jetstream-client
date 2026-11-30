@@ -27,6 +27,72 @@ of the next release that names the release and the entry it corrects.
   `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
   entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
 
+## [2.38.0] - 2026-11-30
+
+### Added
+
+- `[feature]` Typed readers for what a stream info and a consumer info hold (#298). `ConsumerInfo` has `maxDeliver()`
+  (`config.max_deliver` when above 0, otherwise null: the server reports no limit as -1), `filterSubjects()`
+  (`config.filter_subject`, then `config.filter_subjects` in their order, without empty strings and non-strings),
+  `ackPolicy()`, `deliverPolicy()` and `replayPolicy()` (the enum case of the string, null when missing or unknown),
+  `description()` (a non-empty string or null), `numPending()` and `numAckPending()` (the int or 0). `StreamInfo` has
+  `retention()` (`Limits` when the field is missing, the server's default; null for a non-string or a policy this
+  client does not know, so a newer server's policy is not reported as `Limits`), `replicas()` (`config.num_replicas`
+  when above 0, otherwise 1), `clusterName()` (`cluster.name` or null; a single server sends `cluster` with its
+  `leader` only) and `messages()` (`state.messages` or 0). Each reader computes its answer from `raw` at each call,
+  so an object built by hand with `raw` only answers as one from `fromArray()`; the constructors and `fromArray()`
+  are unchanged. A numeric string counter reads as 0: the server sends JSON numbers.
+- `[feature]` `IDCT\NATS\Core\Subject::matches($filter, $subject)` (#298): whether a subject filter takes a subject,
+  or every subject another filter takes (`foo.>` takes `foo.*`; `foo.*` does not take `foo.>`), by the rules of
+  nats-server's `isSubsetMatchTokenized()` at v2.14.10: `*` takes one token, `>` one token or more, a `*` or `>`
+  inside a longer token is a literal, and an empty token gives false, except one that a `>` of the filter takes,
+  which the server does not look at (`foo.>` takes `foo.`). It validates nothing and never throws, so a filter the
+  server accepts but `NatsConnection`'s subject check refuses, such as `foo.*bar`, gets the server's answer.
+
+## [2.37.1] - 2026-11-30
+
+### Upgrade notes
+
+- A lame-duck notice (an async `INFO` with `"ldm":true`) no longer moves the client to another server (#265). The
+  connection stays on the server until the server closes it, at the end of its grace period (10 s by default), and the
+  ordinary reconnect runs then. `LameDuck` is still emitted at the notice; `Disconnected` and `Reconnected` now come
+  at the server's close, not at the notice, and the client moves to another server only then.
+
+### Fixed
+
+- `[bugfix]` The request whose read brings a lame-duck notice gets its reply (#265). With reconnect on and a pool of
+  more than one server, the client failed over at the notice (#47) and closed the socket the reply was coming on:
+  whenever the reply came in a later read than the `INFO`, a `request()` or a JetStream `publish()` timed out after its
+  whole timeout although the server had answered (a published message was stored and not acked), and a
+  `fetchBatch()` ended with a 408, its message delivered again only after `ack_wait`. nats-server keeps the connection
+  for its grace period after the notice and then closes it, and nats.go, nats.java, nats.js and nats.py do not
+  reconnect on the notice either. Measured with three nats-server 2.15.2 containers and a client given the first
+  server only, lame duck mode 6 s into a 25 s run: a JetStream publish every 50 ms lost one publish to a 10 s timeout
+  before and none after (482 acked, 482 stored), and a fetch of one every 50 ms with 600 messages waiting had one 408
+  and one redelivery before and none after; the server closed the connection 10 s after the notice and the reconnect
+  took under 10 ms. Removed with the failover: its start in a fiber of its own for an operation's read (#191), the
+  wait for it in the reads (#203), its own failure report (#201), and the handling of a chunk read on a connection
+  the failover was leaving. Frames read on a connection that was replaced or closed while their chunk was handled are
+  still the old connection's (#182, #205). Strictly a `[bc-break]` for code that relied on the move at the notice (see
+  the upgrade note), flagged `[bugfix]` per the note above.
+
+### Testing & CI
+
+- `[docs]` New `LameDuckNoticeKeepsTheConnectionTest` (#265): over the scripted server, the server answers a
+  `request()`, a JetStream `publish()` and a `fetchBatch()` of one with the lame-duck notice alone and the reply 50 ms
+  later on the same session; each gets its reply with no second dial, your own `processIncoming()` of the notice
+  dials nothing, the connection is still on the first server 0.3 s after the reply, and the server's close then
+  reconnects once, to the server the notice named. Each fails on 2.37.0. Removed with the failover:
+  `OperationReadLameDuckFailoverTest`, `ListenerOperationFailoverTest`, the failover tests of
+  `LameDuckChunkRemainderTest` and `LameDuckAuthenticationReportingTest`,
+  `NatsConnectionTest::testLameDuckWithFailoverEmitsErrorWhenRecoveryFails`,
+  `ZeroReconnectAttemptsTest::testWithOneAttemptALameDuckNoticeFailsOverWithOneDial`, two `ReconnectedListenerTest`
+  tests, `JetStreamPublishResendOnReconnectTest::testALameDuckFailoverSendsTheFrameAgainOnTheServerItFailsOverTo`, and
+  the lame-duck data sets of `OperationRecoveryCompletionTest`, `PullConsumerConnectionLossTest` and
+  `DiagnoseNoRespondersTest`: started by the server's close, each repeated a lost-connection test or data set already
+  there. Two other `ReconnectedListenerTest` tests now leave a reconnect with its dial held instead of a failover, and
+  `LameDuckChunkRemainderTest` has a data set for reconnect on with the notice naming another server.
+
 ## [2.37.0] - 2026-11-30
 
 ### Upgrade notes

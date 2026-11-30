@@ -35,8 +35,8 @@ enum NoRespondersCause: string
      * (a server released before nats-server 2.14.10 and 2.15.3: those close the client connections first, and their
      * pulls get no 503 from the stop).
      * Once the server has closed it, the next pull goes out on the connection that follows; until then (lame duck mode
-     * keeps it open for its grace period when there is no other server to fail over to) a pull gets the 503 again at
-     * once, so a loop pauses before it pulls again.
+     * keeps it open for its grace period, and the client stays on it, #265) a pull gets the 503 again at once, so a loop
+     * pauses before it pulls again.
      */
     case ServerGoingAway = 'server_going_away';
 
