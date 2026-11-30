@@ -45,6 +45,118 @@ of the next release that names the release and the entry it corrects.
   meet). An error answering the first message, the commit, an EOB commit or a ping still ends the call. Measured on
   nats-server 2.14.10 and 2.15.3.
 
+### Documentation
+
+- `[docs]` Two corrections to the docs 2.38.0 shipped with its readers, and one example that uses them (#318).
+  - `StreamInfo::clusterName()`'s docblock said that a single server sends no `cluster`: it sends `cluster` with its
+    `leader` only, without a `name`, so the reader answers null there, as before.
+  - `TESTS.md` and the comment on `SubjectTest`'s rows said that k1 and k2 pin that the tokens after a `*` of the
+    filter are still compared: only k1 does (`*.bar` does not take `foo.baz`); k2 is the positive row beside it.
+  - The README's `onConsumerCreated` example reads `$info->numPending()` instead of the raw payload.
+
+## [2.40.2] - 2026-11-30
+
+### Upgrade notes
+
+- A stalled `FastPublisher::add()` whose reconnect takes longer than the ack timeout now ends with a
+  `TimeoutException` at the ack timeout and closes the batch (#322). From 2.39.0 to 2.40.1 the call threw the server's
+  fatal `-ERR` (or the connection's error) at the end of one wait, a third of the ack timeout, and left the batch open
+  with the call's message in it. A stalled `add()` whose client reconnects within the ack timeout now returns once the
+  ack arrives instead of throwing, and a nonfatal `-ERR` read in a stall goes to the `errorListener` instead of failing
+  the call.
+
+### Fixed
+
+- `[bugfix]` A `FastPublisher::add()` that fails with the batch left open no longer has its message in the batch
+  (#322; `fastPublisher()` shipped in 2.39.0). A stalled `add()` has sent its message, which keeps its batch sequence,
+  but a read that failed in the stall (a fatal `-ERR` such as `Stale Connection`), or a ping that could not be sent
+  there (a reconnect buffer that is full or off), failed the call and left the batch open, so the message counted
+  although its `add()` threw. An appended message that could not be sent, which is not in the batch, fails the same
+  way (`ConnectionException: Connection is not open`), so a caller who sent the message again after such a failure
+  stored the stalled one twice, and one who never did lost the other. A stalled `add()`, and the wait for the PubAck
+  of a batch the server is ending, now wait on across a reconnect, as Orbit v0.4.0's `FastPublisher` does: a read
+  that fails while the client reconnects, or after it has reconnected, does not end the call; while the client is not
+  open the wait sits out the rest of each wait segment instead of reading again at once (with `waitForReconnect:
+  false` a read fails at once, and reading again at once would keep the event loop too busy for the reconnect to
+  run); a ping that cannot be sent while the client reconnects is skipped, and the next one, after the reconnect,
+  recovers an ack lost with the old connection. A nonfatal `-ERR` read in a stall goes to the error listener, as in a
+  pull consumer run. A client closed for good (reconnect off or given up, `disconnect()`) closes the batch and fails
+  the call with its error. The ack timeout still bounds the whole wait. A failed `add()` now leaves the batch open
+  only when its message could not be sent or the control inbox could not be subscribed, neither of which puts the
+  message in the batch, and, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on, when another
+  subscription's overflow or failing handler is read in the stall, with the call's message in the batch. A commit
+  whose ping cannot be sent now closes the publisher, as a failed read there does: in 2.39.0 it threw and left the
+  publisher open, contrary to the README. The README's "A call that fails", the new "A stall across a reconnect"
+  bullet and the `FastPublisher` docblocks say, for each failure, whether the call's message is in the batch.
+
+### Testing & CI
+
+- `[docs]` `FastPublisherTest` (#322): `testAFatalErrInAStallWaitsOnAcrossTheReconnectForTheAck` and
+  `testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckWaitsOnAcrossTheReconnect` replace
+  `testAReadThatFailsInAStallLeavesTheBatchOpenForTheNextCall` and
+  `testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckLeavesTheWaitToTheNextCall`, which pinned the old
+  behaviour. Seven new tests run over `ReconnectingTransport`: a reconnect that outlasts one wait, `waitForReconnect:
+  false`, a reconnect that gives up, a nonfatal `-ERR`, `reconnectBufferSize: 0` with a ping skipped, a reconnect that
+  outlasts the ack timeout, and a commit whose ping cannot be sent. All nine fail on 2.39.0. Two more pin the edges:
+  a client closed for good while a stall with `waitForReconnect: false` sits out its wait closes the publisher (fails
+  on 2.39.0), and an overflow that `slowConsumerErrorsFailOperations` makes fail operations still fails a stalled
+  `add()` with its message in the open batch (as on 2.39.0).
+- `[docs]` `FastIngestIntegrationTest::testAServerBefore214StoresTheFirstMessageAsAPlainPublish` registers its second
+  stream for `tearDown()` before it creates it (#322). A default 2.10 or a non-strict 2.11 server creates that stream
+  without `allow_batched` before the reply check throws, so the test left it on the server: run against nats-server
+  2.10.29 and 2.11.17, 2.39.0's test left one stream each, and the new one none. No CI stage runs those releases.
+- `[docs]` `FastIngestIntegrationTest` decides which tests run by the API level `$JS.API.INFO` reports (4 from 2.14
+  on) instead of the deprecated `FeatureSupport::serverIsOlderThan()` (#322), as the other version-dependent live
+  tests do since 2.37.0. On 2.10.29 (no level) and 2.11.17 (level 1) the same five tests skip as before.
+
+### Documentation
+
+- `[docs]` README "Fast-ingest Batch Publish", "Older servers": a default 2.10 or a non-strict 2.11 server has
+  created the stream without `allow_batched` by the time `createStream(..., ['allow_batched' => true])` throws its
+  `UnsupportedFeatureException`; inspect it before you change or delete it (#322).
+
+## [2.40.1] - 2026-11-30
+
+### Fixed
+
+- `[bugfix]` `ObjectStoreBucket::put()` and `putStream()` no longer purge the new upload's chunks when the publish of
+  its meta record times out or loses its connection (#325). Such a failure says nothing about the meta: when the
+  server had stored it, the meta named chunks the client had just purged, `get()` of the name failed with
+  `Incomplete object download: expected 4 chunks, received 0`, and the previous revision's chunks were named by no
+  meta, also after a successful retry. Measured on nats-server 2.10.29, 2.12.15 and 2.15.3 with a proxy that swallowed
+  the meta's answer, or the answer and the connection. The `TimeoutException` or `ConnectionException` now goes
+  through as it is and nothing is purged: the outcome is unknown (`info()` says which revision the name holds), and
+  chunks that no meta names may be left behind. A meta the server refuses, a no-responders 503, a permission refusal
+  and a meta that cannot be encoded still purge the new chunks, as does any failure before the meta.
+- `[bugfix]` A purge or a lookup of the previous revision that fails no longer fails a write that was stored (#325).
+  `put()`, `putStream()` and `delete()` ignored only a `JetStreamException` of that best-effort cleanup: a purge whose
+  answer was lost made `put()` throw a `TimeoutException` for an object that was stored and whose old chunks the
+  server had purged, and a lost lookup made it throw for an object that was stored, leaving the old chunks behind.
+  Every `NatsException` of the purge and the lookup is now ignored; a lookup that fails purges nothing.
+- `[bugfix]` `delete()` and an overwrite with an empty object purge the previous revision's chunks (#325). The lookup of
+  the previous revision ran alongside the write and was awaited after the new meta, so with no chunk to upload first
+  its request reached the server after the tombstone or the new meta and read that record: `delete()` left the
+  deleted object's chunks in all 60 rounds measured (20 each on nats-server 2.10.29, 2.12.15 and 2.15.3), an empty
+  `put()` in 59 of 60. The lookup still starts where it did and overlaps the chunk upload, and is awaited before the
+  meta is written; `delete()` pays one round trip for it, as nats.go's `Delete`, which reads first, does.
+
+## [2.40.0] - 2026-11-30
+
+### Added
+
+- `[feature]` An opt-in upload window deeper than 16 for the Object Store's `put()` and `putStream()` (#328): the
+  number of chunk publishes an upload keeps in flight is now a setting of the bucket handle,
+  `JetStreamContext::objectStore(string $bucket, int $uploadWindow = 16)` and the new last constructor parameter
+  `ObjectStoreBucket::__construct(..., int $uploadWindow = ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW)`. It takes 1 to
+  `ObjectStoreBucket::MAX_UPLOAD_WINDOW` (64); any other value is refused with a `JetStreamException` that names the
+  range and the value, before anything is sent. The default stays 16 (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`),
+  so nothing changes for a caller who leaves it alone. A deeper window pays at longer round trips (64 MiB through
+  `putStream()` at +20 ms: 0.950 s at 16, 0.348 s at 64) and is the only upload speed-up on servers before 2.14. Each
+  chunk in flight costs about 4.5 times the chunk size of PHP memory (measured: +9.0 MiB at 16 and +36.1 MiB at 64
+  with 128 KiB chunks); for `put()` that comes on top of the object itself. The README's "Upload window" part has
+  the measured table. `putStream()`'s docblock now gives that measured cost instead of "roughly chunkSize plus the
+  pipeline window".
+
 ### Testing & CI
 
 - `[docs]` Two new guard tests in `RefusedDirectGetBatchTest` cover a `LogicalAndAllSubExprNegation` mutant of the

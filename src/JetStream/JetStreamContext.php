@@ -280,12 +280,20 @@ final class JetStreamContext
     /**
      * Returns an Object Store bucket context. Constructed per call, not memoized - same rationale
      * as {@see keyValue()} (#133).
+     *
+     * @param int $uploadWindow Number of chunk publishes the handle's put() and putStream() keep in flight, 1 to
+     *                          {@see ObjectStoreBucket::MAX_UPLOAD_WINDOW} (64), default
+     *                          {@see ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW} (16); any other value is refused here
+     *                          with a JetStreamException. Each chunk in flight costs about 4.5 x the chunk size
+     *                          (128 KiB) of PHP memory: about 9 MiB at 16 and 36 MiB at 64, measured; for put()
+     *                          this comes on top of the object itself. A handle is cheap, so take a second one for a
+     *                          large upload: `objectStore('assets', 64)`. See {@see ObjectStoreBucket::__construct()}.
      */
-    public function objectStore(string $bucket): ObjectStoreBucket
+    public function objectStore(string $bucket, int $uploadWindow = ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW): ObjectStoreBucket
     {
         self::assertValidBucket($bucket);
 
-        return new ObjectStoreBucket($this->client, $this, $bucket);
+        return new ObjectStoreBucket($this->client, $this, $bucket, uploadWindow: $uploadWindow);
     }
 
     /**

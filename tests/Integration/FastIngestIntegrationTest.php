@@ -9,17 +9,20 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
-use IDCT\NATS\JetStream\FeatureSupport;
 use IDCT\NATS\JetStream\JetStreamContext;
 use PHPUnit\Framework\TestCase;
 
 /**
  * Fast-ingest batch publish (ADR-50, #12) against a live server: nats-server 2.14+ (the `nats-214` fixture, in the
- * second stage of `composer test:e2e`), and the 2.12 fixture for what an older server does.
+ * second stage of `composer test:e2e`), and the 2.12 fixture for what an older server does. Which tests run is
+ * decided by the API level `$JS.API.INFO` reports (4 from 2.14 on), not by the INFO version.
  */
 final class FastIngestIntegrationTest extends TestCase
 {
     use IntegrationTestBootstrap;
+
+    /** The JetStream API level of nats-server 2.14, the first with fast ingest. */
+    private const FAST_INGEST_API_LEVEL = 4;
 
     private ?NatsClient $client = null;
 
@@ -211,9 +214,9 @@ final class FastIngestIntegrationTest extends TestCase
     public function testAServerBefore214StoresTheFirstMessageAsAPlainPublish(): void
     {
         $js = $this->client()->jetStream();
-        $version = $this->client?->serverInfo()?->version;
-        if (!FeatureSupport::serverIsOlderThan($version, '2.14')) {
-            self::markTestSkipped(sprintf('Needs a server older than 2.14; the server reports %s.', (string) $version));
+        $apiLevel = $js->accountInfo()->await()->apiLevel;
+        if ($apiLevel !== null && $apiLevel >= self::FAST_INGEST_API_LEVEL) {
+            self::markTestSkipped(sprintf('Needs a server older than 2.14; the server reports API level %d.', $apiLevel));
         }
 
         [$stream, $subject] = $this->stream($js, allowBatched: false);
@@ -231,10 +234,12 @@ final class FastIngestIntegrationTest extends TestCase
         self::assertTrue($fast->isClosed());
         self::assertSame(1, $this->storedMessages($js, $stream));
 
-        // A stream that asks for allow_batched is refused on such a server, as every version-gated field is (#266).
+        // A stream that asks for allow_batched is refused on such a server, as every version-gated field is (#266). A
+        // default 2.10 or a non-strict 2.11 server has created it without the field by then: tearDown() deletes it
+        // whatever the create does.
+        $this->streams[] = $stream . 'B';
         try {
             $js->createStream($stream . 'B', ['it.' . strtolower($stream) . '.batched'], ['allow_batched' => true])->await();
-            $this->streams[] = $stream . 'B';
             self::fail('expected UnsupportedFeatureException for allow_batched');
         } catch (UnsupportedFeatureException $e) {
             self::assertSame('allow_batched', $e->feature);
@@ -254,16 +259,23 @@ final class FastIngestIntegrationTest extends TestCase
         return $this->client;
     }
 
-    /** The JetStream context of a connected client, the test skipped unless the server is 2.14+. */
+    /**
+     * The JetStream context of a connected client, the test skipped unless the server is 2.14+: decided by the API
+     * level `$JS.API.INFO` reports (ADR-44), not by the INFO version.
+     */
     private function fastIngestServer(): JetStreamContext
     {
-        $client = $this->client();
-        $version = $client->serverInfo()?->version;
-        if (FeatureSupport::serverIsOlderThan($version, '2.14')) {
-            self::markTestSkipped(sprintf('Fast-ingest batch publish needs NATS server 2.14+; the server reports %s.', (string) $version));
+        $js = $this->client()->jetStream();
+        $apiLevel = $js->accountInfo()->await()->apiLevel;
+        if ($apiLevel === null || $apiLevel < self::FAST_INGEST_API_LEVEL) {
+            self::markTestSkipped(sprintf(
+                'Fast-ingest batch publish needs NATS server 2.14+ (API level %d); the server reports %s.',
+                self::FAST_INGEST_API_LEVEL,
+                $apiLevel === null ? 'no API level' : 'API level ' . $apiLevel,
+            ));
         }
 
-        return $client->jetStream();
+        return $js;
     }
 
     /**

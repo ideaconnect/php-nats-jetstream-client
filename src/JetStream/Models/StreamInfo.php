@@ -79,7 +79,8 @@ final class StreamInfo
 
     /**
      * The name of the cluster the stream is on (`cluster.name`) when it is a non-empty string, otherwise null. The
-     * server leaves `cluster` and its `name` out when they are empty: a single server sends no `cluster`.
+     * server leaves `cluster` and its `name` out when they are empty: a single server sends `cluster` with its
+     * `leader` only, without a `name`.
      */
     public function clusterName(): ?string
     {
