@@ -8,7 +8,10 @@ use Amp\Future;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
+use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\NatsException;
+use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\DecodesApiErrors;
@@ -41,10 +44,14 @@ final class ObjectStoreBucket
     private const DOWNLOAD_BATCH_EXPIRES_MS = 10000;
 
     /**
-     * Maximum number of chunk publishes kept in flight at once during an upload. Bounds outstanding
-     * PubAcks/memory while letting their round-trips overlap instead of running strictly serially.
+     * Default upload window: the number of chunk publishes put() and putStream() keep in flight at
+     * once. Bounds outstanding PubAcks/memory while letting their round-trips overlap instead of
+     * running strictly serially. Set per handle with the constructor's `$uploadWindow`.
      */
-    private const UPLOAD_PIPELINE_DEPTH = 16;
+    public const DEFAULT_UPLOAD_WINDOW = 16;
+
+    /** Largest accepted upload window (the constructor's `$uploadWindow`). */
+    public const MAX_UPLOAD_WINDOW = 64;
 
     /** Max link hops followed when resolving an object link, to bound link cycles (#59). */
     private const MAX_LINK_HOPS = 8;
@@ -64,16 +71,33 @@ final class ObjectStoreBucket
      * @param JetStreamContext $jetStream JetStream context used to manage backing object-store streams.
      * @param string $bucket Object Store bucket name used to build stream and metadata/chunk subject prefixes.
      * @param int $chunkSize Chunk size in bytes used when splitting object payloads before publishing chunk messages.
+     * @param int $uploadWindow Number of chunk publishes put() and putStream() keep in flight: up to that many
+     *                          chunks are published, then all their acknowledgements are awaited before the next
+     *                          ones are published. 1 to {@see MAX_UPLOAD_WINDOW} (64), default
+     *                          {@see DEFAULT_UPLOAD_WINDOW} (16); any other value is refused with a
+     *                          JetStreamException. A deeper window pays at longer round trips. Memory: each chunk
+     *                          in flight costs about 4.5 x chunkSize of PHP memory; with the default 128 KiB chunk
+     *                          that measured about 9 MiB at 16 and 36 MiB at 64. For put() this comes on top of the
+     *                          object itself, which put() holds whole.
      */
     public function __construct(
         private readonly NatsClient $client,
         private readonly JetStreamContext $jetStream,
         private readonly string $bucket,
         private readonly int $chunkSize = self::DEFAULT_CHUNK_SIZE,
+        private readonly int $uploadWindow = self::DEFAULT_UPLOAD_WINDOW,
     ) {
         // A non-positive chunk size would make put()/putStream() loop forever (no chunk is ever full).
         if ($this->chunkSize <= 0) {
             throw new JetStreamException('Object Store chunk size must be a positive number of bytes');
+        }
+
+        if ($this->uploadWindow < 1 || $this->uploadWindow > self::MAX_UPLOAD_WINDOW) {
+            throw new JetStreamException(sprintf(
+                'Object Store upload window must be between 1 and %d chunks, got %d',
+                self::MAX_UPLOAD_WINDOW,
+                $this->uploadWindow,
+            ));
         }
     }
 
@@ -342,7 +366,7 @@ final class ObjectStoreBucket
                         $offset += strlen($chunk);
                         $chunks++;
 
-                        if (count($pending) >= self::UPLOAD_PIPELINE_DEPTH) {
+                        if (count($pending) >= $this->uploadWindow) {
                             $this->collectAckSequences($pending, $ackSequences);
                             $pending = [];
                         }
@@ -356,21 +380,25 @@ final class ObjectStoreBucket
                     $this->assertUploadOrderPreserved($ackSequences, $name);
                 }
 
+                // The lookup must have read the stream before the new meta is written: a lookup that
+                // reaches the server after the meta reads the new revision, and the previous
+                // revision's chunks are never purged (#325).
+                $previous = $previousFuture->await();
+
                 $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->digestOf($data), $metadata);
                 if ($description !== null && $description !== '') {
                     $info['description'] = $description;
                 }
-
-                $this->publishMeta($name, $info);
             } catch (\Throwable $uploadError) {
                 $this->abandonPartialUpload($nuid, $pending);
 
                 throw $uploadError;
             }
 
+            $this->publishMetaOrAbandon($name, $info, $nuid);
+
             // Best-effort cleanup of the previous revision's chunks (rollup keeps only the latest
             // meta, but chunk subjects are NUID-specific and must be purged explicitly).
-            $previous = $previousFuture->await();
             if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
                 $this->purgeChunks($previous->nuid);
             }
@@ -384,7 +412,11 @@ final class ObjectStoreBucket
      * be held in memory at once (the streaming counterpart to getToCallback()). The producer returns
      * successive data blocks of any size and null when the object is complete; the bytes are
      * re-chunked to chunkSize, published in bounded in-flight windows, and the SHA-256 digest is
-     * computed incrementally. Memory is bounded to roughly chunkSize plus the pipeline window.
+     * computed incrementally. The window is the handle's upload window (the constructor's
+     * `$uploadWindow`, default 16): up to that many chunks are published, then all their
+     * acknowledgements are awaited before the next ones are published. Memory: each chunk in flight
+     * costs about 4.5 x chunkSize of PHP memory; with the default 128 KiB chunk that measured about
+     * 9 MiB at window 16 and 36 MiB at window 64.
      *
      * @param callable(): ?string $producer Returns the next data block, or null at end of stream.
      * @param array<string,string> $metadata
@@ -415,7 +447,7 @@ final class ObjectStoreBucket
                     $pending[] = $this->jetStream->publish($chunkSubject, $chunk);
                     ++$chunks;
 
-                    if (count($pending) >= self::UPLOAD_PIPELINE_DEPTH) {
+                    if (count($pending) >= $this->uploadWindow) {
                         $this->collectAckSequences($pending, $ackSequences);
                         $pending = [];
                     }
@@ -461,16 +493,18 @@ final class ObjectStoreBucket
                 // The 503-retry inside publish() can permute pipelined chunk order (see put()).
                 $this->assertUploadOrderPreserved($ackSequences, $name);
 
-                $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->finalizeDigest($hashContext), $metadata);
+                // Read before the meta is written, as in put() (#325).
+                $previous = $previousFuture->await();
 
-                $this->publishMeta($name, $info);
+                $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->finalizeDigest($hashContext), $metadata);
             } catch (\Throwable $uploadError) {
                 $this->abandonPartialUpload($nuid, $pending);
 
                 throw $uploadError;
             }
 
-            $previous = $previousFuture->await();
+            $this->publishMetaOrAbandon($name, $info, $nuid);
+
             if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
                 $this->purgeChunks($previous->nuid);
             }
@@ -804,7 +838,9 @@ final class ObjectStoreBucket
 
     /**
      * Best-effort metadata lookup for the put()/delete() chunk-purge cleanup (or null when absent).
-     * ANY JetStream error maps to null. Kept on the leader STREAM.MSG.GET path (not Direct Get) and
+     * With $swallowErrors, ANY NatsException maps to null - a JetStream error, a timeout, a lost
+     * connection, a permission refusal - so that a failed lookup never fails the write it serves
+     * (#325). Kept on the leader STREAM.MSG.GET path (not Direct Get) and
      * synchronous within the calling coroutine so a concurrently-launched lookup issues its request
      * at the same nesting depth as the upload's publishes, keeping the request/SID order deterministic.
      */
@@ -814,7 +850,7 @@ final class ObjectStoreBucket
 
         try {
             return $this->fetchInfoBySubject($this->metaSubject($name));
-        } catch (JetStreamException $e) {
+        } catch (NatsException $e) {
             if ($swallowErrors) {
                 return null;
             }
@@ -871,14 +907,17 @@ final class ObjectStoreBucket
         return async(function () use ($name): ObjectInfo {
             $this->assertValidName($name);
 
-            // Run the lookup concurrently with the tombstone publish; only needed for chunk purge.
+            // The lookup is awaited before the tombstone: one that reaches the server after the tombstone
+            // reads the tombstone, whose nuid is empty, and the deleted object's chunks would never be
+            // purged (#325). nats.go's Delete reads first too.
             $previousFuture = $this->lookupExisting($name);
 
             $info = $this->tombstoneMeta($name);
 
+            $previous = $previousFuture->await();
+
             $this->publishMeta($name, $info);
 
-            $previous = $previousFuture->await();
             if ($previous !== null && $previous->nuid !== '') {
                 $this->purgeChunks($previous->nuid);
             }
@@ -1254,6 +1293,30 @@ final class ObjectStoreBucket
     }
 
     /**
+     * Publishes the meta record of a fresh upload whose chunks are stored under $nuid. A failure that
+     * says the meta was not stored - the server's error answer, a no-responders 503, a permission
+     * refusal, a meta that cannot be encoded - purges those chunks, since no meta names them.
+     * A TimeoutException or a ConnectionException says nothing about the meta: the server may have
+     * stored it, and a purge would leave a meta that names chunks which no longer exist (#325). That
+     * failure purges nothing and is rethrown as it is: the outcome is unknown, and chunks that no
+     * meta names may be left behind.
+     *
+     * @param array<string,mixed> $info
+     */
+    private function publishMetaOrAbandon(string $name, array $info, string $nuid): void
+    {
+        try {
+            $this->publishMeta($name, $info);
+        } catch (TimeoutException|ConnectionException $unknownOutcome) {
+            throw $unknownOutcome;
+        } catch (\Throwable $metaError) {
+            $this->abandonPartialUpload($nuid, []);
+
+            throw $metaError;
+        }
+    }
+
+    /**
      * Best-effort purge of all chunk messages for a given object NUID.
      */
     /**
@@ -1278,8 +1341,9 @@ final class ObjectStoreBucket
 
     /**
      * Verifies the acked stream sequences of a pipelined upload are strictly increasing in chunk
-     * order. publish() retries a 503 (ADR-21) after a delay, so with up to UPLOAD_PIPELINE_DEPTH
-     * publishes in flight a retried chunk K can be STORED after chunks K+1... that were accepted
+     * order. publish() retries a 503 (ADR-21) after a delay, so with up to the upload window
+     * (DEFAULT_UPLOAD_WINDOW unless the handle sets one) of publishes in flight a retried chunk K
+     * can be STORED after chunks K+1... that were accepted
      * first - every ack still succeeds, but get() reassembles in stream order, so the object would
      * be permanently corrupted while put()/putStream() reported success (the digest check would
      * only catch it at read time, when the data is already unrecoverable). A violation aborts the
@@ -1352,8 +1416,9 @@ final class ObjectStoreBucket
                 $this->streamName(),
                 ['filter' => $this->chunkSubjectForNuid($nuid)],
             )->await();
-        } catch (JetStreamException) {
-            // Best-effort cleanup; never fail the surrounding operation on purge errors.
+        } catch (NatsException) {
+            // Best-effort cleanup; never fail the surrounding operation on purge errors. A timed-out
+            // or lost purge of the previous revision must not report a stored write as failed (#325).
         }
     }
 

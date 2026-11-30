@@ -1149,6 +1149,10 @@ $client->disconnect()->await();
 
 _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testInfoFallbackFailsWhenTheStoreDoesNotExist`, `testGetFailsWhenTheStoreDoesNotExist`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail`)._
 
+A `TimeoutException` or a `ConnectionException` from `put()` or `putStream()` means that the outcome is unknown: the server may have stored the object's meta record, or not. `info()` says which revision the name holds, and chunks that no meta names may be left behind, the new upload's when the meta was not stored, the previous revision's when it was. The upload purges its own chunks only when the meta certainly was not stored: the server refused it (an error answer, a no-responders 503, a permission refusal) or it could not be encoded. Up to 2.40.0 a timeout or a lost connection purged them too, and a meta the server had stored then named chunks that no longer existed, so `get()` of the name failed (#325). Overwrites and `delete()` purge the previous revision's chunks as a best effort: a purge or a lookup of the previous revision that fails, times out or loses its connection no longer fails a write that was stored, and the lookup has its answer before the new meta is written, so `delete()` and an overwrite with an empty object purge those chunks too (they used to read the new record and leave them).
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testAnUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testAnUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks`, `testAPutWhosePurgeOfThePreviousRevisionGetsNoAnswerReturnsTheObject`, `testAPutWhoseLookupGetsNoAnswerReturnsTheObjectAndPurgesNothing`, `testThePreviousRevisionIsReadBeforeTheNewMetaIsWritten`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreDeleteAndEmptyOverwritePurgeThePreviousChunks`)._
+
 Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID).
 
 `addLink()` refuses a name that any non-link record already holds, including the tombstone of a
@@ -1295,6 +1299,40 @@ echo $info->size . ' bytes in ' . $info->chunks . ' chunks' . PHP_EOL;
 $store->deleteBucket()->await();
 $client->disconnect()->await();
 ```
+
+#### Upload window
+
+`put()` and `putStream()` publish an object's chunks in windows: up to the bucket handle's upload window of chunks
+are published, then all their acknowledgements are awaited before the next ones are published. The window is 16
+chunks by default (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`). Set it per handle, from 1 to 64
+(`ObjectStoreBucket::MAX_UPLOAD_WINDOW`), with the second argument of `objectStore()`, for example
+`objectStore('assets', 64)`, or with the `uploadWindow` argument of the `ObjectStoreBucket` constructor. Any other
+value is refused with a `JetStreamException` before anything is sent. A handle is cheap, so a caller who wants a
+deep window for one large upload can take a second handle for it.
+
+A deeper window pays when the round trip to the server is long: with 16 chunks in flight, the wait for each window's
+acknowledgements, not the server, sets the speed. On servers before 2.14, which have no fast-ingest upload, it is
+the only way to speed an upload up. On loopback the gain is small (see the table).
+
+The cost is memory: each chunk in flight takes about 4.5 times the chunk size of PHP memory, about 0.56 MiB with the
+default 128 KiB chunk. For `put()` this comes on top of the object itself, which `put()` holds whole.
+
+| | window 16 (default) | window 64 |
+| --- | --- | --- |
+| `putStream()` 64 MiB, loopback | 0.194 s | 0.161 s |
+| `putStream()` 64 MiB, +2 ms round trip | 0.279 s | 0.171 s |
+| `putStream()` 64 MiB, +20 ms round trip | 0.950 s | 0.348 s |
+| `putStream()` 8 MiB, +20 ms round trip | 0.141 s | 0.072 s |
+| `put()` 64 MiB, +20 ms round trip | 0.945 s | 0.361 s |
+| `put()` 8 MiB, +20 ms round trip | 0.134 s | 0.066 s |
+| PHP memory peak above the upload's start | +9.0 MiB (`put()` and `putStream()`) | +36.1 MiB (`put()`), +36.2 MiB (`putStream()`) |
+| whole process peak, `put()` of a 64 MiB object | 78.2 MiB | 105.3 MiB |
+
+Measured on one machine over loopback, with a delay proxy for the longer round trips, against nats-server 2.14.10 on
+PHP 8.5 with 128 KiB chunks; the timings are medians of 3 runs. Every 64 MiB upload completed under the default
+`memory_limit` of 128M, at windows 16, 32, 48 and 64. Not measured: a real network, TLS, a replicated stream, CPU.
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testASetUploadWindowStopsPublishingChunksWhenItsFlushFails`, `testObjectStoreHandsItsUploadWindowToTheHandle`, `testTheConstructorRefusesAnUploadWindowOutOfRange`, `testObjectStoreRefusesAnUploadWindowOutOfRange`, `testAnUploadWindowAtEitherEndOfTheRangeIsAccepted`, `testTheOrderCheckSpansWindowsAtWindowOne`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip`)._
 
 ### Services Framework
 
@@ -2224,12 +2262,21 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
   closes.
 - **A call that fails.** It closes the publisher (every later call then fails without sending anything) when the
   first message or the commit could not be sent, when the connection failed while the first `add()` or the commit
-  waited for the server (a fatal `-ERR`, a connection lost for good: the reply may have been lost with it), when the
-  server rejected the control inbox, and on an ack timeout. It leaves the batch open when an appended message could not
-  be sent (an over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no
-  gap), when the connection failed while a stalled `add()` waited (once the client has reconnected, the next call goes
-  on with the batch), and when the control inbox could not be subscribed for another reason (nothing was sent; the next
-  `add()` or `commit()` subscribes again).
+  waited for the server (a fatal `-ERR`, a lost connection, a ping of the commit that could not be sent: the reply may
+  have been lost with it), when the client closed for good (reconnect off or given up, `disconnect()`) while a stalled
+  `add()` waited, when the server rejected the control inbox, and on an ack timeout. It leaves the batch open in two
+  cases, and in neither is the call's message in the batch: an appended message that could not be sent (an
+  over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no gap), and a
+  control inbox that could not be subscribed for another reason (nothing was sent; the next `add()` or `commit()`
+  subscribes again). One exception, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on:
+  another subscription's overflow or failing handler, read in a stall, fails that `add()` with its own error and
+  leaves the batch open with the call's message in it.
+- **A stall across a reconnect.** A stalled `add()` has sent its message, which keeps its batch sequence, so it waits
+  across a reconnect, as Orbit's does: a fatal `-ERR` or a lost connection does not end it. While the client
+  reconnects it skips the pings it cannot send (a reconnect buffer that is full or off), and once the client is back a
+  ping recovers the ack the old connection lost. A nonfatal `-ERR` (a permissions violation) goes to the client's
+  `errorListener`. The ack timeout still bounds the whole wait: a reconnect that takes longer ends the `add()` with a
+  `TimeoutException` and closes the batch.
 - **Idle batches.** The server abandons a batch that has had no message for 10 seconds, without a word; what it
   stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
   unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
@@ -2238,13 +2285,14 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
 - **Errors at the start.** A stream without `allow_batched` refuses the batch with 10205; a subject no stream captures
   gets the `JetStreamException` (503) of a JetStream publish without responders. Nothing more is sent.
 - **Older servers.** `createStream(..., ['allow_batched' => true])` fails with an `UnsupportedFeatureException` on a
-  server older than 2.14, like every version-gated field (see [NATS Server Version
+  server older than 2.14, like every version-gated field, and a default 2.10 or a non-strict 2.11 server has created
+  the stream without the field by then: inspect it before you change or delete it (see [NATS Server Version
   Requirements](#nats-server-version-requirements)). A 2.10 to 2.12 server stores a fast-ingest message as a plain
   publish: the first `add()` (or a `commit()` without one) then throws an `UnsupportedFeatureException` (feature
   `allow_batched`, 2.14) naming the stream and sequence the message was stored at, and sends nothing more. The
   publisher never checks the INFO version.
-- **Not covered.** Keep-alive pings while the application is idle, and recovery across a reconnect beyond what the
-  gap mode gives.
+- **Not covered.** Keep-alive pings while the application is idle, and recovering a batch the server ended while the
+  client was away (beyond what the gap mode gives).
 
 ```php
 <?php
