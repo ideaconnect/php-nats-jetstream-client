@@ -209,6 +209,28 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
     }
 
     /**
+     * enableFastIngest() (#327): the same filter as seal() - array_filter() drops empty-array config fields from the
+     * STREAM.UPDATE while scalar config (max_bytes) stays beside allow_batched:true.
+     */
+    public function testEnableFastIngestDropsEmptyArrayConfigFields(): void
+    {
+        $info = '{"config":{"name":"OBJ_assets","max_bytes":1000,"consumer_limits":{}}}';
+        $updated = '{"config":{"name":"OBJ_assets","allow_batched":true}}';
+
+        $client = $this->client([
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($info), $info),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($updated), $updated),
+        ]);
+
+        $client->jetStream()->objectStore('assets')->enableFastIngest()->await();
+        $w = $this->writes();
+
+        self::assertStringContainsString('"allow_batched":true', $w);
+        self::assertStringContainsString('"max_bytes":1000', $w);
+        self::assertStringNotContainsString('"consumer_limits"', $w);
+    }
+
+    /**
      * addLink(): an empty name is rejected (assertValidName side effect) and the explicit target
      * bucket - not this bucket - is recorded in the link.
      */

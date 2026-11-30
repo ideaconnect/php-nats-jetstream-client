@@ -190,8 +190,8 @@ final class JetStreamContext
      * @param bool $continueOnGap Gap mode `ok` instead of `fail`.
      * @param int|null $ackTimeoutMs How long one call waits for the server in all; null = the request timeout.
      * @param (\Closure(\IDCT\NATS\Exception\FastBatchException): void)|null $onError Receives the notices that do not
-     *        end the batch, in the fiber of the next add(), commit() or close(): in gap mode `ok` each gap and each
-     *        refused message, in both modes a 503 answering an appended message and an unreadable control reply.
+     *        end the batch, in the fiber of the next add(), commit(), close() or settle(): in gap mode `ok` each gap and
+     *        each refused message, in both modes a 503 answering an appended message and an unreadable control reply.
      * @throws JetStreamException When a setting is out of range (nothing is sent).
      */
     public function fastPublisher(

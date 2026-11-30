@@ -50,6 +50,7 @@ Source repository: https://github.com/ideaconnect/php-nats-jetstream-client
 - [Object Store Bucket](#object-store-bucket)
 - [Object Store Streaming to Callback](#object-store-streaming-to-callback)
 - [Object Store Streaming Upload](#object-store-streaming-upload)
+- [Object Store Fast-ingest Uploads](#object-store-fast-ingest-uploads)
 - [Services Framework](#services-framework)
 - [Services: SCHEMA Discovery](#services-schema-discovery)
 - [Graceful Drain](#graceful-drain)
@@ -112,7 +113,7 @@ Current functionality includes:
 - Scheduled publish (`@at` support)
 - Distributed counter CRDT (atomic `incrementCounter()` / `counterValue()`, arbitrary-precision values)
 - KeyValue API (bucket lifecycle with history/TTL/storage options, put/get/update/delete/purge, watch, getAll/status)
-- ObjectStore API (bucket lifecycle, put/get/delete/list/watch, chunked uploads, streaming upload via `putStream()`, SHA-256 digest verification)
+- ObjectStore API (bucket lifecycle, put/get/delete/list/watch, chunked uploads, streaming upload via `putStream()`, opt-in fast-ingest uploads via `putFast()` / `putStreamFast()` on NATS 2.14+, SHA-256 digest verification)
 - Connection `flush()` (PING/PONG round-trip) to confirm the server has processed prior writes
 - Request-many scatter-gather (`requestMany()`: collect multiple replies bounded by max-count / stall / timeout)
 - Connection traffic statistics (`statistics()` -> `ConnectionStats`) and round-trip-time measurement (`rtt()`)
@@ -212,6 +213,7 @@ a server without a feature shows up depends on the feature:
 | Scheduled publishing, recurring (`@every`/cron/aliases), `timeZone`, `source`, `rollup` | `publishScheduled()`, `Schedule::every/cron/predefined` | 2.14 | `allow_msg_schedules`, `Nats-Schedule-Time-Zone`, `Nats-Schedule-Source`, `Nats-Schedule-Rollup` |
 | Atomic batch publish | `batch()` -> `BatchPublisher` | 2.12 | `allow_atomic`, `Nats-Batch-*` |
 | Fast-ingest batch publish | `fastPublisher()` -> `FastPublisher` | 2.14 | `allow_batched`, reply subject `<inbox>.<flow>.<gap>.<seq>.<op>.$FI` |
+| Object Store fast-ingest uploads | `putFast()`, `putStreamFast()`, `enableFastIngest()`, `ObjectStoreConfig::$allowBatched` | 2.14 | `allow_batched` on the bucket's stream; see [Object Store Fast-ingest Uploads](#object-store-fast-ingest-uploads) |
 | Consumer delivery state reset (ADR-60) | `resetConsumer()` | 2.14 | `$JS.API.CONSUMER.RESET` |
 | Durable stream sourcing/mirroring through a named consumer (ADR-60) | `AckPolicy::FlowControl`, `StreamSource::consumer()` | 2.14 | `ack_policy: flow_control`, `consumer` of a source or mirror; sent as is, see [Durable sourcing](#durable-sourcing-nats-214) |
 | Distributed counter CRDT | `incrementCounter()`, `counterValue()` | 2.12 | `allow_msg_counter`, `Nats-Incr` |
@@ -1311,8 +1313,9 @@ value is refused with a `JetStreamException` before anything is sent. A handle i
 deep window for one large upload can take a second handle for it.
 
 A deeper window pays when the round trip to the server is long: with 16 chunks in flight, the wait for each window's
-acknowledgements, not the server, sets the speed. On servers before 2.14, which have no fast-ingest upload, it is
-the only way to speed an upload up. On loopback the gain is small (see the table).
+acknowledgements, not the server, sets the speed. Servers before 2.14 cannot take a [fast-ingest
+upload](#object-store-fast-ingest-uploads), so there it is the only way to speed an upload up. On loopback the gain is
+small (see the table).
 
 The cost is memory: each chunk in flight takes about 4.5 times the chunk size of PHP memory, about 0.56 MiB with the
 default 128 KiB chunk. For `put()` this comes on top of the object itself, which `put()` holds whole.
@@ -1333,6 +1336,116 @@ PHP 8.5 with 128 KiB chunks; the timings are medians of 3 runs. Every 64 MiB upl
 `memory_limit` of 128M, at windows 16, 32, 48 and 64. Not measured: a real network, TLS, a replicated stream, CPU.
 
 _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testASetUploadWindowStopsPublishingChunksWhenItsFlushFails`, `testObjectStoreHandsItsUploadWindowToTheHandle`, `testTheConstructorRefusesAnUploadWindowOutOfRange`, `testObjectStoreRefusesAnUploadWindowOutOfRange`, `testAnUploadWindowAtEitherEndOfTheRangeIsAccepted`, `testTheOrderCheckSpansWindowsAtWindowOne`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip`)._
+
+### Object Store Fast-ingest Uploads
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (against a scripted server: `testAFastUploadAddsEveryChunkButTheLastAndCommitsTheLastInGapModeFail`, `testAStreamedFastUploadHoldsTheLastChunkBackForTheCommit`, `testAFastUploadWhoseCommitGetsNoAnswerSettlesThenPurgesOnce`, `testAProducerThatThrowsMidBatchEndsTheBatchAndPurgesItsChunks`, `testAFastUploadToABucketWithoutAllowBatchedNamesTheBucketAndTheWaysToAllowIt`, `testAFastUploadToAServerBefore214PurgesTheChunkItStoredAsAPlainPublish`, `testAFastUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testEnableFastIngest`, and more), [ObjectStoreConfigTest](tests/Unit/ObjectStoreConfigTest.php) (`testAllowBatchedIsSentOnlyWhenTrue`); live: [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (against nats-server 2.14 in the second `composer test:e2e` stage: `testAFastUploadIsReadBack`, `testAFastOverwriteLeavesOnlyTheNewChunks`, `testAStreamedFastUploadWhoseProducerThrowsLeavesNothing`, `testAFastUploadToABucketWithoutTheFlagIsRefusedAndStoresNothing`, `testEnableFastIngestOnAnExistingBucketAllowsAFastUpload`; against the 2.12 fixture in the first: `testAFastUploadOnAServerBefore214LeavesNoChunkAndEnableFastIngestIsRefused`)._
+
+`putFast()` and `putStreamFast()` store an object as `put()` and `putStream()` do, but upload its chunks as one
+[fast-ingest batch](#fast-ingest-batch-publish) (ADR-50, NATS server 2.14+): every chunk but the last is added to the
+batch and the last one commits it, so the chunks are not acknowledged one by one. They are opt-in: `put()` and
+`putStream()` are unchanged. Each takes its twin's parameters, then the three settings of `fastPublisher()` with the
+same names, defaults and ranges: `flow` (1 to 65535, default 100), `maxOutstandingAcks` (1 to 3, default 2) and
+`ackTimeoutMs` (default: the request timeout). A setting out of range fails the upload with a `JetStreamException`
+before anything is sent. The gap mode is always `fail`, so the first lost or refused chunk ends the batch and fails the
+upload: an object with a chunk missing is of no use. The rest is `put()`'s: the chunk size, the digest, the meta record,
+and the previous revision's lookup and purge. An empty object sends no batch, only its meta record. The notices of the
+batch that do not end it (a control reply that is not JSON, one of an unknown type) go to the client's `errorListener`.
+
+**The upload window does not apply.** The batch's flow control sets the pace, not the handle's [upload
+window](#upload-window). `putFast()` holds the object, as `put()` does, plus about one chunk; `putStreamFast()` holds the
+producer's block plus about one chunk, since it holds one chunk back so that the last chunk is the commit.
+
+**When it pays off.** For large objects, and more so at longer round trips. A small upload pays fixed round trips: the
+first chunk waits for the batch to start, and the commit for its PubAck. At +20 ms round trip the two modes break even
+near 4 MiB, and an object of 2 MiB or less takes one round trip longer than with `put()`. Measured on
+[#321](https://github.com/ideaconnect/php-nats-jetstream-client/issues/321) against nats-server 2.14.10, medians of 3
+runs in seconds, with a stand-in that sent the same 128 KiB chunks through `fastPublisher()` at its defaults:
+
+| object | round trip | `put()` (window 16) | fast-ingest batch |
+| --- | --- | --- | --- |
+| 1 MiB | loopback | 0.004 | 0.002 |
+| 8 MiB | loopback | 0.025 | 0.014 |
+| 64 MiB | loopback | 0.169 | 0.113 |
+| 1 MiB | +2 ms | 0.010 | 0.012 |
+| 8 MiB | +2 ms | 0.036 | 0.023 |
+| 64 MiB | +2 ms | 0.266 | 0.118 |
+| 1 MiB | +20 ms | 0.049 | 0.069 |
+| 2 MiB | +20 ms | 0.051 | 0.070 |
+| 4 MiB | +20 ms | 0.077 | 0.071 |
+| 8 MiB | +20 ms | 0.134 | 0.081 |
+| 64 MiB | +20 ms | 0.945 | 0.209 |
+
+With these methods over loopback (nats-server 2.14.10, PHP 8.5, 64 MiB, medians of 3): `put()` 0.187 s and `putFast()`
+0.104 s, `putStream()` 0.200 s and `putStreamFast()` 0.103 s. The PHP memory peak above the upload's start was +9.0 MiB
+for `put()` and `putStream()`, +0.5 MiB for `putFast()` and +0.7 MiB for `putStreamFast()`. Not measured: a real
+network, TLS, a replicated stream, objects over 64 MiB, many uploads at once.
+
+**The flag.** The bucket's stream must allow fast-ingest batches (`allow_batched`):
+
+- a new bucket: `create(new ObjectStoreConfig(allowBatched: true))`, or the array option `create(['allow_batched' =>
+  true])`. The typed field sends `allow_batched` only when it is true, because a 2.12 server refuses the field whatever
+  its value;
+- an existing bucket: `enableFastIngest()`, a read-modify-write of the stream config as `seal()` does, returning the
+  updated `StreamInfo`. `create()` with the flag on an existing bucket is refused (err_code 10058, the stream exists
+  with a different configuration).
+
+On 2.14 and later, a fast upload into a bucket without the flag fails with a `JetStreamException` (code 400, err_code
+10205) that names the bucket and these ways to set the flag; the server's error is its previous exception, and nothing
+is stored.
+
+**Older servers.** `create()` with the flag on 2.10 and 2.11 creates the stream without it, then throws an
+`UnsupportedFeatureException`; 2.12 refuses the flag (err_code 10025) and creates no stream. `enableFastIngest()` throws
+an `UnsupportedFeatureException` on 2.10 to 2.12 and leaves the stream as it was. A fast upload there throws an
+`UnsupportedFeatureException` and leaves nothing behind: the server stored the first chunk as a plain publish, and the
+upload purges it.
+
+**The idle limit.** The server abandons a batch that has had no message for its batch timeout (`jetstream { limits {
+batch { timeout } } }`, 10 seconds by default). A `putStreamFast()` producer that takes longer than that for one block
+fails the upload with err_code 10208. There is no keep-alive ping.
+
+**A failed upload** ends its batch with `settle()`, then purges the chunks stored under the new object's NUID, and
+throws its own error, whatever `settle()` returned or threw. A producer's own exception is among them: it ends the
+batch and its chunks are purged. When `settle()` returns, the server has handled every chunk sent, so the purge does
+not race a chunk still on its way. When the server does not answer, the commit's wait and `settle()`'s each take up to
+the ack timeout, so the upload throws after up to twice the ack timeout (about 0.4 s at `ackTimeoutMs: 200`), and the
+purge goes out all the same. When the server cannot be reached at all, that purge fails too, and the chunks the server
+stored stay under a NUID that no meta record names, as after a failed `put()`. The meta step is `put()`'s: a meta
+record whose outcome is unknown (a `TimeoutException`, a `ConnectionException`) purges nothing and is rethrown, and
+any other failure of it purges the new chunks.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\JetStream\ObjectStore\ObjectStoreConfig;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+$store = $client->jetStream()->objectStore('videos');
+$store->create(new ObjectStoreConfig(allowBatched: true))->await();   // or enableFastIngest() on an existing bucket
+
+$bytes = file_get_contents('/path/to/intro.mp4');
+if ($bytes !== false) {
+	$info = $store->putFast('intro.mp4', $bytes)->await();
+}
+
+$handle = fopen('/path/to/large.bin', 'rb');
+$info = $store->putStreamFast('large.bin', static function () use ($handle): ?string {
+	$block = fread($handle, 1 << 16);
+
+	return ($block === '' || $block === false) ? null : $block;
+}, ackTimeoutMs: 5_000)->await();
+fclose($handle);
+
+echo $info->size . ' bytes in ' . $info->chunks . ' chunks' . PHP_EOL;
+
+$client->disconnect()->await();
+```
 
 ### Services Framework
 
@@ -2223,8 +2336,9 @@ _Verified by: [FastPublisherTest](tests/Unit/FastPublisherTest.php) (the protoco
 
 `$js->fastPublisher()` starts a fast-ingest batch (ADR-50, NATS server 2.14+): a flow-controlled, non-atomic batch
 publisher for callers who need throughput and accept the gap mode they pick. It is opt-in: `publish()`, `batch()` and
-the Object Store uploads are unchanged. One publisher is one batch; the target stream must be created with
-`allow_batched`.
+the Object Store's `put()` and `putStream()` are unchanged (Object Store has fast uploads of its own, see [Object Store
+Fast-ingest Uploads](#object-store-fast-ingest-uploads)). One publisher is one batch; the target stream must be created
+with `allow_batched`.
 
 `add($subject, $payload, $headers = [])` publishes a message at once and returns a `Future<FastPubAck>`
 (`batchSequence`, and `ackSequence`, the highest batch sequence the server had acknowledged). The first `add()` waits
@@ -3035,7 +3149,6 @@ The same watchdog protects KV **and Object Store** watches, which both ride orde
 - **Observability.** Pass a PSR-3 `LoggerInterface` via `new NatsOptions(logger: $logger)` to capture lifecycle events (connect, disconnect, reconnect, close, server discovery, lame-duck), per-attempt reconnect/backoff, and async errors. It defaults to a `NullLogger`. For structured, programmatic hooks (metrics, alerting, circuit breakers) without parsing log strings, pass typed closures instead: `connectionListener: Closure(ConnectionEvent $event, ?Throwable $error): void` is invoked on connection-lifecycle transitions, and `errorListener: Closure(Throwable $error): void` on async errors. The connection listener hears of a connection only while it is still the open one: a connection closed, being closed, replaced or lost before the listener was told it opened is not announced, and when it was lost, neither is its loss, though a `Closed` still is. Only the logger records every transition - see [Reconnect Behavior](#reconnect-behavior). Exceptions thrown by a listener are swallowed so a faulty hook cannot disrupt the connection; so are those a logger throws while it logs a lifecycle transition, a failed reconnect attempt, or any error it reports - and such an error still reaches the `errorListener`. _Verified by: [NatsConnectionTest::testLoggerCapturesLifecycleEvents](tests/Unit/NatsConnectionTest.php)._
 - **Server version requirements.** Newer features (per-message TTL, atomic batch publish, scheduled publish, priority groups, counters, batched Direct Get) require recent NATS servers - see [NATS Server Version Requirements](#nats-server-version-requirements).
 - **An `-ERR` can fail an unrelated operation.** An operation's read (a `request()`, a JetStream call, a polling queue) delivers messages for every subscription on the connection. Another subscription's handler that throws there is reported and the operation completes (see [Handler Failures](#handler-failures)), but an `-ERR` the server keeps the connection open for, such as its rejection of another subscription's SUB, fails the operation whose read meets it, even when its own result has arrived: the `-ERR` names no subscription. A service's `run()` and a pull consumer's run (`handle()`) report it instead and go on (#209); a request, a fetch, a batched Direct Get and a queue poll still fail on it. See [Reconnect Behavior](#reconnect-behavior).
-- **Not yet implemented.** An opt-in fast-ingest mode for Object Store uploads is not there: `put()` and `putStream()` keep their acknowledged chunk publishes. The [fast-ingest batch publisher](#fast-ingest-batch-publish) (`fastPublisher()`, NATS 2.14+, [#12](https://github.com/ideaconnect/php-nats-jetstream-client/issues/12)) is available for streams created with `allow_batched`.
 
 ## Configuration Option Mapping
 
