@@ -55,6 +55,10 @@ of the next release that names the release and the entry it corrects.
 
 ### Testing & CI
 
+- `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
+  (#306): a guard that `serverAddressKey()` keeps the `:` between the host and the port, so two different
+  `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
+  entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
 - `[docs]` `FastPublisherTest` (#322): `testAFatalErrInAStallWaitsOnAcrossTheReconnectForTheAck` and
   `testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckWaitsOnAcrossTheReconnect` replace
   `testAReadThatFailsInAStallLeavesTheBatchOpenForTheNextCall` and
