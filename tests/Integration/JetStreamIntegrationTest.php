@@ -407,6 +407,47 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * Verifies put() and putStream() at the largest upload window (#328) round-trip intact: 64-byte
+     * chunks over more than two full windows of MAX_UPLOAD_WINDOW, each object read back byte for byte
+     * (get() also checks the digest), so the stored chunks kept their order across window boundaries.
+     */
+    public function testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'uw' . strtolower(bin2hex(random_bytes(2)));
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), $bucket, 64, ObjectStoreBucket::MAX_UPLOAD_WINDOW);
+        $store->create()->await();
+
+        // 8400 bytes in 64-byte chunks => 132 chunks, more than two windows of 64.
+        $payload = bin2hex(random_bytes(4200));
+
+        $info = $store->put('put.bin', $payload)->await();
+        self::assertGreaterThan(2 * ObjectStoreBucket::MAX_UPLOAD_WINDOW, $info->chunks);
+        $data = $store->get('put.bin')->await();
+        self::assertNotNull($data);
+        self::assertSame($payload, $data->data);
+
+        // Unaligned producer blocks, so putStream() re-chunks across window boundaries too.
+        $blocks = str_split($payload, 1000);
+        $i = 0;
+        $streamed = $store->putStream('stream.bin', static function () use (&$i, $blocks): ?string {
+            return $blocks[$i++] ?? null;
+        })->await();
+        self::assertGreaterThan(2 * ObjectStoreBucket::MAX_UPLOAD_WINDOW, $streamed->chunks);
+        $streamedData = $store->get('stream.bin')->await();
+        self::assertNotNull($streamedData);
+        self::assertSame($payload, $streamedData->data);
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies putStream() uploads from a producer callback (memory-bounded), re-chunking blocks of
      * varying size, and round-trips intact (exact bytes + internal digest verification on download).
      */

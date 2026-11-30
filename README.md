@@ -1296,6 +1296,40 @@ $store->deleteBucket()->await();
 $client->disconnect()->await();
 ```
 
+#### Upload window
+
+`put()` and `putStream()` publish an object's chunks in windows: up to the bucket handle's upload window of chunks
+are published, then all their acknowledgements are awaited before the next ones are published. The window is 16
+chunks by default (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`). Set it per handle, from 1 to 64
+(`ObjectStoreBucket::MAX_UPLOAD_WINDOW`), with the second argument of `objectStore()`, for example
+`objectStore('assets', 64)`, or with the `uploadWindow` argument of the `ObjectStoreBucket` constructor. Any other
+value is refused with a `JetStreamException` before anything is sent. A handle is cheap, so a caller who wants a
+deep window for one large upload can take a second handle for it.
+
+A deeper window pays when the round trip to the server is long: with 16 chunks in flight, the wait for each window's
+acknowledgements, not the server, sets the speed. On servers before 2.14, which have no fast-ingest upload, it is
+the only way to speed an upload up. On loopback the gain is small (see the table).
+
+The cost is memory: each chunk in flight takes about 4.5 times the chunk size of PHP memory, about 0.56 MiB with the
+default 128 KiB chunk. For `put()` this comes on top of the object itself, which `put()` holds whole.
+
+| | window 16 (default) | window 64 |
+| --- | --- | --- |
+| `putStream()` 64 MiB, loopback | 0.194 s | 0.161 s |
+| `putStream()` 64 MiB, +2 ms round trip | 0.279 s | 0.171 s |
+| `putStream()` 64 MiB, +20 ms round trip | 0.950 s | 0.348 s |
+| `putStream()` 8 MiB, +20 ms round trip | 0.141 s | 0.072 s |
+| `put()` 64 MiB, +20 ms round trip | 0.945 s | 0.361 s |
+| `put()` 8 MiB, +20 ms round trip | 0.134 s | 0.066 s |
+| PHP memory peak above the upload's start | +9.0 MiB (`put()` and `putStream()`) | +36.1 MiB (`put()`), +36.2 MiB (`putStream()`) |
+| whole process peak, `put()` of a 64 MiB object | 78.2 MiB | 105.3 MiB |
+
+Measured on one machine over loopback, with a delay proxy for the longer round trips, against nats-server 2.14.10 on
+PHP 8.5 with 128 KiB chunks; the timings are medians of 3 runs. Every 64 MiB upload completed under the default
+`memory_limit` of 128M, at windows 16, 32, 48 and 64. Not measured: a real network, TLS, a replicated stream, CPU.
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testASetUploadWindowStopsPublishingChunksWhenItsFlushFails`, `testObjectStoreHandsItsUploadWindowToTheHandle`, `testTheConstructorRefusesAnUploadWindowOutOfRange`, `testObjectStoreRefusesAnUploadWindowOutOfRange`, `testAnUploadWindowAtEitherEndOfTheRangeIsAccepted`, `testTheOrderCheckSpansWindowsAtWindowOne`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip`)._
+
 ### Services Framework
 
 > 📄 **Runnable example:** [`examples/services-framework.php`](examples/services-framework.php)
