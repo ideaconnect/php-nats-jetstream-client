@@ -18,6 +18,67 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.40.2] - 2026-11-30
+
+### Upgrade notes
+
+- A stalled `FastPublisher::add()` whose reconnect takes longer than the ack timeout now ends with a
+  `TimeoutException` at the ack timeout and closes the batch (#322). From 2.39.0 to 2.40.1 the call threw the server's
+  fatal `-ERR` (or the connection's error) at the end of one wait, a third of the ack timeout, and left the batch open
+  with the call's message in it. A stalled `add()` whose client reconnects within the ack timeout now returns once the
+  ack arrives instead of throwing, and a nonfatal `-ERR` read in a stall goes to the `errorListener` instead of failing
+  the call.
+
+### Fixed
+
+- `[bugfix]` A `FastPublisher::add()` that fails with the batch left open no longer has its message in the batch
+  (#322; `fastPublisher()` shipped in 2.39.0). A stalled `add()` has sent its message, which keeps its batch sequence,
+  but a read that failed in the stall (a fatal `-ERR` such as `Stale Connection`), or a ping that could not be sent
+  there (a reconnect buffer that is full or off), failed the call and left the batch open, so the message counted
+  although its `add()` threw. An appended message that could not be sent, which is not in the batch, fails the same
+  way (`ConnectionException: Connection is not open`), so a caller who sent the message again after such a failure
+  stored the stalled one twice, and one who never did lost the other. A stalled `add()`, and the wait for the PubAck
+  of a batch the server is ending, now wait on across a reconnect, as Orbit v0.4.0's `FastPublisher` does: a read
+  that fails while the client reconnects, or after it has reconnected, does not end the call; while the client is not
+  open the wait sits out the rest of each wait segment instead of reading again at once (with `waitForReconnect:
+  false` a read fails at once, and reading again at once would keep the event loop too busy for the reconnect to
+  run); a ping that cannot be sent while the client reconnects is skipped, and the next one, after the reconnect,
+  recovers an ack lost with the old connection. A nonfatal `-ERR` read in a stall goes to the error listener, as in a
+  pull consumer run. A client closed for good (reconnect off or given up, `disconnect()`) closes the batch and fails
+  the call with its error. The ack timeout still bounds the whole wait. A failed `add()` now leaves the batch open
+  only when its message could not be sent or the control inbox could not be subscribed, neither of which puts the
+  message in the batch, and, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on, when another
+  subscription's overflow or failing handler is read in the stall, with the call's message in the batch. A commit
+  whose ping cannot be sent now closes the publisher, as a failed read there does: in 2.39.0 it threw and left the
+  publisher open, contrary to the README. The README's "A call that fails", the new "A stall across a reconnect"
+  bullet and the `FastPublisher` docblocks say, for each failure, whether the call's message is in the batch.
+
+### Testing & CI
+
+- `[docs]` `FastPublisherTest` (#322): `testAFatalErrInAStallWaitsOnAcrossTheReconnectForTheAck` and
+  `testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckWaitsOnAcrossTheReconnect` replace
+  `testAReadThatFailsInAStallLeavesTheBatchOpenForTheNextCall` and
+  `testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckLeavesTheWaitToTheNextCall`, which pinned the old
+  behaviour. Seven new tests run over `ReconnectingTransport`: a reconnect that outlasts one wait, `waitForReconnect:
+  false`, a reconnect that gives up, a nonfatal `-ERR`, `reconnectBufferSize: 0` with a ping skipped, a reconnect that
+  outlasts the ack timeout, and a commit whose ping cannot be sent. All nine fail on 2.39.0. Two more pin the edges:
+  a client closed for good while a stall with `waitForReconnect: false` sits out its wait closes the publisher (fails
+  on 2.39.0), and an overflow that `slowConsumerErrorsFailOperations` makes fail operations still fails a stalled
+  `add()` with its message in the open batch (as on 2.39.0).
+- `[docs]` `FastIngestIntegrationTest::testAServerBefore214StoresTheFirstMessageAsAPlainPublish` registers its second
+  stream for `tearDown()` before it creates it (#322). A default 2.10 or a non-strict 2.11 server creates that stream
+  without `allow_batched` before the reply check throws, so the test left it on the server: run against nats-server
+  2.10.29 and 2.11.17, 2.39.0's test left one stream each, and the new one none. No CI stage runs those releases.
+- `[docs]` `FastIngestIntegrationTest` decides which tests run by the API level `$JS.API.INFO` reports (4 from 2.14
+  on) instead of the deprecated `FeatureSupport::serverIsOlderThan()` (#322), as the other version-dependent live
+  tests do since 2.37.0. On 2.10.29 (no level) and 2.11.17 (level 1) the same five tests skip as before.
+
+### Documentation
+
+- `[docs]` README "Fast-ingest Batch Publish", "Older servers": a default 2.10 or a non-strict 2.11 server has
+  created the stream without `allow_batched` by the time `createStream(..., ['allow_batched' => true])` throws its
+  `UnsupportedFeatureException`; inspect it before you change or delete it (#322).
+
 ## [2.40.1] - 2026-11-30
 
 ### Fixed
