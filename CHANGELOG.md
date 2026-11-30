@@ -42,6 +42,125 @@ of the next release that names the release and the entry it corrects.
   it corrects a documented contract, `get()`'s "Returns null only when the key has no record at all". Measured
   against nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3, which answer alike.
 
+## [2.36.4] - 2026-11-30
+
+### Security
+
+- **Reconnect pool filled from the plaintext INFO (#307).** On a connection that starts TLS after the server's INFO -
+  a `tls://` URL, `tlsRequired`, `tlsContext`, or a server whose INFO requires TLS, without `tlsHandshakeFirst` -
+  versions up to 2.36.3 filled the reconnect pool from the `connect_urls` of the INFO read in plaintext before the TLS
+  handshake. Nothing authenticates that INFO: an on-path attacker who rewrites its `connect_urls` still lets the TLS
+  handshake with the real server succeed, and the client's next reconnect or lame-duck failover can then dial a host
+  the attacker named and send it the CONNECT frame with the credentials. Over TLS that takes a host whose certificate
+  verifies, which a host with a publicly trusted certificate for its own name has when the client trusts the system
+  CAs and sets no `tlsPeerName`; with a `tls://` URL and neither `tlsRequired` nor `tlsContext`, a discovered server
+  is dialled as `nats://` and the CONNECT went in plaintext to a host that did not ask for TLS. Fixed: such a
+  connection takes discovered servers only from an INFO received inside TLS, as nats.go v1.56.0 does, so a planted
+  server no longer enters the pool (how a server named inside TLS is dialled is #306's). `wss://` and
+  `tlsHandshakeFirst` connections read their INFO inside TLS and were not affected. **Upgrading is recommended for
+  anyone connecting over TLS without `tlsHandshakeFirst`.** See the Fixed entry and the upgrade note below.
+
+### Upgrade notes
+
+- With TLS after INFO (no `tlsHandshakeFirst`, not `wss://`), a client with a single configured URL connected to a
+  nats-server before 2.12 has no discovered servers after `connect()`: those servers send no INFO inside TLS right
+  after the first PONG, so the client cannot fail over to the cluster's other servers until the server sends a later
+  INFO (a cluster change, a lame-duck notice). Configure more than one URL to keep failover from the start.
+  nats-server 2.12 and later sends its server list inside TLS right after the first PONG, and `discoveredServers()`
+  lists it once that INFO is read (#307).
+
+### Fixed
+
+- `[bugfix]` With TLS after INFO, discovered servers come only from an INFO received inside TLS (#307). The connect no
+  longer seeds the reconnect pool from the INFO it read before `upgradeTls()`, and the pool keeps what an earlier INFO
+  inside TLS put there: a reconnect's plaintext INFO neither adds to it nor clears it. An INFO received inside TLS
+  ahead of the first PONG still seeds it, as before. The first INFO after a seed left out this way fills the pool
+  without a `DiscoveredServers` event, as the seed does, only on a server that sends an INFO right after the PONG
+  (nats-server 2.12 and later) - in the PONG's chunk or in a later read; on a server before 2.12, which sends no
+  such INFO, the first later INFO instead announces its list, as nats.go does. The INFOs after it announce a
+  changed list as before. Plain `nats://`,
+  `tlsHandshakeFirst` and `wss://` connections still seed from their initial INFO. A custom transport that does not
+  implement `TlsAwareTransportInterface` is taken for TLS after INFO whenever the upgrade runs.
+
+## [2.36.3] - 2026-11-30
+
+### Security
+
+- **A subject with a vertical tab, a form feed or a lone carriage return reached the wrong subscription or
+  dropped the connection (#278).** All versions before this one split every `MSG` and `HMSG` line on any
+  whitespace byte, while nats-server accepts these three bytes inside a subject or reply subject from any
+  non-pedantic publisher (the default of nats.go and the nats CLI) and delivers them to matching
+  subscriptions. A wildcard subscriber was handed `MSG feed.a\v2 1 2` as subject `feed.a`, sid 2 and reply
+  subject `1`: the message ran the handler of whichever subscription had sid 2, under a subject it never
+  subscribed to, and `respond()` answered to `1`. When the shifted token was not a number, the line failed
+  with a `ProtocolException` and the client dropped the connection and reconnected, losing what was in
+  flight. Anyone allowed to publish into a subject space that a PHP service subscribes to with a wildcard
+  could do either, by mistake or on purpose. Fixed: the arguments are split on space and tab only, as ADR-6
+  revision 2 asks. **Upgrading is recommended for anyone whose wildcard subscriptions take messages from
+  publishers they do not control.** See the Fixed entry below.
+
+### Upgrade notes
+
+- A wildcard subscription now receives a subject that holds a vertical tab, a form feed or a lone carriage
+  return whole, as it already received every other control byte. A line that used one of these bytes as a
+  separator is a protocol error now; nats-server sends none.
+- What the client publishes and subscribes to is checked as before: a subject with any whitespace byte is
+  refused. A handler that receives a reply subject holding one of these bytes therefore cannot answer it:
+  `respond()` fails with "Subject must not contain whitespace", as it does for any reply subject the client
+  refuses.
+
+### Fixed
+
+- `[bugfix]` `MSG` and `HMSG` arguments are split on runs of space and tab only (#278), as ADR-6 revision 2
+  asks of a client: "When parsing `MSG` and `HMSG`, clients should split arguments on space and tab only,
+  because a subject can contain other characters that some parsers treat as whitespace, such as form feed or
+  vertical tab." `ProtocolParser` split them on `preg_split('/\s+/')` since 1.0.0, which also takes a vertical
+  tab, a form feed, CR and LF; nats-server 2.10 to 2.15 deliver 253 of the 256 byte values inside a subject
+  token, all but space, tab and LF. Measured against those five releases with a raw non-pedantic publisher:
+  `MSG feed.a\v2 1 2` and its `HMSG` and lone-CR twins ran the handler of sid 2 with reply subject `1`, and
+  `MSG feed.a\fb 1 2`, its `HMSG` twin and a reply subject holding `\v` or `\f` failed the line, dropped the
+  connection and reconnected. Each now reaches the subscription it matches, with its subject and reply
+  subject whole. The split stays one `preg_split()` (#163), and measured no slower.
+
+### Testing & CI
+
+- `[docs]` CI's Mutation job (about 84 minutes) runs on `main` after a merge and on `workflow_dispatch`, not on pull
+  requests; `push` starts CI on `main` only, and a newer commit of a pull request cancels its older run (#308).
+  Before pushing, run Infection on your changed lines: `INFECTION_DIFF_BASE=origin/main composer infection`.
+
+### Documentation
+
+- `[docs]` 2.36.0's "Stream Message Get" README snippet and `examples/stream-message-get.php` ended their walk on
+  any 404, so a stream that does not exist (err_code 10059, "stream not found") looked like the end of the
+  subject (err_code 10037, "no message found"). Both now check `getErrCode() !== 10037` and rethrow every other
+  error, a missing stream included. `testGetNextMessageForSubjectWalksASubjectLive` gained a live assertion that a
+  stream that does not exist still fails with code 404 and err_code 10059 (#302).
+
+## [2.36.2] - 2026-11-29
+
+### Changed
+
+- Internal: `JetStreamContext::diagnoseNoResponders()`'s question wait and `watchTheConnectionUntil()`'s watch after
+  a refused question shared the same 20 ms connection look in two separate copies; they now share one helper,
+  `awaitWhileTheConnectionStays()` (#262). The watch's socket reads run one after another in a fiber of their own,
+  which the helper awaits only until the next look, the same way it already awaited the question. No public API or
+  wire-format change; behavior is unchanged.
+
+### Fixed
+
+- `[bugfix]` `StreamConfiguration::metadata()` and `ConsumerConfiguration::metadata()` (and the array-based
+  `createStream()`, `updateStream()`, the KV and Object Store bucket `create()` calls that hand their config on to
+  `createStream()`, `createConsumer()`, `createEphemeralConsumer()` and `createPushConsumer()`) sent an array
+  `metadata` as a JSON list whenever it was empty or keyed `0, 1, 2, ...`: the server's `metadata` is a
+  `map[string]string`, so nats-server 2.10 through 2.15 refused the whole stream or consumer create/update (#299).
+  `JetStreamContext` now casts a list `metadata` (empty or keyed `0, 1, ...`) to a JSON object before sending the
+  stream or consumer config to the server; a `stdClass` passed through the typed builders' `set('metadata', ...)`
+  escape hatch (e.g. symfony-nats-messenger's own workaround) is sent unchanged, and so is an array that is not a
+  list (any other key, including one starting with a NUL byte), which `json_encode()` already sends as an object.
+  The Object Store meta record (`publishMeta()`, #109) and the service discovery replies
+  (`encodeDiscoveryPayload()`) had the same gap for keys `0, 1, ...` (an empty map was already sent as an object);
+  both now send any list metadata as an object too.
+
 ## [2.36.1] - 2026-11-28
 
 ### Upgrade notes
