@@ -410,7 +410,7 @@ A reconnect whose replay of the inbox is rejected is handled the same way, and a
 
 The inbox is `<inboxPrefix>.<inbox>.*`, where `<inboxPrefix>` is `NatsOptions::inboxPrefix` (default `_INBOX`), and every inbox JetStream subscribes to starts with the same prefix (#283): `<inboxPrefix>.JS.FETCH.<id>` for `fetchBatch()` and `fetchNext()`, `<inboxPrefix>.JS.PULL.<id>.*` for `pullConsumer()->handle()`, `<inboxPrefix>.JS.DGET.<id>` for `directGetBatch()` and `directGetLastForSubjects()`, `<inboxPrefix>.JS.PUSH.<id>` for a push subscription without a `deliverSubject`, `<inboxPrefix>.JS.ORD.<id>` for an ordered consumer and the `watch()` of KeyValue and Object Store, `<inboxPrefix>.KV.KEYS.<id>` for `keys()` and `<inboxPrefix>.KV.HIST.<id>` for `history()`. The fast-ingest publisher's control inbox, `<inboxPrefix>.<batch id>.>` ([Fast-ingest Batch Publish](#fast-ingest-batch-publish)), followed the prefix already. A user who may subscribe only under its own prefix therefore needs subscribe permission on `<inboxPrefix>.>`: `permissions: { subscribe: { allow: ["acc.>"] } }` for a client with `inboxPrefix: 'acc'`. `<inboxPrefix>.*.*` is not enough: it covers the request inbox, three tokens, but not the JetStream inboxes, which have four (`acc.JS.FETCH.<id>`) or five (`acc.JS.PULL.<id>.*`), and the server refuses their subscriptions (measured for #283 on nats-server 2.12.15 and 2.15.3). Under such a grant `request()` works, `fetchBatch()`, `directGetBatch()` and `pullConsumer()->handle()` throw at once, naming the subject, `keys()` and `history()` throw once their progress timeout is over, and a `watch()` or a push subscription receives nothing, the violation reaching the error listener only. _Verified by: [JetStreamInboxPrefixTest](tests/Unit/JetStreamInboxPrefixTest.php), [InboxPrefixIntegrationTest](tests/Integration/InboxPrefixIntegrationTest.php) (the user `prefixed-user` of `build/nats/userpass.conf`, who may subscribe under `acc.>` only)._
 
-A request whose publish the server refuses for lack of permission fails at once too. The server answers a PUB to a subject the connection's user may not publish to with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open; no responder gets the request. Every request in flight to that subject then fails with a `PermissionViolationException` whose `getSubject()` names it, as soon as the `-ERR` is read, whichever fiber's read meets it, and the error listener still hears of the `-ERR`; a `requestMany()` that has collected no reply throws it too, where it returned an empty list. Before, such a request waited out its timeout and failed with a `TimeoutException`: a JetStream call made by a user who may not use that API, such as `getConsumer()` without the right to publish to `$JS.API.CONSUMER.INFO.>`, took the whole `requestTimeoutMs`, and a refused JetStream `publish()` looked like one whose acknowledgement was late and might still be stored, where it was never stored. The exception is not a `ConnectionException`: the connection stays open and requests to other subjects go on. Permissions belong to the user, so a request to the same subject is refused again until they change. A pull is refused the same way (#260): `fetchBatch()` and `fetchNext()`, which publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with an inbox of their own, fail with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, whichever fiber's read meets it, instead of ending at their expiry plus a second with the `JetStreamException` (408) of an empty pull. A pull that has received a message is not refused: the message is proof its own publish got through, and the fetch publishes no more once it holds one, so an `-ERR` for its subject, before or after that message, answered another publish, another fetch of the same consumer or a plain publish, and the pull goes on to its usual end (its batch, its expiry, a terminal status, a lost connection) rather than stopping early; the error listener still hears the `-ERR`. A pull that has received no message (a heartbeat does not count) is still refused, whichever publish the `-ERR` answers. The exception is not a `JetStreamException`, so code that reads a 408 as "nothing to fetch" does not take the refusal for one. The pull consumer is refused too (#260): once the `-ERR` refusing its pull subject is read, whichever fiber's read meets it, the run hands its handler what its pulls hold, writes no further pull, does not call `onError`, and `handle()` throws a `PermissionViolationException` naming the subject, in a finite run and an infinite one alike. A finite run used to end at its pull's expiry as if the stream were empty, `handle()` returning 0, and an infinite one, a worker's loop, pulled for ever with nothing delivered, sending a refused pull per depth slot every expiry plus a second, only the error listener hearing of each `-ERR`. Unlike a fetch, a run is refused also when its pulls have received messages, since its next pull goes to the same subject from the same connection. `directGetBatch()`, which publishes to `$JS.API.DIRECT.GET.<stream>` with an inbox of its own, fails with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, instead of stalling out its expiry plus a second and failing with the stall `JetStreamException`; so do `KeyValueBucket::getAll()` and `ObjectStoreBucket::list()`, which read through it on every server since 2.37.0 (#272) and took 6 s, as their `get()` and `info()` have failed at once since 2.30.0. Neither falls back to one Direct Get per key or object then: their fallbacks take the `UnsupportedFeatureException` of a server without batched Direct Get and the 503 of a stream without Direct Get, and the refusal is neither. A Direct Get batch that has received a reply is not refused, as a pull that has received a message is not. For a subject the account maps to another one (below), the run goes on pulling and the batch stalls, as before. The `-ERR` names the subject and not the publish, so one left unread from an earlier refused publish refuses a later request, a pull that has received no message, a pull consumer run, or a Direct Get batch that has received no reply, to the same subject too. The subject is matched as the `-ERR` gives it, so one the client cannot match to the subject it published to still waits (#259): a request then fails with a `TimeoutException` at its timeout, and a pull ends as one nothing answers: at its expiry as an empty one (408) by default, or, with an `idle_heartbeat`, with the missed-heartbeat `JetStreamException` (code 0) once two heartbeat intervals pass with nothing, before its expiry. That is so for a subject the account maps to another one: the server checks the permission on the mapped subject and names that one.
+A request whose publish the server refuses for lack of permission fails at once too. The server answers a PUB to a subject the connection's user may not publish to with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open; no responder gets the request. Every request in flight to that subject then fails with a `PermissionViolationException` whose `getSubject()` names it, as soon as the `-ERR` is read, whichever fiber's read meets it, and the error listener still hears of the `-ERR`; a `requestMany()` that has collected no reply throws it too, where it returned an empty list. One that has already collected a reply is not refused by a later `-ERR` for its subject: the reply is proof its own publish got through, so the `-ERR` answered another, and the collection goes on to its usual end (`maxResponses`, the stall interval, the total timeout, a 503, or a close) rather than stopping early; the error listener still hears the `-ERR`. A `requestMany()` that has collected nothing yet is still refused by it, as above. Before, such a request waited out its timeout and failed with a `TimeoutException`: a JetStream call made by a user who may not use that API, such as `getConsumer()` without the right to publish to `$JS.API.CONSUMER.INFO.>`, took the whole `requestTimeoutMs`, and a refused JetStream `publish()` looked like one whose acknowledgement was late and might still be stored, where it was never stored. The exception is not a `ConnectionException`: the connection stays open and requests to other subjects go on. Permissions belong to the user, so a request to the same subject is refused again until they change. A pull is refused the same way (#260): `fetchBatch()` and `fetchNext()`, which publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with an inbox of their own, fail with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, whichever fiber's read meets it, instead of ending at their expiry plus a second with the `JetStreamException` (408) of an empty pull. A pull that has received a message is not refused: the message is proof its own publish got through, and the fetch publishes no more once it holds one, so an `-ERR` for its subject, before or after that message, answered another publish, another fetch of the same consumer or a plain publish, and the pull goes on to its usual end (its batch, its expiry, a terminal status, a lost connection) rather than stopping early; the error listener still hears the `-ERR`. A pull that has received no message (a heartbeat does not count) is still refused, whichever publish the `-ERR` answers. The exception is not a `JetStreamException`, so code that reads a 408 as "nothing to fetch" does not take the refusal for one. The pull consumer is refused too (#260): once the `-ERR` refusing its pull subject is read, whichever fiber's read meets it, the run hands its handler what its pulls hold, writes no further pull, does not call `onError`, and `handle()` throws a `PermissionViolationException` naming the subject, in a finite run and an infinite one alike. A finite run used to end at its pull's expiry as if the stream were empty, `handle()` returning 0, and an infinite one, a worker's loop, pulled for ever with nothing delivered, sending a refused pull per depth slot every expiry plus a second, only the error listener hearing of each `-ERR`. Unlike a fetch, a run is refused also when its pulls have received messages, since its next pull goes to the same subject from the same connection. `directGetBatch()`, which publishes to `$JS.API.DIRECT.GET.<stream>` with an inbox of its own, fails with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, instead of stalling out its expiry plus a second and failing with the stall `JetStreamException`; so do `KeyValueBucket::getAll()` and `ObjectStoreBucket::list()`, which read through it on every server since 2.37.0 (#272) and took 6 s, as their `get()` and `info()` have failed at once since 2.30.0. Neither falls back to one Direct Get per key or object then: their fallbacks take the `UnsupportedFeatureException` of a server without batched Direct Get and the 503 of a stream without Direct Get, and the refusal is neither. A Direct Get batch that has received a reply is not refused, as a pull that has received a message is not. For a subject the account maps to another one (below), the run goes on pulling and the batch stalls, as before. The `-ERR` names the subject and not the publish, so one left unread from an earlier refused publish refuses a later request, a pull that has received no message, a pull consumer run, or a Direct Get batch that has received no reply, to the same subject too. The subject is matched as the `-ERR` gives it, so one the client cannot match to the subject it published to still waits (#259): a request then fails with a `TimeoutException` at its timeout, and a pull ends as one nothing answers: at its expiry as an empty one (408) by default, or, with an `idle_heartbeat`, with the missed-heartbeat `JetStreamException` (code 0) once two heartbeat intervals pass with nothing, before its expiry. That is so for a subject the account maps to another one: the server checks the permission on the mapped subject and names that one.
 
 The request that subscribes the inbox does so within its own budget - its timeout and its caller's cancellation - like the rest of the request: a SUB held up by backpressure on the socket, or the reconnect its failed write starts, no longer keeps it waiting past either (#194, #213). Requests that join its set-up wait within their own budgets too, and when the request that writes the SUB stops waiting for it, its SUB, if already out, is followed by an UNSUB, and a request that joined it subscribes the inbox itself rather than fail with the other request's timeout; a rejection or a closed connection still fails them all. _Verified by: [MuxInboxRejectionTest](tests/Unit/MuxInboxRejectionTest.php), [MuxReleaseAcrossReconnectTest](tests/Unit/MuxReleaseAcrossReconnectTest.php), [MuxInboxSetUpBudgetTest](tests/Unit/MuxInboxSetUpBudgetTest.php), [MuxInboxDropWakeupTest](tests/Unit/MuxInboxDropWakeupTest.php), [NatsConnectionTest::testRequestSurfacesMuxInboxPermissionRejection](tests/Unit/NatsConnectionTest.php)._
 
@@ -1149,6 +1149,10 @@ $client->disconnect()->await();
 
 _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testInfoFallbackFailsWhenTheStoreDoesNotExist`, `testGetFailsWhenTheStoreDoesNotExist`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail`)._
 
+A `TimeoutException` or a `ConnectionException` from `put()` or `putStream()` means that the outcome is unknown: the server may have stored the object's meta record, or not. `info()` says which revision the name holds, and chunks that no meta names may be left behind, the new upload's when the meta was not stored, the previous revision's when it was. The upload purges its own chunks only when the meta certainly was not stored: the server refused it (an error answer, a no-responders 503, a permission refusal) or it could not be encoded. Up to 2.40.0 a timeout or a lost connection purged them too, and a meta the server had stored then named chunks that no longer existed, so `get()` of the name failed (#325). Overwrites and `delete()` purge the previous revision's chunks as a best effort: a purge or a lookup of the previous revision that fails, times out or loses its connection no longer fails a write that was stored, and the lookup has its answer before the new meta is written, so `delete()` and an overwrite with an empty object purge those chunks too (they used to read the new record and leave them).
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testAnUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testAnUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks`, `testAPutWhosePurgeOfThePreviousRevisionGetsNoAnswerReturnsTheObject`, `testAPutWhoseLookupGetsNoAnswerReturnsTheObjectAndPurgesNothing`, `testThePreviousRevisionIsReadBeforeTheNewMetaIsWritten`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreDeleteAndEmptyOverwritePurgeThePreviousChunks`)._
+
 Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID).
 
 `addLink()` refuses a name that any non-link record already holds, including the tombstone of a
@@ -1295,6 +1299,40 @@ echo $info->size . ' bytes in ' . $info->chunks . ' chunks' . PHP_EOL;
 $store->deleteBucket()->await();
 $client->disconnect()->await();
 ```
+
+#### Upload window
+
+`put()` and `putStream()` publish an object's chunks in windows: up to the bucket handle's upload window of chunks
+are published, then all their acknowledgements are awaited before the next ones are published. The window is 16
+chunks by default (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`). Set it per handle, from 1 to 64
+(`ObjectStoreBucket::MAX_UPLOAD_WINDOW`), with the second argument of `objectStore()`, for example
+`objectStore('assets', 64)`, or with the `uploadWindow` argument of the `ObjectStoreBucket` constructor. Any other
+value is refused with a `JetStreamException` before anything is sent. A handle is cheap, so a caller who wants a
+deep window for one large upload can take a second handle for it.
+
+A deeper window pays when the round trip to the server is long: with 16 chunks in flight, the wait for each window's
+acknowledgements, not the server, sets the speed. On servers before 2.14, which have no fast-ingest upload, it is
+the only way to speed an upload up. On loopback the gain is small (see the table).
+
+The cost is memory: each chunk in flight takes about 4.5 times the chunk size of PHP memory, about 0.56 MiB with the
+default 128 KiB chunk. For `put()` this comes on top of the object itself, which `put()` holds whole.
+
+| | window 16 (default) | window 64 |
+| --- | --- | --- |
+| `putStream()` 64 MiB, loopback | 0.194 s | 0.161 s |
+| `putStream()` 64 MiB, +2 ms round trip | 0.279 s | 0.171 s |
+| `putStream()` 64 MiB, +20 ms round trip | 0.950 s | 0.348 s |
+| `putStream()` 8 MiB, +20 ms round trip | 0.141 s | 0.072 s |
+| `put()` 64 MiB, +20 ms round trip | 0.945 s | 0.361 s |
+| `put()` 8 MiB, +20 ms round trip | 0.134 s | 0.066 s |
+| PHP memory peak above the upload's start | +9.0 MiB (`put()` and `putStream()`) | +36.1 MiB (`put()`), +36.2 MiB (`putStream()`) |
+| whole process peak, `put()` of a 64 MiB object | 78.2 MiB | 105.3 MiB |
+
+Measured on one machine over loopback, with a delay proxy for the longer round trips, against nats-server 2.14.10 on
+PHP 8.5 with 128 KiB chunks; the timings are medians of 3 runs. Every 64 MiB upload completed under the default
+`memory_limit` of 128M, at windows 16, 32, 48 and 64. Not measured: a real network, TLS, a replicated stream, CPU.
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testASetUploadWindowStopsPublishingChunksWhenItsFlushFails`, `testObjectStoreHandsItsUploadWindowToTheHandle`, `testTheConstructorRefusesAnUploadWindowOutOfRange`, `testObjectStoreRefusesAnUploadWindowOutOfRange`, `testAnUploadWindowAtEitherEndOfTheRangeIsAccepted`, `testTheOrderCheckSpansWindowsAtWindowOne`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip`)._
 
 ### Services Framework
 
@@ -1655,7 +1693,7 @@ $client->disconnect()->await();
 consumer configuration into the created instance, for example a deliver policy; a recreate before the
 first delivery re-applies that same initial policy, so a `new` or `last_per_subject` consumer never
 replays the whole stream. `onConsumerCreated` is invoked once with the INITIAL instance's
-`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (via the raw payload)
+`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (with `numPending()`)
 to tell that it started with nothing pending:
 
 ```php
@@ -1666,7 +1704,7 @@ $sid = $js->subscribeOrderedConsumer(
 	idleHeartbeatNs: 5_000_000_000,
 	consumerOverrides: ['deliver_policy' => 'last_per_subject'],
 	onConsumerCreated: static function (ConsumerInfo $info): void {
-		echo 'initial instance ' . $info->name . ', pending: ' . ($info->raw['num_pending'] ?? 0) . PHP_EOL;
+		echo 'initial instance ' . $info->name . ', pending: ' . $info->numPending() . PHP_EOL;
 	},
 )->await();
 ```
@@ -2196,15 +2234,24 @@ outstanding (1 to 3, default 2), pinging the batch every third of the ack timeou
 in headers: the batch's state is in each message's reply subject, `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`, on a control
 inbox of the batch's own (`<inboxPrefix>.<batch id>.>`), which is released when the batch ends.
 
-The gap mode decides what a lost message or a failed per-message check (`Nats-Expected-*` headers) does:
+The gap mode decides what a lost message or a refused one does. The server refuses a message that fails its own
+check (`Nats-Expected-*` headers), and one that fails a check it makes before the message reaches the batch: a sealed
+stream, a server or account limit, a message over the stream's `max_msg_size`, or batch publishing disabled on the
+stream.
 
-- `fail` (the default): it ends the batch. Every message up to the end was stored, in order. The next call throws a
-  `FastBatchException` whose `pubAck` is the PubAck the server ended the batch with (`batchCount`: the last batch
-  sequence stored) and whose previous exception is the gap or error notice; every later call throws the same way
-  without sending anything.
+- `fail` (the default): it ends the batch. Every message up to the end was stored, in order. The call that reads the
+  end waits for the PubAck the server ends the batch with: it comes with the next message or the commit, or else with
+  the call's first ping, a third of the ack timeout later. That call throws a `FastBatchException` whose `pubAck` is
+  that PubAck (`batchCount`: the last batch sequence stored) and whose previous exception is the gap or error notice
+  (with the refused message's `batchSequence` and `getErrCode()`, for instance 10054 for a message over
+  `max_msg_size`); every later call throws the same way without sending anything.
 - `ok` (`continueOnGap: true`): the batch goes on, and `onError` receives each gap and each refused message as a
   `FastBatchException` (`batchSequence`, `getErrCode()`, for instance 10071 for a wrong last sequence). Some messages
   may be missing.
+
+Two errors end the batch in both modes, because the server has dropped it: 10208 (`batch publish ID unknown`) and
+10185 (a `Nats-Required-Api-Level` the server does not meet). The call that reads one throws a `JetStreamException`
+with that `err_code`, and so does a call whose first message, commit, `close()` or ping is answered with an error.
 
 In both modes `onError` also receives the notices that never end a batch: a 503 status answering an appended message
 (no stream captures its subject, so that message is lost; in gap mode `fail` the gap at the next message then ends the
@@ -2224,12 +2271,21 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
   closes.
 - **A call that fails.** It closes the publisher (every later call then fails without sending anything) when the
   first message or the commit could not be sent, when the connection failed while the first `add()` or the commit
-  waited for the server (a fatal `-ERR`, a connection lost for good: the reply may have been lost with it), when the
-  server rejected the control inbox, and on an ack timeout. It leaves the batch open when an appended message could not
-  be sent (an over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no
-  gap), when the connection failed while a stalled `add()` waited (once the client has reconnected, the next call goes
-  on with the batch), and when the control inbox could not be subscribed for another reason (nothing was sent; the next
-  `add()` or `commit()` subscribes again).
+  waited for the server (a fatal `-ERR`, a lost connection, a ping of the commit that could not be sent: the reply may
+  have been lost with it), when the client closed for good (reconnect off or given up, `disconnect()`) while a stalled
+  `add()` waited, when the server rejected the control inbox, and on an ack timeout. It leaves the batch open in two
+  cases, and in neither is the call's message in the batch: an appended message that could not be sent (an
+  over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no gap), and a
+  control inbox that could not be subscribed for another reason (nothing was sent; the next `add()` or `commit()`
+  subscribes again). One exception, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on:
+  another subscription's overflow or failing handler, read in a stall, fails that `add()` with its own error and
+  leaves the batch open with the call's message in it.
+- **A stall across a reconnect.** A stalled `add()` has sent its message, which keeps its batch sequence, so it waits
+  across a reconnect, as Orbit's does: a fatal `-ERR` or a lost connection does not end it. While the client
+  reconnects it skips the pings it cannot send (a reconnect buffer that is full or off), and once the client is back a
+  ping recovers the ack the old connection lost. A nonfatal `-ERR` (a permissions violation) goes to the client's
+  `errorListener`. The ack timeout still bounds the whole wait: a reconnect that takes longer ends the `add()` with a
+  `TimeoutException` and closes the batch.
 - **Idle batches.** The server abandons a batch that has had no message for 10 seconds, without a word; what it
   stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
   unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
@@ -2238,13 +2294,14 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
 - **Errors at the start.** A stream without `allow_batched` refuses the batch with 10205; a subject no stream captures
   gets the `JetStreamException` (503) of a JetStream publish without responders. Nothing more is sent.
 - **Older servers.** `createStream(..., ['allow_batched' => true])` fails with an `UnsupportedFeatureException` on a
-  server older than 2.14, like every version-gated field (see [NATS Server Version
+  server older than 2.14, like every version-gated field, and a default 2.10 or a non-strict 2.11 server has created
+  the stream without the field by then: inspect it before you change or delete it (see [NATS Server Version
   Requirements](#nats-server-version-requirements)). A 2.10 to 2.12 server stores a fast-ingest message as a plain
   publish: the first `add()` (or a `commit()` without one) then throws an `UnsupportedFeatureException` (feature
   `allow_batched`, 2.14) naming the stream and sequence the message was stored at, and sends nothing more. The
   publisher never checks the INFO version.
-- **Not covered.** Keep-alive pings while the application is idle, and recovery across a reconnect beyond what the
-  gap mode gives.
+- **Not covered.** Keep-alive pings while the application is idle, and recovering a batch the server ended while the
+  client was away (beyond what the gap mode gives).
 
 ```php
 <?php

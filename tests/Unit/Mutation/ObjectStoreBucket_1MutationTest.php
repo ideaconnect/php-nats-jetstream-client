@@ -494,8 +494,8 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
     }
 
     /**
-     * put() pipeline window (line 229): with exactly UPLOAD_PIPELINE_DEPTH (16) chunks no chunk is
-     * dropped; chunks/size/digest stay correct. NOTE: the @229 GreaterThanOrEqualTo mutants are
+     * put() pipeline window (the in-loop flush of put()): with exactly DEFAULT_UPLOAD_WINDOW (16) chunks no
+     * chunk is dropped; chunks/size/digest stay correct. NOTE: that flush's GreaterThanOrEqualTo mutants are
      * EQUIVALENT under a fake transport - the in-loop flush only changes await/batch timing; the
      * trailing flush guarantees every chunk is published regardless, so results are identical.
      */
@@ -513,8 +513,8 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
         $data = str_repeat('x', 16);
         $stored = $store->put('many.bin', $data)->await();
 
-        // Pins that all 16 chunks publish with the full-payload size and digest (boundary mutants @229
-        // are equivalent here - see the method docblock).
+        // Pins that all 16 chunks publish with the full-payload size and digest (the flush's boundary
+        // mutants are equivalent here - see the method docblock).
         self::assertSame(16, $stored->size);
         self::assertSame(16, $stored->chunks);
         self::assertSame($this->digestOf($data), $stored->digest);
@@ -522,9 +522,9 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
     }
 
     /**
-     * putStream() pipeline window (line 301): same depth-boundary contract via the streaming path.
-     * NOTE: the @301 GreaterThanOrEqualTo mutants are EQUIVALENT under a fake transport for the same
-     * reason as @229 - the trailing flush still publishes every chunk; only await timing changes.
+     * putStream() pipeline window (the in-loop flush of putStream()): same depth-boundary contract via the
+     * streaming path. NOTE: that flush's GreaterThanOrEqualTo mutants are EQUIVALENT under a fake transport
+     * for the same reason as put()'s - the trailing flush still publishes every chunk; only await timing changes.
      */
     public function testPutStreamPipelineFlushesAtDepthBoundary(): void
     {
@@ -543,7 +543,7 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
             return $blocks[$i++] ?? null;
         })->await();
 
-        // Pins full-payload chunks/size/digest (boundary mutants @301 are equivalent - see docblock).
+        // Pins full-payload chunks/size/digest (the flush's boundary mutants are equivalent - see docblock).
         self::assertSame(16, $stored->size);
         self::assertSame(16, $stored->chunks);
         self::assertSame($this->digestOf($data), $stored->digest);

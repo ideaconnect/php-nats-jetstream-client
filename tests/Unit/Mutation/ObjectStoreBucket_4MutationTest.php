@@ -305,15 +305,15 @@ final class ObjectStoreBucket_4MutationTest extends TestCase
      */
     public function testPublishMetaErrorWithoutCodeDefaultsToZero(): void
     {
-        // put() of an empty object: meta publish is issued first, then the concurrent lookup.
+        // put() of an empty object: the lookup is awaited first, then the meta is published (#325).
         $publishError = '{"error":{"description":"publish rejected"}}'; // no "code"
         $transport = new FakeTransport([
             self::INFO,
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($publishError), $publishError),  // meta publish -> error
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()), // lookup -> 404
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()), // lookup -> 404
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($publishError), $publishError),  // meta publish -> error
         ]);
 
         try {
@@ -338,8 +338,8 @@ final class ObjectStoreBucket_4MutationTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($publishError), $publishError),  // meta publish -> error with code
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()), // lookup -> 404
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($publishError), $publishError),  // meta publish -> error with code
         ]);
 
         try {

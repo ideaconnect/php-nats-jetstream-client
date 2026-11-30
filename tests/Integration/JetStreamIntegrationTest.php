@@ -407,6 +407,47 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * Verifies put() and putStream() at the largest upload window (#328) round-trip intact: 64-byte
+     * chunks over more than two full windows of MAX_UPLOAD_WINDOW, each object read back byte for byte
+     * (get() also checks the digest), so the stored chunks kept their order across window boundaries.
+     */
+    public function testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'uw' . strtolower(bin2hex(random_bytes(2)));
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), $bucket, 64, ObjectStoreBucket::MAX_UPLOAD_WINDOW);
+        $store->create()->await();
+
+        // 8400 bytes in 64-byte chunks => 132 chunks, more than two windows of 64.
+        $payload = bin2hex(random_bytes(4200));
+
+        $info = $store->put('put.bin', $payload)->await();
+        self::assertGreaterThan(2 * ObjectStoreBucket::MAX_UPLOAD_WINDOW, $info->chunks);
+        $data = $store->get('put.bin')->await();
+        self::assertNotNull($data);
+        self::assertSame($payload, $data->data);
+
+        // Unaligned producer blocks, so putStream() re-chunks across window boundaries too.
+        $blocks = str_split($payload, 1000);
+        $i = 0;
+        $streamed = $store->putStream('stream.bin', static function () use (&$i, $blocks): ?string {
+            return $blocks[$i++] ?? null;
+        })->await();
+        self::assertGreaterThan(2 * ObjectStoreBucket::MAX_UPLOAD_WINDOW, $streamed->chunks);
+        $streamedData = $store->get('stream.bin')->await();
+        self::assertNotNull($streamedData);
+        self::assertSame($payload, $streamedData->data);
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies putStream() uploads from a producer callback (memory-bounded), re-chunking blocks of
      * varying size, and round-trips intact (exact bytes + internal digest verification on download).
      */
@@ -2011,6 +2052,51 @@ final class JetStreamIntegrationTest extends TestCase
 
         $store->deleteBucket()->await();
         $client->disconnect()->await();
+    }
+
+    /**
+     * delete() and an overwrite with an empty object purge the previous revision's chunks (#325). Their lookup of the
+     * previous revision used to reach the server after the new meta, read the new record (the tombstone, whose NUID
+     * is empty, or the empty object's meta) and purge nothing. An overwrite with data is the control.
+     */
+    public function testJetStreamObjectStoreDeleteAndEmptyOverwritePurgeThePreviousChunks(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'op' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), $bucket, 4096);
+        $store->create()->await();
+
+        $writes = [
+            'delete()' => static fn(): mixed => $store->delete('o')->await(),
+            'put() of an empty object' => static fn(): mixed => $store->put('o', '')->await(),
+            'put() of 4 chunks' => static fn(): mixed => $store->put('o', random_bytes(4 * 4096))->await(),
+        ];
+        foreach ($writes as $what => $write) {
+            $previous = $store->put('o', random_bytes(4 * 4096))->await();
+            self::assertSame(4, $this->storedChunks($client, $bucket, $previous->nuid), $what . ': the previous revision is stored in 4 chunks');
+
+            $write();
+
+            self::assertSame(0, $this->storedChunks($client, $bucket, $previous->nuid), $what . ' purges the previous revision\'s chunks');
+        }
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /** How many messages the Object Store's stream holds on the chunk subject of $nuid (STREAM.INFO with a subjects_filter). */
+    private function storedChunks(NatsClient $client, string $bucket, string $nuid): int
+    {
+        $subject = '$O.' . $bucket . '.C.' . $nuid;
+        $reply = $client->request('$JS.API.STREAM.INFO.OBJ_' . $bucket, json_encode(['subjects_filter' => $subject], JSON_THROW_ON_ERROR))->await();
+        /** @var array{state?: array{subjects?: array<string,int>}} $info */
+        $info = json_decode($reply->payload, true, 512, JSON_THROW_ON_ERROR);
+
+        return $info['state']['subjects'][$subject] ?? 0;
     }
 
     /**
