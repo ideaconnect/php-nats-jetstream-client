@@ -45,6 +45,21 @@ of the next release that names the release and the entry it corrects.
 
 ### Testing & CI
 
+- `[docs]` Tests and catalog entries brought in line with #265, which removed the lame-duck auto-failover (#317).
+  `NatsConnection_7MutationTest::testLameDuckDoesNotFailoverWithSingleServerPool` keeps its name - still true of
+  every pool size - but its docblock, comments and `TESTS.md` entry no longer name the gone `>= 1` mutant.
+  `recoverConnection()`'s re-entrancy guard comment now says no known path reaches it since #265, and its two
+  tests are renamed `testALameDuckInfoBehindTheReconnectPongIsAppliedAndTheRecoveryCompletes` and
+  `testALameDuckInfoDuringTheReplayPollIsAppliedAndTheRecoveryCompletes` to say what they pin now. README item 9's
+  "Verified by" adds `LateTransportReadTest` for the "connection replaced meanwhile" half, next to
+  `LameDuckChunkRemainderTest` for the close half. `OperationRecoveryCompletionTest`'s `origins()`/`trigger()`,
+  left with a single value, are gone, folded into the three tests they fed; comments elsewhere that still gave the
+  failover as a reason are dropped or reworded. New
+  `OperationReadReconnectTest::testARequestManyWhoseReadMeetsTheApplicationsOwnCloseReturnsWhatItCollected` covers
+  `requestMany()`'s "connection closed for good" exit in `requestManyInternal()` with a `disconnect()` and a
+  `drain()`, which lost its only tests with the failover's. New
+  `ServerErrorKeepingConnectionTest::testAnErrCoalescedBehindTheHandshakePongFailsConnectEvenOneThatKeepsTheConnectionOpenAtRuntime`
+  covers `dispatchFrames()`'s `$reportServerErrors` default at `connect()`.
 - `[docs]` `FastPublisherTest::testACommitOrACloseWhileAnAddRunsIsRefused` is now
   `testACommitACloseOrASettleWhileAnAddRunsIsRefused`: it also makes a `settle()` while the `add()` runs, and checks
   the refusal's new wording (#326). `testANoRespondersStatusAnsweringTheCommitNamesTheCommitsSubject` also checks the

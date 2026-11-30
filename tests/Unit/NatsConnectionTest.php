@@ -1118,7 +1118,6 @@ final class NatsConnectionTest extends TestCase
         ]);
 
         $connection = $this->own(new NatsConnection(
-            // reconnectEnabled: false isolates event emission from the lame-duck auto-failover (#47).
             new NatsOptions(reconnectEnabled: false, connectionListener: static function (ConnectionEvent $e) use (&$events): void {
                 $events[] = $e;
             }),
@@ -1128,7 +1127,7 @@ final class NatsConnectionTest extends TestCase
         $connection->connect()->await();
         $connection->processIncoming()->await();
 
-        // Discovery is applied before lame-duck (so a failover can use freshly-advertised peers).
+        // Discovery is applied before lame-duck.
         self::assertSame([
             ConnectionEvent::Connected,
             ConnectionEvent::DiscoveredServers,
@@ -5790,7 +5789,7 @@ final class NatsConnectionTest extends TestCase
         $lifecycle->disconnect()->await();
 
         // 2) An async INFO advertising a new peer + lame-duck mode -> DiscoveredServers then LameDuck
-        //    (info). reconnectEnabled: false isolates the events from auto-failover.
+        //    (info).
         $discovery = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -10301,11 +10300,11 @@ final class NatsConnectionTest extends TestCase
 
     /**
      * A lame-duck INFO coalesced behind the RECONNECT handshake PONG is dispatched during connectOnce
-     * (#157). Its lame-duck failover asks recoverConnection() to reconnect while a recovery is already
-     * running on this very fiber; awaiting the in-progress future would deadlock. The re-entrant request
-     * must be a no-op so the current recovery still completes cleanly (#157).
+     * (#157), from inside the recovery fiber. Since #265 a lame-duck notice moves nothing and asks for no
+     * reconnect, so recoverConnection()'s re-entrancy guard is no longer reached here; the notice is simply
+     * applied (discoveredServers()) and the recovery completes Open.
      */
-    public function testLameDuckCoalescedBehindReconnectPongDoesNotDeadlockRecovery(): void
+    public function testALameDuckInfoBehindTheReconnectPongIsAppliedAndTheRecoveryCompletes(): void
     {
         $handshakeInfo = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
         $transport = new FakeTransport([
@@ -10313,7 +10312,7 @@ final class NatsConnectionTest extends TestCase
             "PONG\r\n",
             FakeTransport::EOF, // drop the first connection -> recovery
             $handshakeInfo,     // reconnect handshake INFO
-            // Reconnect PONG coalesced with a lame-duck INFO advertising a peer (triggers failover).
+            // Reconnect PONG coalesced with a lame-duck INFO advertising a peer, read inside the recovery fiber.
             'PONG' . "\r\n" . 'INFO {"server_id":"S1","version":"2.12.0","max_payload":1048576,"ldm":true,"connect_urls":["10.0.0.9:4222"]}' . "\r\n",
         ]);
 
@@ -10338,12 +10337,13 @@ final class NatsConnectionTest extends TestCase
     }
 
     /**
-     * A lame-duck INFO delivered during the subscription-REPLAY poll (drainImmediateServerFrames,
-     * not coalesced with the handshake PONG) also asks recoverConnection() to reconnect from inside
-     * the recovery fiber. The same-fiber guard must make it a no-op so recovery completes instead of
-     * self-awaiting its own in-flight deferred forever (#166). Bounded so a regression fails, not hangs.
+     * A lame-duck INFO delivered during the subscription-REPLAY poll (drainImmediateServerFrames, not
+     * coalesced with the handshake PONG) is also dispatched from inside the recovery fiber. Since #265 a
+     * lame-duck notice moves nothing and asks for no reconnect, so recoverConnection()'s re-entrancy guard
+     * is no longer reached here; the notice is applied and the recovery completes Open. Bounded so a
+     * regression fails, not hangs.
      */
-    public function testLameDuckDuringReplayPollDoesNotWedgeRecovery(): void
+    public function testALameDuckInfoDuringTheReplayPollIsAppliedAndTheRecoveryCompletes(): void
     {
         $handshakeInfo = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
         $transport = new FakeTransport([
