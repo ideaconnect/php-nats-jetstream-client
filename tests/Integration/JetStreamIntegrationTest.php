@@ -15,6 +15,7 @@ use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
+use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\FeatureSupport;
 use IDCT\NATS\JetStream\JetStreamContext;
@@ -1890,6 +1891,98 @@ final class JetStreamIntegrationTest extends TestCase
 
         $store->deleteBucket()->await();
         $client->disconnect()->await();
+    }
+
+    /**
+     * A Key-Value bucket whose stream does not exist (deleted under the handle, or never created) fails get() and
+     * getRevision() with the server's 404 "stream not found" (err_code 10059) instead of reading as a missing key
+     * (#303), with Direct Get on and off, as its other reads already did. A missing key and a missing revision of a
+     * live bucket still read as null.
+     */
+    public function testJetStreamKeyValueReadsOfABucketThatDoesNotExistFail(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+
+        foreach ([[], ['allow_direct' => false]] as $options) {
+            $bucket = 'gone' . strtolower(bin2hex(random_bytes(3)));
+            $kv = $js->keyValue($bucket);
+            $kv->create($options)->await();
+            $kv->put('k', 'v')->await();
+            self::assertNull($kv->get('missing')->await());
+            self::assertNull($kv->getRevision('k', 99)->await());
+
+            $kv->deleteBucket()->await();
+
+            $this->assertStreamNotFound(static fn() => $kv->get('k')->await());
+            $this->assertStreamNotFound(static fn() => $kv->getRevision('k', 1)->await());
+            $this->assertStreamNotFound(static fn() => $js->keyValue($bucket)->get('k')->await());
+            // Already so before #303; asserted here because the README says every read fails.
+            $this->assertStreamNotFound(static fn() => $js->keyValue($bucket)->bind()->await());
+            $this->assertStreamNotFound(static fn() => $kv->getAll()->await());
+            $this->assertStreamNotFound(static fn() => $kv->keys()->await());
+            $this->assertStreamNotFound(static fn() => $kv->history('k')->await());
+            $this->assertStreamNotFound(static fn() => $kv->watch(static function (): void {})->await());
+            $this->assertStreamNotFound(static fn() => $kv->getStatus()->await());
+        }
+
+        $client->disconnect()->await();
+    }
+
+    /**
+     * An Object Store whose stream does not exist fails info(), get(), getToCallback(), updateMeta() and addLink()
+     * with the server's 404 "stream not found" (err_code 10059) instead of reading as a missing object (#303), with
+     * Direct Get on and off, as list(), watch() and getStatus() already did. A missing object of a live store still
+     * reads as null.
+     */
+    public function testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+
+        foreach ([[], ['allow_direct' => false]] as $options) {
+            $bucket = 'gone' . strtolower(bin2hex(random_bytes(3)));
+            $store = $js->objectStore($bucket);
+            $store->create($options)->await();
+            $store->put('o', 'data')->await();
+            self::assertNull($store->info('missing')->await());
+            self::assertNull($store->get('missing')->await());
+
+            $store->deleteBucket()->await();
+
+            $this->assertStreamNotFound(static fn() => $store->info('o')->await());
+            $this->assertStreamNotFound(static fn() => $store->get('o')->await());
+            $this->assertStreamNotFound(static fn() => $store->getToCallback('o', static function (string $chunk): void {})->await());
+            $this->assertStreamNotFound(static fn() => $store->updateMeta('o', 'o2')->await());
+            $this->assertStreamNotFound(static fn() => $store->addLink('l', 'o')->await());
+            $this->assertStreamNotFound(static fn() => $js->objectStore($bucket)->info('o')->await());
+            // Already so before #303; asserted here because the README says every read fails.
+            $this->assertStreamNotFound(static fn() => $store->list()->await());
+            $this->assertStreamNotFound(static fn() => $store->watch(static function (): void {})->await());
+            $this->assertStreamNotFound(static fn() => $store->getStatus()->await());
+        }
+
+        $client->disconnect()->await();
+    }
+
+    /**
+     * @param callable(): mixed $call
+     */
+    private function assertStreamNotFound(callable $call): void
+    {
+        try {
+            $call();
+            self::fail('a call on a bucket whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(ApiErrCode::STREAM_NOT_FOUND, $e->getErrCode(), $e->getMessage());
+        }
     }
 
     /**

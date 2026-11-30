@@ -469,6 +469,10 @@ final class KeyValueBucket
      * operation `DEL`/`PURGE` and a null value - inspect `$entry->operation` to tell a live value from
      * a tombstone. (`getAll()`, by contrast, omits deleted keys entirely.)
      *
+     * A bucket whose stream does not exist (never created, or deleted since this handle was made) is
+     * not a missing key: the read fails with a {@see JetStreamException} with code 404 and err_code
+     * {@see ApiErrCode::STREAM_NOT_FOUND} (#303).
+     *
      * @return Future<KeyValueEntry|null>
      */
     public function get(string $key): Future
@@ -508,7 +512,8 @@ final class KeyValueBucket
     /**
      * Loads a specific historical revision (stream sequence) of a key. Returns null when no message
      * exists at that sequence, or when the message at that sequence belongs to a different key.
-     * Mirrors nats.go / nats.java `KeyValue.GetRevision` (#33).
+     * Mirrors nats.go / nats.java `KeyValue.GetRevision` (#33). A bucket whose stream does not exist
+     * fails as {@see get()} does.
      *
      * @return Future<KeyValueEntry|null>
      */
@@ -523,7 +528,7 @@ final class KeyValueBucket
             try {
                 $message = $this->jetStream->getStreamMessage($this->streamName(), $revision)->await();
             } catch (JetStreamException $e) {
-                if ($e->getCode() === 404) {
+                if ($e->getCode() === 404 && $e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
                     return null;
                 }
 
@@ -570,7 +575,8 @@ final class KeyValueBucket
 
     /**
      * Leader STREAM.MSG.GET fallback for get() when Direct Get is unavailable (allow_direct disabled
-     * or a server without Direct Get support). Returns null when the key does not exist.
+     * or a server without Direct Get support). Returns null when the key does not exist; the 404 of
+     * a stream that does not exist (err_code 10059) is thrown.
      */
     private function getViaStreamMessage(string $key): ?KeyValueEntry
     {
@@ -579,7 +585,7 @@ final class KeyValueBucket
         $data = $this->decodeReply(JetStreamRequest::plain($this->client, $subject, $payload)->payload);
 
         $error = is_array($data['error'] ?? null) ? $data['error'] : null;
-        if ($error !== null && (int) ($error['code'] ?? 0) === 404) {
+        if ($error !== null && (int) ($error['code'] ?? 0) === 404 && ApiErrCode::fromEnvelope($error) !== ApiErrCode::STREAM_NOT_FOUND) {
             return null;
         }
         $this->throwIfApiError($data);

@@ -956,9 +956,13 @@ A JetStream publish() with a `msgId` whose connection is lost after its frame we
 - `testGetRevisionThrowsOnNonPositiveRevision` - getRevision() with revision 0 throws JetStreamException "Revision must be greater than zero".
 - `testGetRevisionReturnsNullOnNotFound` - getRevision() returns null when STREAM.MSG.GET replies with a 404 error.
 - `testGetRevisionPropagatesNon404Error` - getRevision() re-throws a non-404 STREAM.MSG.GET error ("internal server error").
+- `testGetRevisionFailsWhenTheBucketDoesNotExist` - getRevision() re-throws STREAM.MSG.GET's 404 "stream not found" (err_code 10059) with its code and err_code instead of returning null (#303).
+- `testGetRevisionReturnsNullOnNoMessageFound` - getRevision() returns null for STREAM.MSG.GET's 404 "no message found" (err_code 10037), a real server's reply for an empty sequence.
 - `testGetFallbackReturnsNullOnStreamMessage404` - the STREAM.MSG.GET fallback (after a 503 Direct Get) returns null when the API replies with a 404 error.
 - `testGetFallbackReportsNoRespondersAsAJetStreamException` - The STREAM.MSG.GET fallback (after a 503 Direct Get) that nothing answers fails with JetStreamException(503) naming `$JS.API.STREAM.MSG.GET.KV_cfg`, not with the bare NatsException it let through before (#161).
 - `testGetFallbackPropagatesNon404StreamMessageError` - the STREAM.MSG.GET fallback propagates a non-404 API error ("service unavailable").
+- `testGetFallbackFailsWhenTheBucketDoesNotExist` - the STREAM.MSG.GET fallback (after a 503 Direct Get) re-throws the 404 "stream not found" (err_code 10059) with its code and err_code instead of returning null (#303).
+- `testGetFallbackReturnsNullOnNoMessageFound` - the STREAM.MSG.GET fallback returns null for the 404 "no message found" (err_code 10037), a real server's reply for a missing key.
 - `testGetFallbackReturnsNullWhenMessageFieldMissing` - the STREAM.MSG.GET fallback returns null when the reply JSON has no 'message' field.
 - `testGetFallbackDecodesEncodedHeaders` - the STREAM.MSG.GET fallback decodes base64 'hdrs' and resolves a KV-Operation:DEL header to operation DEL with a null value at revision 11.
 - `testGetFallbackThrowsOnMalformedBase64Data` - the STREAM.MSG.GET fallback throws JetStreamException "Malformed KV payload for key theme" when message.data is invalid base64.
@@ -2464,6 +2468,10 @@ The `UNSUB` a dropped shared reply inbox (mux) owes belongs to the connection it
 - `testInfoRethrowsNonNotFoundNonUnavailableError` - info() rethrows a non-404/non-503 (500 'Downstream Error') Direct Get error.
 - `testInfoReturnsNullWhenPayloadIsNotJson` - info() returns null when the Direct Get reply body is not valid JSON.
 - `testInfoFallbackRethrowsNon404Error` - info() 503-fallback to STREAM.MSG.GET rethrows a non-404 (500 'stream error') error.
+- `testInfoFallbackFailsWhenTheStoreDoesNotExist` - info() 503-fallback to STREAM.MSG.GET rethrows the 404 "stream not found" (err_code 10059) with its code and err_code instead of returning null (#303).
+- `testInfoFallbackReturnsNullOnNoMessageFound` - info() 503-fallback returns null for the 404 "no message found" (err_code 10037), a real server's reply for a missing object.
+- `testGetFailsWhenTheStoreDoesNotExist` - get() fails the same way through info()'s fallback (#303).
+- `testGetReturnsNullOnNoMessageFound` - get() returns null for the 404 "no message found" through info()'s fallback.
 - `testInfoFallbackReturnsNullWhenMessageDataIsEmpty` - info() 503-fallback returns null when the STREAM.MSG.GET message has no 'data' field.
 - `testUpdateMetaThrowsWhenObjectIsDeleted` - updateMeta() throws "Object not found: gone.txt" when the source object is a deleted tombstone.
 - `testUpdateMetaThrowsWhenObjectNotFound` - updateMeta() throws "Object not found: missing.txt" when info() returns 404/null.
@@ -3764,6 +3772,8 @@ JetStream through a leaf node (#273), over the `nats-hub` (JetStream with `jetst
 - `testJetStreamKeyValueKeysExcludeTombstonesAndMatchGetAll` - Behavior-preservation guard for #110: with a DEL and a PURGE tombstone present, keys()/listKeys() return exactly the non-deleted names, equal to array_keys(getAll()), and getAll() returns the stored 4KB values; protocol-agnostic, so it passes on both the pre-#110 per-key Direct Get path and the headers-only enumeration + batched getAll path.
 - `testJetStreamObjectStoreListPreservedAcrossDeletedFilter` - Behavior-preservation guard for #110: with a deleted object present, list() returns the identical objects excluding the deleted one and list(includeDeleted:true) includes it; protocol-agnostic across the per-subject fan-out and batched multi_last Direct Get paths.
 - `testJetStreamObjectStoreLifecycle` - Puts an object with metadata and asserts name/not-deleted, info metadata content-type, get payload, list count/name, delete sets deleted=true, get-after-delete returns null, and info-after-delete shows the tombstone deleted=true.
+- `testJetStreamKeyValueReadsOfABucketThatDoesNotExistFail` - With Direct Get on and then off: creates a bucket, puts a key, asserts a missing key and a missing revision read as null, deletes the bucket, and asserts get(), getRevision(), a fresh handle's get() and bind(), getAll(), keys(), history(), watch() and getStatus() fail with code 404 and err_code 10059 (#303). Runs in both integration stages (2.12 and 2.14).
+- `testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail` - With Direct Get on and then off: creates a store, puts an object, asserts a missing object reads as null from info() and get(), deletes the store, and asserts info(), get(), getToCallback(), updateMeta(), addLink(), a fresh handle's info(), list(), watch() and getStatus() fail with code 404 and err_code 10059 (#303). Runs in both integration stages (2.12 and 2.14).
 - `testJetStreamObjectStoreEmptyObjectRoundTrip` - Puts a 0-byte object asserting size=0 and chunks=0, then asserts get() returns '' within a 5s bound (no chunk-pull hang).
 - `testJetStreamObjectStoreWatchDeliversUpdatesWithRevision` - Starts a watch, puts an object, pumps until seen, and asserts the delivered ObjectInfo name and a non-null revision>0.
 - `testJetStreamObjectStoreWatchReplaysExistingObjectsWithSnapshotOption` - Puts two objects before watching with ObjectStoreWatchOptions (snapshot) and asserts both pre-existing objects are replayed to the watcher.

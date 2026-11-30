@@ -3008,6 +3008,115 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * info()'s STREAM.MSG.GET fallback fails when the store's stream does not exist (#303), instead
+     * of reading the server's 404 "stream not found" (err_code 10059) as a missing object.
+     */
+    public function testInfoFallbackFailsWhenTheStoreDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->objectStore('assets')->info('doc.txt')->await();
+            self::fail('a store whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * info()'s STREAM.MSG.GET fallback still returns null for the server's other 404, "no message
+     * found" (err_code 10037), a real server's reply for a missing object.
+     */
+    public function testInfoFallbackReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $result = $client->jetStream()->objectStore('assets')->info('doc.txt')->await();
+
+        self::assertNull($result);
+    }
+
+    /**
+     * get() fails the same way through info()'s fallback (#303) when the store's stream does not
+     * exist.
+     */
+    public function testGetFailsWhenTheStoreDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->objectStore('assets')->get('doc.txt')->await();
+            self::fail('a store whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * get() returns null for the 404 "no message found" through info()'s fallback.
+     */
+    public function testGetReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $result = $client->jetStream()->objectStore('assets')->get('doc.txt')->await();
+
+        self::assertNull($result);
+    }
+
+    /**
      * fetchInfo returns null when decodeMetadataFromApiMessage returns null (empty data field).
      * Triggered via info() 503 fallback -> fetchInfo(name, false); response has no 'data' key.
      */
