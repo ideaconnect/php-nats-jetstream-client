@@ -23,7 +23,7 @@ of the next release that names the release and the entry it corrects.
 ### Upgrade notes
 
 - A stalled `FastPublisher::add()` whose reconnect takes longer than the ack timeout now ends with a
-  `TimeoutException` at the ack timeout and closes the batch (#322). In 2.39.0 and 2.39.1 the call threw the server's
+  `TimeoutException` at the ack timeout and closes the batch (#322). From 2.39.0 to 2.40.1 the call threw the server's
   fatal `-ERR` (or the connection's error) at the end of one wait, a third of the ack timeout, and left the batch open
   with the call's message in it. A stalled `add()` whose client reconnects within the ack timeout now returns once the
   ack arrives instead of throwing, and a nonfatal `-ERR` read in a stall goes to the `errorListener` instead of failing
