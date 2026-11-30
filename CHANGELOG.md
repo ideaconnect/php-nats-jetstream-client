@@ -18,6 +18,47 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Added
+
+- `[feature]` `FastPublisher::settle()` ends a fast-ingest batch and returns the server's word on it as the new
+  `FastBatchEnd` (`pubAck`, `failure`, `nothingSent()`), also after a call that closed the publisher without that word:
+  an ack timeout, or a read that failed while the first `add()` or the commit waited (#326). It is the one call that
+  works on a closed publisher. An end the publisher knows already (the commit's PubAck, or the error or the PubAck a
+  failed call threw) is returned without sending anything; a publisher that never sent a message returns
+  `nothingSent()` and sends nothing, not even a SUB. Otherwise `settle()` subscribes the control inbox again when it
+  was released, sends an EOB commit at the next batch sequence to the subject of the batch's first message, and waits
+  up to the ack timeout, without pings, for the reply that ends the batch: a flow ack, a gap or a refused message does
+  not end that wait, in either gap mode. `failure` is null when the PubAck counts every message sent (the batch
+  sequence of the commit it answers, or of the EOB commit it answers minus one), and otherwise the exception `add()` and
+  `commit()` throw for that end. Only a missing answer throws: a `TimeoutException` after the ack timeout, the
+  subscribe's `ConnectionException` on a client that is not connected, or the error of a read that failed while it
+  waited; the inbox is released, and `settle()` may be called again, with a new EOB commit at the next batch sequence.
+  When it returns, the server has handled every message the publisher sent and the publisher sends nothing more, so a
+  caller can clean up what the batch stored without waiting out the server's idle abandonment. It does not promise
+  that the server's batch has ended: a check the server makes before a message reaches the batch can answer the EOB
+  commit with an error and leave the batch open until the server abandons it. A `settle()` made while another call
+  runs is refused like the others, and the refusal now reads "another add(), commit(), close() or settle() is still
+  running".
+
+### Documentation
+
+- `[docs]` `FastBatchException`'s class docblock names the checks the server makes before a message reaches the batch
+  (a sealed stream, a server or account limit, a message over the stream's `max_msg_size`, batch publishing disabled on
+  the stream) among the refusals that end a batch in gap mode `fail`, as they do since 2.40.3 (#326).
+- `[docs]` README "Fast-ingest Batch Publish" and the `FastPublisher` docblock: the 10 seconds after which the server
+  abandons an idle batch are the default of its `jetstream { limits { batch { timeout } } }` setting, and the 1,000
+  batches per stream and 50,000 per server the defaults of `max_inflight_per_stream` and `max_inflight_total` in the
+  same block, with links to nats-server's source (#326).
+
+### Testing & CI
+
+- `[docs]` `FastPublisherTest::testACommitOrACloseWhileAnAddRunsIsRefused` is now
+  `testACommitACloseOrASettleWhileAnAddRunsIsRefused`: it also makes a `settle()` while the `add()` runs, and checks
+  the refusal's new wording (#326). `testANoRespondersStatusAnsweringTheCommitNamesTheCommitsSubject` also checks the
+  message of the exception's previous, whose line #326 touched.
+
 ## [2.40.4] - 2026-11-30
 
 ### Fixed

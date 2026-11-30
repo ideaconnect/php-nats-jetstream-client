@@ -20,6 +20,7 @@ use IDCT\NATS\Exception\NatsException;
 use IDCT\NATS\Exception\SubscriptionLimitException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
+use IDCT\NATS\JetStream\Models\FastBatchEnd;
 use IDCT\NATS\JetStream\Models\FastPubAck;
 use IDCT\NATS\JetStream\Models\PubAck;
 
@@ -64,9 +65,21 @@ use function Amp\delay;
  * it, a ping that cannot be sent while the client reconnects is skipped, and a ping after the reconnect recovers an ack
  * lost with the old connection. A nonfatal -ERR goes to the client's error listener. The ack timeout bounds the wait.
  *
- * Not safe for concurrent use: await each add(), commit() and close() before the next one (one fiber per
- * publisher). A call made while another is still running fails without sending anything. A batch the server has not
- * heard of for 10 seconds is abandoned; the next message, commit or ping then fails with err_code 10208.
+ * settle() ends the batch and returns the server's word on it as a {@see FastBatchEnd}, also after a call that closed
+ * the publisher without that word (an ack timeout, a read that failed while the start or the commit waited): it is
+ * the one call that works on a closed publisher. An end the publisher knows already is returned without sending
+ * anything, and so is "nothing sent" for a publisher that never sent a message. Otherwise settle() sends an EOB
+ * commit at the next batch sequence (subscribing the control inbox again when it was released) and waits up to the
+ * ack timeout for the reply that ends the batch. Only a missing answer throws. When settle() returns, the server has
+ * handled every message the publisher sent, and the publisher sends nothing more: a caller can then clean up what the
+ * batch stored, without waiting for the server to abandon the batch.
+ *
+ * Not safe for concurrent use: await each add(), commit(), close() and settle() before the next one (one fiber per
+ * publisher). A call made while another is still running fails without sending anything. The server abandons a batch
+ * it has not heard of for the time its `jetstream { limits { batch { timeout } } }` setting gives, 10 seconds by
+ * default (https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2604-L2606,
+ * https://github.com/nats-io/nats-server/blob/v2.15.3/server/opts.go#L2623-L2625); the next message, commit or ping
+ * then fails with err_code 10208.
  *
  * Usage:
  *   $fast = $js->fastPublisher();
@@ -149,6 +162,9 @@ final class FastPublisher
      */
     private ?array $endReply = null;
 
+    /** The subject $endReply came on: the reply subject of the message it answers. */
+    private ?string $endSubject = null;
+
     /** The status of a status-only reply to the start or the commit (503: nothing captures the subject). */
     private ?string $endStatus = null;
 
@@ -174,9 +190,9 @@ final class FastPublisher
      * @param int|null $ackTimeoutMs How long one call waits for the server in all, in milliseconds (> 0); null = the
      *        client's {@see \IDCT\NATS\Connection\NatsOptions::$requestTimeoutMs}.
      * @param (\Closure(FastBatchException): void)|null $onError Receives the notices that do not end the batch, in the
-     *        fiber of the next add(), commit() or close(): in gap mode `ok` each gap and each refused message, and in
-     *        both modes a 503 answering an appended message, a control reply that is not JSON and one of an unknown
-     *        type. What it throws goes to the client's error listener.
+     *        fiber of the next add(), commit(), close() or settle(): in gap mode `ok` each gap and each refused
+     *        message, and in both modes a 503 answering an appended message, a control reply that is not JSON and one
+     *        of an unknown type. What it throws goes to the client's error listener.
      * @throws JetStreamException When a setting is out of range (nothing is sent).
      */
     public function __construct(
@@ -221,7 +237,8 @@ final class FastPublisher
 
     /**
      * Whether the batch is over: committed, closed, ended by the server, or given up after an ack timeout. Every
-     * later add(), commit() and close() fails without sending anything.
+     * later add(), commit() and close() fails without sending anything. settle() is the one call that works after a
+     * close.
      */
     public function isClosed(): bool
     {
@@ -333,6 +350,60 @@ final class FastPublisher
     }
 
     /**
+     * Ends the batch and returns the server's word on it, also after a call that closed the publisher without that
+     * word: an ack timeout, or a read that failed while the start or the commit waited. It is the one call that works
+     * on a closed publisher.
+     *
+     * - The end is known already (a PubAck, an error PubAck, a gap or a refused message followed by its PubAck, a
+     *   status answering the start or the commit): settle() returns it and sends nothing, and so does every later
+     *   settle().
+     * - No message was sent (batch sequence 0: a fresh publisher, or a first add() or a lone commit() that failed at
+     *   the control inbox's subscribe): settle() returns {@see FastBatchEnd::nothingSent()} and sends nothing, not even
+     *   a SUB.
+     * - Otherwise it subscribes the control inbox again when it was released, sends an EOB commit (operation 3, an
+     *   empty payload) to the subject of the batch's first message at the highest batch sequence sent plus one, and
+     *   waits up to the ack timeout, without pings, for a reply that ends the batch, on any reply subject of the
+     *   batch: a PubAck, an error PubAck or a status. A flow ack, a gap and a refused message do not end the wait, in
+     *   either gap mode. A first message that was never sent (over `max_payload`) gets its EOB commit at 2, which the
+     *   server answers with 10208.
+     *
+     * When settle() returns, the server has handled every message this publisher sent, and the publisher sends
+     * nothing more: it is closed, its control inbox released, and its notices delivered to onError. That does not
+     * promise that the server's batch has ended: a check the server makes before a message reaches the batch (a
+     * sealed stream, a server or account limit) can answer the EOB commit with an error and leave the batch open until
+     * the server abandons it (https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7915-L7949,
+     * https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L8194-L8231).
+     *
+     * Only a missing answer throws, and the inbox is released: a {@see TimeoutException} after the ack timeout, the
+     * subscribe's {@see ConnectionException} on a client that is not connected, or the error of a read that failed
+     * while settle() waited. A failed settle() may be called again: it sends a new EOB commit at the next batch
+     * sequence.
+     *
+     * @return Future<FastBatchEnd>
+     */
+    public function settle(): Future
+    {
+        return async(function (): FastBatchEnd {
+            $this->enter();
+            try {
+                if (!$this->hasEnded()) {
+                    if ($this->sequence === 0) {
+                        $this->shutDown('settle() found nothing sent');
+
+                        return new FastBatchEnd(null, null);
+                    }
+
+                    $this->sendSettlingCommit();
+                }
+
+                return $this->settledEnd();
+            } finally {
+                $this->busy = false;
+            }
+        });
+    }
+
+    /**
      * Sends the batch's first message on a control inbox of its own and waits for the server's first reply (ADR-50:
      * the client MUST wait for it before it sends anything else).
      *
@@ -405,6 +476,70 @@ final class FastPublisher
         }
 
         $this->endBatch();
+    }
+
+    /**
+     * settle()'s EOB commit, and the wait for the reply that ends the batch.
+     */
+    private function sendSettlingCommit(): void
+    {
+        if ($this->sid === null) {
+            $this->subscribeControlInbox();
+        }
+
+        $subject = (string) $this->batchSubject;
+        $this->commitSubject = $subject;
+        $sequence = ++$this->sequence;
+
+        try {
+            $this->send($subject, '', [], $sequence, self::OP_COMMIT_EOB);
+        } catch (\Throwable $e) {
+            $this->shutDown('its EOB commit could not be sent', $e);
+
+            throw $e;
+        }
+
+        // To the end only: in gap mode `fail` a gap or a refused message announces the end, and the PubAck that says
+        // how far the batch got follows it.
+        $this->waitFor(
+            fn(): bool => $this->hasEnded(),
+            false,
+            sprintf('no reply to the EOB commit at batch sequence %d within %d ms', $sequence, $this->ackTimeoutMs),
+            true,
+        );
+    }
+
+    /**
+     * The end the server gave the batch, as settle() returns it. The publisher is closed, its inbox released and its
+     * notices delivered.
+     */
+    private function settledEnd(): FastBatchEnd
+    {
+        $reply = $this->endReply;
+        $pubAck = $reply !== null && !isset($reply['error']) ? PubAck::fromArray($reply) : null;
+        $complete = $this->countOfEverythingSent();
+        $failure = $pubAck !== null && $complete !== null && $pubAck->batchCount === $complete ? null : $this->endedException();
+
+        $this->shutDown($failure === null ? 'it was committed' : 'the server ended it', $failure);
+        $this->deliverNotices();
+
+        return new FastBatchEnd($pubAck, $failure);
+    }
+
+    /**
+     * The count of a PubAck that ends the batch with every message sent: the batch sequence of the commit it answers,
+     * or of the EOB commit it answers minus one (an EOB commit stores no message). Null when the reply that ended the
+     * batch answers anything else: the server ended it before the commit.
+     */
+    private function countOfEverythingSent(): ?int
+    {
+        [$sequence, $operation] = self::sequenceAndOperation((string) $this->endSubject);
+
+        return match ($operation) {
+            (string) self::OP_COMMIT => $sequence,
+            (string) self::OP_COMMIT_EOB => $sequence - 1,
+            default => null,
+        };
     }
 
     /**
@@ -690,6 +825,7 @@ final class FastPublisher
 
         // Any other reply without a type ends the batch.
         $this->endReply = $reply;
+        $this->endSubject = $message->subject;
     }
 
     /**
@@ -804,16 +940,19 @@ final class FastPublisher
     }
 
     /**
-     * Why the batch ended without being committed, from the reply that ended it. Always a JetStreamException: the
-     * declared type is that of normalizeNoResponders(), which returns one for the no-responders message given here.
+     * Why the batch ended without being committed, from the reply that ended it.
      */
-    private function endedException(): NatsException
+    private function endedException(): JetStreamException
     {
         if ($this->endStatus !== null) {
             $subject = $this->commitSubject ?? (string) $this->batchSubject;
             if ($this->endStatus === '503') {
-                // The same failure a JetStream publish to a subject no stream captures gets (#161).
-                return JetStreamRequest::normalizeNoResponders(new NatsException('No responders for subject ' . $subject), $subject);
+                // The same failure a JetStream publish to a subject no stream captures gets (#161), a
+                // JetStreamException that normalizeNoResponders() makes of this message.
+                $noResponders = JetStreamRequest::normalizeNoResponders(new NatsException('No responders for subject ' . $subject), $subject);
+                if ($noResponders instanceof JetStreamException) {
+                    return $noResponders;
+                }
             }
 
             return new JetStreamException(
@@ -892,8 +1031,9 @@ final class FastPublisher
 
     /**
      * Closes the publisher and releases its control inbox, at once: once the batch is over the server's further
-     * replies are of no use, and dropping interest lets the server stop sending them (ADR-50). Called once: every
-     * call that closes the publisher throws or returns right after, and a later call fails in assertOpen().
+     * replies are of no use, and dropping interest lets the server stop sending them (ADR-50). Every call that closes
+     * the publisher throws or returns right after, and a later add(), commit() or close() fails in assertOpen();
+     * settle() closes it again with the server's word on the batch.
      */
     private function shutDown(string $reason, ?\Throwable $cause = null): void
     {
@@ -964,7 +1104,7 @@ final class FastPublisher
     {
         if ($this->busy) {
             throw new JetStreamException(sprintf(
-                'Fast batch %s: another add(), commit() or close() is still running; a FastPublisher is not safe for concurrent use',
+                'Fast batch %s: another add(), commit(), close() or settle() is still running; a FastPublisher is not safe for concurrent use',
                 $this->batchId,
             ));
         }

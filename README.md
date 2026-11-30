@@ -2219,7 +2219,7 @@ $client->disconnect()->await();
 
 ### Fast-ingest Batch Publish
 
-_Verified by: [FastPublisherTest](tests/Unit/FastPublisherTest.php) (the protocol against a scripted server whose replies are those of nats-server 2.14.10 and 2.15.3: `testABatchOf26AtFlow10UsesItsOwnInboxAndTheReplySubjectsOfTheProtocol`, `testNothingAfterTheFirstMessageIsWrittenBeforeTheFirstAck`, `testMessage200WaitsUntilTheAckFor100Arrives`, `testAStalledMessagePingsAtTheHighestSequenceWhichThePingDoesNotAdvance`, `testAFirstReplyThatDoesNotStartTheBatchFailsTheFirstAdd`, `testAGapInFailModeEndsTheBatchWithItsPubAck`, `testARefusedMessageInOkModeReachesOnErrorAndTheCommitCountsTheSequence`, `testCloseSendsAnEobCommitToTheBatchSubject`, `testTheInfoVersionIsNeverChecked`, and more); [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (against nats-server 2.14 in the second `composer test:e2e` stage, and `testAServerBefore214StoresTheFirstMessageAsAPlainPublish` against the 2.12 fixture in the first)._
+_Verified by: [FastPublisherTest](tests/Unit/FastPublisherTest.php) (the protocol against a scripted server whose replies are those of nats-server 2.14.10 and 2.15.3: `testABatchOf26AtFlow10UsesItsOwnInboxAndTheReplySubjectsOfTheProtocol`, `testNothingAfterTheFirstMessageIsWrittenBeforeTheFirstAck`, `testMessage200WaitsUntilTheAckFor100Arrives`, `testAStalledMessagePingsAtTheHighestSequenceWhichThePingDoesNotAdvance`, `testAFirstReplyThatDoesNotStartTheBatchFailsTheFirstAdd`, `testAGapInFailModeEndsTheBatchWithItsPubAck`, `testARefusedMessageInOkModeReachesOnErrorAndTheCommitCountsTheSequence`, `testCloseSendsAnEobCommitToTheBatchSubject`, `testTheInfoVersionIsNeverChecked`, `testSettleAfterAStallThatTimedOutSendsAnEobOnANewSubscriptionAndReturnsThePubAck`, `testARefusalAndAGapReadWhileSettleWaitsDoNotEndItsWait`, and more); [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (against nats-server 2.14 in the second `composer test:e2e` stage, `testSettleEndsAnOpenBatchAndASecondSettleReturnsTheSame` among them, and `testAServerBefore214StoresTheFirstMessageAsAPlainPublish` against the 2.12 fixture in the first)._
 
 `$js->fastPublisher()` starts a fast-ingest batch (ADR-50, NATS server 2.14+): a flow-controlled, non-atomic batch
 publisher for callers who need throughput and accept the gap mode they pick. It is opt-in: `publish()`, `batch()` and
@@ -2256,41 +2256,71 @@ with that `err_code`, and so does a call whose first message, commit, `close()` 
 In both modes `onError` also receives the notices that never end a batch: a 503 status answering an appended message
 (no stream captures its subject, so that message is lost; in gap mode `fail` the gap at the next message then ends the
 batch), a control reply that is not JSON, and one of a `type` the client does not know. `onError` runs in the fiber of
-the next `add()`, `commit()` or `close()`, also of the one that throws the end of the batch; what it throws goes to the
-client's `errorListener`. Without an `onError` the notices are dropped.
+the next `add()`, `commit()`, `close()` or `settle()`, also of the one that throws the end of the batch; what it throws
+goes to the client's `errorListener`. Without an `onError` the notices are dropped.
 
 `commit($subject, $payload)` stores a last message and returns the batch's `PubAck`: `batchId` is the batch id, and
 `batchCount` is the batch sequence of the commit, not the number of messages stored (in gap mode `ok`, a batch of four
 whose second message was refused commits with count 4 and stores 3). `close()` ends the batch without storing a
 message (an EOB commit to the subject of the first message), with `batchCount` the sequence of the last message.
 
-- **One fiber per publisher.** Await each `add()`, `commit()` and `close()` before the next one; a call made while
-  another is still running fails without sending anything.
-- **End every batch.** A publisher releases its control inbox when the batch ends: `commit()`, `close()`, a failure
-  that ends it, or an ack timeout. One left without any of them keeps its inbox subscribed until the connection
-  closes.
-- **A call that fails.** It closes the publisher (every later call then fails without sending anything) when the
-  first message or the commit could not be sent, when the connection failed while the first `add()` or the commit
-  waited for the server (a fatal `-ERR`, a lost connection, a ping of the commit that could not be sent: the reply may
-  have been lost with it), when the client closed for good (reconnect off or given up, `disconnect()`) while a stalled
-  `add()` waited, when the server rejected the control inbox, and on an ack timeout. It leaves the batch open in two
-  cases, and in neither is the call's message in the batch: an appended message that could not be sent (an
-  over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no gap), and a
-  control inbox that could not be subscribed for another reason (nothing was sent; the next `add()` or `commit()`
-  subscribes again). One exception, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on:
-  another subscription's overflow or failing handler, read in a stall, fails that `add()` with its own error and
-  leaves the batch open with the call's message in it.
+`settle()` ends the batch and returns the server's word on it as a `FastBatchEnd`, also after a call that closed the
+publisher without that word: an ack timeout, or a read that failed while the first `add()` or the commit waited. It is
+the one call that works on a closed publisher, and it tells three outcomes apart:
+
+- **The server's answer**, in `pubAck` and `failure`. `pubAck` is the PubAck the server ended the batch with, whatever
+  its count, and null when the end was an error or a status. `failure` is null when that PubAck counts every message
+  sent (the commit's batch sequence, or the EOB commit's minus one); otherwise it is the exception `add()` and
+  `commit()` throw for that end: a `FastBatchException` carrying the PubAck after a gap or a refused message, a
+  `JetStreamException` with err_code 10208 for a batch the server no longer knows.
+- **Nothing sent**, `nothingSent()`: the publisher never sent a message (a fresh one, or a first `add()` or a lone
+  `commit()` whose control inbox could not be subscribed), so there is no batch on the server.
+- **No answer**: `settle()` throws, a `TimeoutException` after the ack timeout, the subscribe's `ConnectionException` on
+  a client that is not connected, or the error of a read that failed while it waited. It may be called again.
+
+An end the publisher knows already (the commit's PubAck, the error or the PubAck a failed call threw) is returned at
+once, without sending anything. Otherwise `settle()` subscribes the control inbox again when it was released, sends an
+EOB commit at the next batch sequence and waits up to the ack timeout, without pings, for the reply that ends the
+batch; a flow ack, a gap or a refused message does not end that wait. When it returns, the server has handled every
+message the publisher sent and the publisher sends nothing more, so a caller can clean up what the batch stored
+without waiting for the server to abandon the batch. It does not promise that the server's batch has ended: a check
+the server makes before a message reaches the batch (a sealed stream, a server or account limit) can answer the EOB
+commit with an error and leave the batch open until the server abandons it.
+
+- **One fiber per publisher.** Await each `add()`, `commit()`, `close()` and `settle()` before the next one; a call
+  made while another is still running fails without sending anything.
+- **End every batch.** A publisher releases its control inbox when the batch ends: `commit()`, `close()`, `settle()`,
+  a failure that ends it, or an ack timeout. One left without any of them keeps its inbox subscribed until the
+  connection closes.
+- **A call that fails.** It closes the publisher (every later `add()`, `commit()` and `close()` then fails without
+  sending anything) when the first message or the commit could not be sent, when the connection failed while the
+  first `add()` or the commit waited for the server (a fatal `-ERR`, a lost connection, a ping of the commit that
+  could not be sent: the reply may have been lost with it), when the client closed for good (reconnect off or given
+  up, `disconnect()`) while a stalled `add()` waited, when the server rejected the control inbox, and on an ack
+  timeout. It leaves the batch open in two cases, and in neither is the call's message in the batch: an appended
+  message that could not be sent (an over-`max_payload` payload, a closed connection: its batch sequence is not used,
+  so the server sees no gap), and a control inbox that could not be subscribed for another reason (nothing was sent;
+  the next `add()` or `commit()` subscribes again). One exception, with `slowConsumerErrorsFailOperations` or
+  `handlerErrorsFailOperations` on: another subscription's overflow or failing handler, read in a stall, fails that
+  `add()` with its own error and leaves the batch open with the call's message in it. Either way, `settle()` then
+  ends the batch and says where it ended, as the example below does before it cleans up.
 - **A stall across a reconnect.** A stalled `add()` has sent its message, which keeps its batch sequence, so it waits
   across a reconnect, as Orbit's does: a fatal `-ERR` or a lost connection does not end it. While the client
   reconnects it skips the pings it cannot send (a reconnect buffer that is full or off), and once the client is back a
   ping recovers the ack the old connection lost. A nonfatal `-ERR` (a permissions violation) goes to the client's
   `errorListener`. The ack timeout still bounds the whole wait: a reconnect that takes longer ends the `add()` with a
   `TimeoutException` and closes the batch.
-- **Idle batches.** The server abandons a batch that has had no message for 10 seconds, without a word; what it
+- **Idle batches.** The server abandons a batch that has had no message for the time its
+  `jetstream { limits { batch { timeout } } }` setting gives, 10 seconds by default ([opts.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2604-L2606),
+  [v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/server/opts.go#L2623-L2625)), without a word; what it
   stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
   unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
-- **Limits.** 1,000 fast-ingest batches in flight per stream and 50,000 per server; the first message of a batch past
-  either fails with 10211. A batch has no size limit.
+- **Limits.** By default 1,000 fast-ingest batches in flight per stream and 50,000 per server: the server settings
+  `max_inflight_per_stream` and `max_inflight_total` in the same `batch {}` block ([opts.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2598-L2601), applied in [stream.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7979-L7989)). The first message of a
+  batch past either fails with 10211. A batch has no size limit.
 - **Errors at the start.** A stream without `allow_batched` refuses the batch with 10205; a subject no stream captures
   gets the `JetStreamException` (503) of a JetStream publish without responders. Nothing more is sent.
 - **Older servers.** `createStream(..., ['allow_batched' => true])` fails with an `UnsupportedFeatureException` on a
@@ -2311,6 +2341,7 @@ declare(strict_types=1);
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\FastBatchException;
+use IDCT\NATS\Exception\JetStreamException;
 
 $client = new NatsClient(new NatsOptions());
 $client->connect()->await();
@@ -2330,6 +2361,21 @@ try {
 } catch (FastBatchException $e) {
 	// Gap mode `fail`: the batch ended early; messages up to this batch sequence were stored, in order.
 	echo 'Stored up to ' . $e->pubAck?->batchCount . ': ' . $e->getMessage() . PHP_EOL;
+}
+
+// A batch that must be all or nothing: after a failure, settle() before the cleanup. Once it returns, the server
+// stores nothing more of the batch, so the purge does not race a message still on its way.
+$fast = $js->fastPublisher();
+try {
+	foreach (['part-1', 'part-2', 'part-3'] as $part) {
+		$fast->add('metrics.upload', $part)->await();
+	}
+	$fast->commit('metrics.upload', 'last')->await();
+} catch (JetStreamException $e) {
+	$end = $fast->settle()->await();   // throws only when the server does not answer; it may be called again
+	if (!$end->nothingSent()) {
+		$js->purgeStream('METRICS', ['filter' => 'metrics.upload'])->await();
+	}
 }
 
 $client->disconnect()->await();
