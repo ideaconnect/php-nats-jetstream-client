@@ -23,7 +23,7 @@ of the next release that names the release and the entry it corrects.
 ### Security
 
 - **Discovered servers dialled with the identity their `connect_urls` entry chose, and without TLS behind a
-  `tls://` URL (#306).** Versions 2.3.0 through 2.36.4 dialled a server learned from INFO `connect_urls` with
+  `tls://` URL (#306).** Versions 2.3.0 through 2.36.5 dialled a server learned from INFO `connect_urls` with
   whatever userinfo its entry carried, and URL credentials win over the configured `token`, `username` and
   `password`: whoever could write `connect_urls` (a server of the cluster, or, up to 2.36.3, anyone able to rewrite
   an INFO sent before TLS) chose the identity, and so the permissions and the account, the client logged in with
