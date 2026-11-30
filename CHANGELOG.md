@@ -24,7 +24,7 @@ of the next release that names the release and the entry it corrects.
 
 - **Reconnect pool filled from the plaintext INFO (#307).** On a connection that starts TLS after the server's INFO -
   a `tls://` URL, `tlsRequired`, `tlsContext`, or a server whose INFO requires TLS, without `tlsHandshakeFirst` -
-  versions up to 2.36.2 filled the reconnect pool from the `connect_urls` of the INFO read in plaintext before the TLS
+  versions up to 2.36.3 filled the reconnect pool from the `connect_urls` of the INFO read in plaintext before the TLS
   handshake. Nothing authenticates that INFO: an on-path attacker who rewrites its `connect_urls` still lets the TLS
   handshake with the real server succeed, and the client's next reconnect or lame-duck failover can then dial a host
   the attacker named and send it the CONNECT frame with the credentials. Over TLS that takes a host whose certificate
