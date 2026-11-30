@@ -616,11 +616,17 @@ final class NatsConnection
     private ?array $lameDuckFailover = null;
     /**
      * The last set of discovered cluster endpoints, so a DiscoveredServers event fires only when the
-     * advertised `connect_urls` actually change. Also merged into the reconnect server pool.
+     * advertised `connect_urls` actually change. Also merged into the reconnect server pool. Each entry is kept as
+     * advertised without the userinfo it carried (#306, {@see adoptConnectUrls()}).
      *
      * @var list<string>
      */
     private array $knownConnectUrls = [];
+    /**
+     * The scheme and userinfo a server of {@see $knownConnectUrls} is dialled with, such as `tls://alice:s3cret@` or
+     * `nats://`: those of the server whose INFO listed them, recorded with the list (#306, {@see serverPool()}).
+     */
+    private string $discoveredServerPrefix = 'nats://';
     /** The server URL the transport is currently attached to (set on each successful connect). */
     private ?string $connectedServer = null;
     /** Traffic counters surfaced via {@see statistics()}. */
@@ -733,6 +739,10 @@ final class NatsConnection
 
     /**
      * The server URL the connection is currently attached to, or null when not connected.
+     *
+     * It is the URL dialled, with the userinfo it was dialled with: a configured URL's own, and for a server
+     * discovered through INFO `connect_urls` the scheme and userinfo of the server whose INFO listed it (#306), so
+     * after a failover to a discovered server it shows the credentials that server inherited.
      */
     public function connectedUrl(): ?string
     {
@@ -741,6 +751,10 @@ final class NatsConnection
 
     /**
      * Additional cluster endpoints advertised by the server (INFO `connect_urls`).
+     *
+     * The entries are returned as advertised, without the userinfo an entry carries (#306): `user@host:4222` is
+     * `host:4222`. A discovered server is dialled with the scheme and credentials of the server that listed it, never
+     * with its entry's own.
      *
      * @return list<string>
      */
@@ -7035,9 +7049,9 @@ final class NatsConnection
         // Seed the discovered-servers set from the initial INFO (without emitting a discovery event -
         // that is reserved for subsequent async INFO changes), so failover can use the cluster peers.
         // serverInfo is non-null here: awaitServerInfo() set it above and awaitInitialPong() only ever
-        // reassigns it to a non-null ServerInfo.
+        // reassigns it to a non-null ServerInfo. The peers inherit this server's scheme and credentials (#306).
         if ($this->serverInfo->connectUrls !== []) {
-            $this->knownConnectUrls = $this->serverInfo->connectUrls;
+            $this->adoptConnectUrls($this->serverInfo->connectUrls, $server);
         }
 
         // Dispatch frames the server coalesced behind the handshake PONG in the same TCP segment (an
@@ -7098,22 +7112,115 @@ final class NatsConnection
     }
 
     /**
-     * The dial pool: configured servers followed by discovered cluster peers (deduped, normalized to a
-     * `nats://` scheme when the advertised entry is a bare host:port).
+     * The dial pool: configured servers followed by discovered cluster peers (#306). A discovered server is dialled at
+     * its entry's address (host and port) only, with the scheme and userinfo of the server whose INFO listed it
+     * ({@see adoptConnectUrls()}), never with the userinfo its entry carries. An address the pool already holds is not
+     * added again, so a configured server is dialled as configured, with its own userinfo (#37). Addresses compare by
+     * the host in lower case and the port, 4222 when none is given ({@see serverAddressKey()}).
      *
      * @return list<string>
      */
     private function serverPool(): array
     {
         $pool = $this->orderedServers;
+        $addresses = [];
+        foreach ($pool as $server) {
+            $addresses[self::serverAddressKey($server)] = true;
+        }
+
         foreach ($this->knownConnectUrls as $url) {
-            $normalized = str_contains($url, '://') ? $url : 'nats://' . $url;
-            if (!in_array($normalized, $pool, true)) {
-                $pool[] = $normalized;
+            $address = self::serverAddress($url);
+            $key = self::serverAddressKey($address);
+            if (!isset($addresses[$key])) {
+                $addresses[$key] = true;
+                $pool[] = $this->discoveredServerPrefix . $address;
             }
         }
 
         return $pool;
+    }
+
+    /**
+     * Takes a list of INFO `connect_urls` into the discovery pool (#306): each entry without the userinfo it carries,
+     * and, with the list, the scheme and userinfo of $reporter, the server whose INFO listed it, which every server
+     * of the list is dialled with ({@see serverPool()}). As nats.go v1.56.0 does: whoever writes `connect_urls` must
+     * not choose the identity the client logs in with, and a client that keeps its credentials in the server URL keeps
+     * them when it fails over to a discovered server. The record is replaced only with the list: an INFO that repeats
+     * the list the pool holds changes nothing, whichever server sent it.
+     *
+     * @param list<string> $connectUrls
+     * @param string|null $reporter The pool entry the INFO came from.
+     * @return bool Whether the list differs from the one the pool held.
+     */
+    private function adoptConnectUrls(array $connectUrls, ?string $reporter): bool
+    {
+        $advertised = array_map(self::withoutUserinfo(...), $connectUrls);
+        if ($advertised === $this->knownConnectUrls) {
+            return false;
+        }
+
+        $this->knownConnectUrls = $advertised;
+        $this->discoveredServerPrefix = self::schemeAndUserinfoOf($reporter);
+
+        return true;
+    }
+
+    /**
+     * The scheme and userinfo of a server URL, as the prefix of a discovered server's address (#306):
+     * `tls://alice:s3cret@`, `nats://token@`, or `nats://` for a URL without either. The userinfo is the one
+     * {@see extractUrlCredentials()} reads from that URL, still percent-encoded.
+     */
+    private static function schemeAndUserinfoOf(?string $server): string
+    {
+        if ($server === null || preg_match('#^[a-z][a-z0-9+.\-]*://#i', $server, $scheme) !== 1) {
+            return 'nats://';
+        }
+
+        $user = parse_url($server, PHP_URL_USER);
+        if (!is_string($user) || $user === '') {
+            return $scheme[0];
+        }
+
+        $pass = parse_url($server, PHP_URL_PASS);
+
+        return $scheme[0] . $user . (is_string($pass) ? ':' . $pass : '') . '@';
+    }
+
+    /**
+     * A `connect_urls` entry without the userinfo it carries (#306): `planted@host:4222` is `host:4222`, and
+     * `nats://user:pass@host:4222` is `nats://host:4222`. Everything up to the entry's last `@` goes, as in nats.go.
+     */
+    private static function withoutUserinfo(string $url): string
+    {
+        $scheme = preg_match('#^[a-z][a-z0-9+.\-]*://#i', $url, $match) === 1 ? $match[0] : '';
+        $at = strrpos($url, '@', strlen($scheme));
+
+        return $at === false ? $url : $scheme . substr($url, $at + 1);
+    }
+
+    /**
+     * The address of a server URL or a `connect_urls` entry, without its scheme and userinfo: `host:4222`.
+     */
+    private static function serverAddress(string $url): string
+    {
+        $withoutUserinfo = self::withoutUserinfo($url);
+
+        return preg_replace('#^[a-z][a-z0-9+.\-]*://#i', '', $withoutUserinfo) ?? $withoutUserinfo;
+    }
+
+    /**
+     * The address of a server URL or a `connect_urls` entry as the pool compares it (#306): the host in lower case and
+     * the port, 4222 when none is given. `nats://alice@N1.example` and `n1.example:4222` are both `n1.example:4222`.
+     */
+    private static function serverAddressKey(string $url): string
+    {
+        $address = self::serverAddress($url);
+        $parts = parse_url('nats://' . $address);
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return strtolower($address);
+        }
+
+        return strtolower($parts['host']) . ':' . ($parts['port'] ?? 4222);
     }
 
     /**
@@ -9270,9 +9377,9 @@ final class NatsConnection
         // meanwhile: the failover is then not for the connection the reconnect opened, which it would fail over again.
         $generation = $this->connectionGeneration;
 
-        if ($info->connectUrls !== [] && $info->connectUrls !== $this->knownConnectUrls) {
-            // Update the discovery pool first so a lame-duck failover can dial a freshly-advertised peer.
-            $this->knownConnectUrls = $info->connectUrls;
+        if ($info->connectUrls !== [] && $this->adoptConnectUrls($info->connectUrls, $this->connectedServer)) {
+            // The discovery pool is updated first so a lame-duck failover can dial a freshly-advertised peer, with
+            // the scheme and credentials of this connection's server (#306).
             $this->emitEvent(ConnectionEvent::DiscoveredServers);
         }
 
