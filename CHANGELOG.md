@@ -18,6 +18,46 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.36.4] - 2026-11-30
+
+### Security
+
+- **Reconnect pool filled from the plaintext INFO (#307).** On a connection that starts TLS after the server's INFO -
+  a `tls://` URL, `tlsRequired`, `tlsContext`, or a server whose INFO requires TLS, without `tlsHandshakeFirst` -
+  versions up to 2.36.3 filled the reconnect pool from the `connect_urls` of the INFO read in plaintext before the TLS
+  handshake. Nothing authenticates that INFO: an on-path attacker who rewrites its `connect_urls` still lets the TLS
+  handshake with the real server succeed, and the client's next reconnect or lame-duck failover can then dial a host
+  the attacker named and send it the CONNECT frame with the credentials. Over TLS that takes a host whose certificate
+  verifies, which a host with a publicly trusted certificate for its own name has when the client trusts the system
+  CAs and sets no `tlsPeerName`; with a `tls://` URL and neither `tlsRequired` nor `tlsContext`, a discovered server
+  is dialled as `nats://` and the CONNECT went in plaintext to a host that did not ask for TLS. Fixed: such a
+  connection takes discovered servers only from an INFO received inside TLS, as nats.go v1.56.0 does, so a planted
+  server no longer enters the pool (how a server named inside TLS is dialled is #306's). `wss://` and
+  `tlsHandshakeFirst` connections read their INFO inside TLS and were not affected. **Upgrading is recommended for
+  anyone connecting over TLS without `tlsHandshakeFirst`.** See the Fixed entry and the upgrade note below.
+
+### Upgrade notes
+
+- With TLS after INFO (no `tlsHandshakeFirst`, not `wss://`), a client with a single configured URL connected to a
+  nats-server before 2.12 has no discovered servers after `connect()`: those servers send no INFO inside TLS right
+  after the first PONG, so the client cannot fail over to the cluster's other servers until the server sends a later
+  INFO (a cluster change, a lame-duck notice). Configure more than one URL to keep failover from the start.
+  nats-server 2.12 and later sends its server list inside TLS right after the first PONG, and `discoveredServers()`
+  lists it once that INFO is read (#307).
+
+### Fixed
+
+- `[bugfix]` With TLS after INFO, discovered servers come only from an INFO received inside TLS (#307). The connect no
+  longer seeds the reconnect pool from the INFO it read before `upgradeTls()`, and the pool keeps what an earlier INFO
+  inside TLS put there: a reconnect's plaintext INFO neither adds to it nor clears it. An INFO received inside TLS
+  ahead of the first PONG still seeds it, as before. The first INFO after a seed left out this way fills the pool
+  without a `DiscoveredServers` event, as the seed does, only on a server that sends an INFO right after the PONG
+  (nats-server 2.12 and later) - in the PONG's chunk or in a later read; on a server before 2.12, which sends no
+  such INFO, the first later INFO instead announces its list, as nats.go does. The INFOs after it announce a
+  changed list as before. Plain `nats://`,
+  `tlsHandshakeFirst` and `wss://` connections still seed from their initial INFO. A custom transport that does not
+  implement `TlsAwareTransportInterface` is taken for TLS after INFO whenever the upgrade runs.
+
 ## [2.36.3] - 2026-11-30
 
 ### Security

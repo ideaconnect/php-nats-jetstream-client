@@ -621,6 +621,14 @@ final class NatsConnection
      * @var list<string>
      */
     private array $knownConnectUrls = [];
+    /**
+     * Set when {@see connectOnce()} left the pool unseeded because the connection's INFO was read in plaintext
+     * before the TLS upgrade (#307) and the server is 2.12 or later ({@see sendsInfoAfterPong()}): on such a
+     * server, the INFO it sends right after the first PONG fills the pool without a DiscoveredServers event, as
+     * the seed would have. Before 2.12, the first later INFO instead announces its list, as nats.go does. Cleared
+     * by that INFO ({@see handleServerInfoUpdate()}).
+     */
+    private bool $discoveryAwaitsInfoInsideTls = false;
     /** The server URL the transport is currently attached to (set on each successful connect). */
     private ?string $connectedServer = null;
     /** Traffic counters surfaced via {@see statistics()}. */
@@ -741,6 +749,11 @@ final class NatsConnection
 
     /**
      * Additional cluster endpoints advertised by the server (INFO `connect_urls`).
+     *
+     * On a connection that starts TLS after the server's INFO (the standard flow, without `tlsHandshakeFirst`), only an
+     * INFO received inside TLS fills this list: the plaintext INFO read before the handshake adds nothing (#307). A
+     * server before 2.12 sends no INFO inside TLS right after the first PONG, so the list stays empty until it sends a
+     * later one.
      *
      * @return list<string>
      */
@@ -6997,12 +7010,18 @@ final class NatsConnection
         $dsn = $this->normalizeDsn($server);
         $this->dialTransport($dsn);
 
-        $this->serverInfo = $this->awaitServerInfo();
+        $initialInfo = $this->awaitServerInfo();
+        $this->serverInfo = $initialInfo;
+        // A handshake-first or `wss://` connection has TLS up before its INFO arrives; the standard flow reads the
+        // INFO in plaintext and upgrades below.
+        $tlsActiveAtInfo = $this->transport instanceof TlsAwareTransportInterface && $this->transport->tlsActive();
+        $infoReadBeforeTlsUpgrade = false;
 
         // Standard NATS TLS upgrade: after the plaintext INFO, upgrade the socket to TLS (unless the
         // handshake-first path already negotiated TLS during connect()).
-        if (!$this->options->tlsHandshakeFirst && $this->requiresTls($server, $this->serverInfo)) {
+        if (!$this->options->tlsHandshakeFirst && $this->requiresTls($server, $initialInfo)) {
             $this->transport->upgradeTls()->await();
+            $infoReadBeforeTlsUpgrade = !$tlsActiveAtInfo;
         }
 
         // Never write CONNECT (which carries credentials) over a socket that is still plaintext when
@@ -7036,7 +7055,13 @@ final class NatsConnection
         // that is reserved for subsequent async INFO changes), so failover can use the cluster peers.
         // serverInfo is non-null here: awaitServerInfo() set it above and awaitInitialPong() only ever
         // reassigns it to a non-null ServerInfo.
-        if ($this->serverInfo->connectUrls !== []) {
+        // Not from an INFO read in plaintext before the TLS upgrade (#307, nats.go v1.56.0): nothing authenticates
+        // it, so whoever can rewrite it would choose the servers a reconnect dials and sends the credentials to.
+        // The pool keeps what it has, and the first INFO received inside TLS fills it instead (a 2.12+ server sends
+        // one right after the first PONG); an INFO that awaitInitialPong() read inside TLS ahead of the PONG seeds.
+        $seedFromPlaintextInfo = $infoReadBeforeTlsUpgrade && $this->serverInfo === $initialInfo;
+        $this->discoveryAwaitsInfoInsideTls = $seedFromPlaintextInfo && self::sendsInfoAfterPong($this->serverInfo->version);
+        if (!$seedFromPlaintextInfo && $this->serverInfo->connectUrls !== []) {
             $this->knownConnectUrls = $this->serverInfo->connectUrls;
         }
 
@@ -7078,6 +7103,19 @@ final class NatsConnection
         // Reconnected) for a failed initial connect that recovered here (#161).
         $this->everConnected = true;
         $this->startPingTimer();
+    }
+
+    /**
+     * Whether a server of this version sends an INFO right after the PONG that answers the first PING (nats-server
+     * 2.12 and later, as nats.go's sendsInfoAfterPong()). A version that does not parse counts as older.
+     */
+    private static function sendsInfoAfterPong(string $version): bool
+    {
+        if (preg_match('/^v?(\d+)\.(\d+)\.(\d+)/', $version, $m) !== 1) {
+            return false;
+        }
+
+        return (int) $m[1] > 2 || ((int) $m[1] === 2 && (int) $m[2] >= 12);
     }
 
     /**
@@ -9270,10 +9308,17 @@ final class NatsConnection
         // meanwhile: the failover is then not for the connection the reconnect opened, which it would fail over again.
         $generation = $this->connectionGeneration;
 
+        // The first INFO after a seed left out for a plaintext INFO (#307) stands in for that seed: its list fills
+        // the pool without a DiscoveredServers event, as the seed's does. The INFOs after it announce theirs.
+        $standsInForTheSeed = $this->discoveryAwaitsInfoInsideTls;
+        $this->discoveryAwaitsInfoInsideTls = false;
+
         if ($info->connectUrls !== [] && $info->connectUrls !== $this->knownConnectUrls) {
             // Update the discovery pool first so a lame-duck failover can dial a freshly-advertised peer.
             $this->knownConnectUrls = $info->connectUrls;
-            $this->emitEvent(ConnectionEvent::DiscoveredServers);
+            if (!$standsInForTheSeed) {
+                $this->emitEvent(ConnectionEvent::DiscoveredServers);
+            }
         }
 
         if ($info->lameDuckMode && !$this->lameDuckAnnounced) {
