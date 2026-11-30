@@ -77,8 +77,8 @@ final class ProtocolParserTest extends TestCase
     }
 
     /**
-     * The whitespace-tolerant control-line split must tokenize on any whitespace run, not just a
-     * single space: doubled spaces collapse to one separator, and a tab hidden inside what looks
+     * The control-line split must tokenize on any run of spaces and tabs, not just a single
+     * space: doubled spaces collapse to one separator, and a tab hidden inside what looks
      * like a space-separated token changes the real token count (turning a 4-token-looking MSG
      * line into the 5-token reply-to form). Pinned across the #140 explode fast path and its #163
      * revert to preg_split (both byte-identical here).
@@ -121,36 +121,35 @@ final class ProtocolParserTest extends TestCase
     }
 
     /**
-     * Guards the control-line tokenizer's whitespace-collapse semantics against a naive
-     * single-space split: MSG/HMSG argument separators may be ANY run of ASCII whitespace
-     * (space, tab, vertical tab \v, form feed \f, or a mixed run), and consecutive whitespace
-     * collapses to one separator - so a non-space whitespace byte inside a space-separated line
-     * still delimits the real fields. A plain explode(' ') would miscount these lines (raising a
-     * spurious ProtocolException or misframing the reply-to); the tokenizer must match
-     * preg_split('/\s+/'). Pins the #163 revert of splitControlLine to preg_split as behaviour
-     * identical to the #140 explode fast path it replaced.
+     * MSG/HMSG arguments are separated by runs of space and tab only (ADR-6 revision 2, #278): a
+     * vertical tab \v or a form feed \f is a byte of the subject it sits in, as nats-server delivers
+     * it from a non-pedantic publisher, not a separator. Each of the two lines below is also a valid
+     * line when those bytes separate (subject `foo`, sid 1, reply-to `2`; subject `orders`, sid 4,
+     * reply-to `5`), so a tokenizer that splits on them hands the message to another sid instead of
+     * failing. A mixed run of space and tab still collapses to one separator, and tabs alone still
+     * separate every field of an HMSG reply-to line.
      */
-    public function testControlLineTokenizationTreatsAnyWhitespaceRunAsSeparator(): void
+    public function testControlLineTokenizationSplitsOnSpaceAndTabOnly(): void
     {
         $parser = new ProtocolParser();
 
-        // Vertical tab between subject and sid: a 4-field MSG that explode(' ') sees as 3 tokens.
-        $vt = $parser->push("MSG foo\x0b1 2\r\nhi\r\n");
+        // A vertical tab inside the subject: the subject keeps it, and the sid is the next token.
+        $vt = $parser->push("MSG foo\x0b1 2 2\r\nhi\r\n");
         self::assertCount(1, $vt);
         self::assertSame(ProtocolFrameType::Msg, $vt[0]->type);
-        self::assertSame('foo', $vt[0]->subject);
-        self::assertSame(1, $vt[0]->sid);
+        self::assertSame("foo\x0b1", $vt[0]->subject);
+        self::assertSame(2, $vt[0]->sid);
         self::assertNull($vt[0]->replyTo);
         self::assertSame('hi', $vt[0]->payload);
 
-        // Form feed between subject and sid in an HMSG (no reply-to form).
+        // A form feed inside the subject of an HMSG (no reply-to form).
         $headers = "NATS/1.0\r\n\r\n"; // 12 bytes
         $total = strlen($headers) + 2;
-        $ff = $parser->push(sprintf("HMSG orders\x0c4 %d %d\r\n%shi\r\n", strlen($headers), $total, $headers));
+        $ff = $parser->push(sprintf("HMSG orders\x0c4 5 %d %d\r\n%shi\r\n", strlen($headers), $total, $headers));
         self::assertCount(1, $ff);
         self::assertSame(ProtocolFrameType::HMsg, $ff[0]->type);
-        self::assertSame('orders', $ff[0]->subject);
-        self::assertSame(4, $ff[0]->sid);
+        self::assertSame("orders\x0c4", $ff[0]->subject);
+        self::assertSame(5, $ff[0]->sid);
         self::assertNull($ff[0]->replyTo);
         self::assertSame(strlen($headers), $ff[0]->headerBytes);
         self::assertSame($total, $ff[0]->totalBytes);
@@ -177,6 +176,103 @@ final class ProtocolParserTest extends TestCase
         self::assertSame(strlen($headers), $tabbed[0]->headerBytes);
         self::assertSame(strlen($headers) + 3, $tabbed[0]->totalBytes);
         self::assertSame($headers . 'hey', $tabbed[0]->payload);
+    }
+
+    /**
+     * Sweeps every byte value but space (0x20) and tab (0x09), the two separators, through the six
+     * places a subject token takes in a data frame: the subject of an MSG and of an HMSG, each
+     * without and with a reply subject, and the reply subject of each. In every one of the 1524
+     * cases the byte stays inside its token, and the subject, sid, reply subject and payload come
+     * through whole (#278). nats-server delivers 253 of the 256 byte values inside a subject token;
+     * the sweep takes the parser's side of all of them. It is what catches a tokenizer that drops
+     * the vertical tab and form feed but still splits on CR or LF, one that splits on \h (0xa0, the
+     * second byte of a UTF-8 `à`), and one in UTF-8 mode (every byte from 0x80 fails the split).
+     * The failure lists each case by byte and place.
+     */
+    public function testEveryByteButSpaceAndTabStaysInsideItsSubjectOrReplyToken(): void
+    {
+        $headers = "NATS/1.0\r\n\r\n";
+        $headerBytes = strlen($headers);
+        $failures = [];
+        $cases = 0;
+
+        for ($byte = 0; $byte < 256; $byte++) {
+            if ($byte === 0x20 || $byte === 0x09) {
+                continue;
+            }
+
+            $char = chr($byte);
+            $subject = 'feed.a' . $char . '2';
+            $replyTo = '_INBOX.x' . $char . 'y';
+
+            // place => [wire, subject, reply subject, header bytes]
+            $places = [
+                'MSG subject without a reply' => ["MSG {$subject} 1 2\r\nhi\r\n", $subject, null, null],
+                'MSG subject with a reply' => ["MSG {$subject} 1 _INBOX.r 2\r\nhi\r\n", $subject, '_INBOX.r', null],
+                'MSG reply subject' => ["MSG feed.r 1 {$replyTo} 2\r\nhi\r\n", 'feed.r', $replyTo, null],
+                'HMSG subject without a reply' => [
+                    sprintf("HMSG %s 1 %d %d\r\n%shi\r\n", $subject, $headerBytes, $headerBytes + 2, $headers),
+                    $subject,
+                    null,
+                    $headerBytes,
+                ],
+                'HMSG subject with a reply' => [
+                    sprintf("HMSG %s 1 _INBOX.r %d %d\r\n%shi\r\n", $subject, $headerBytes, $headerBytes + 2, $headers),
+                    $subject,
+                    '_INBOX.r',
+                    $headerBytes,
+                ],
+                'HMSG reply subject' => [
+                    sprintf("HMSG feed.r 1 %s %d %d\r\n%shi\r\n", $replyTo, $headerBytes, $headerBytes + 2, $headers),
+                    'feed.r',
+                    $replyTo,
+                    $headerBytes,
+                ],
+            ];
+
+            foreach ($places as $place => [$wire, $expectedSubject, $expectedReplyTo, $expectedHeaderBytes]) {
+                $cases++;
+                $expectedPayload = $expectedHeaderBytes === null ? 'hi' : $headers . 'hi';
+                $expected = [$expectedSubject, 1, $expectedReplyTo, $expectedHeaderBytes, $expectedPayload];
+
+                try {
+                    $frames = (new ProtocolParser())->push($wire);
+                } catch (ProtocolException $error) {
+                    $failures[] = sprintf('0x%02x in the %s: ProtocolException "%s"', $byte, $place, addcslashes($error->getMessage(), "\0..\37\177..\377"));
+
+                    continue;
+                }
+
+                if (count($frames) !== 1) {
+                    $failures[] = sprintf('0x%02x in the %s: %d frames instead of 1', $byte, $place, count($frames));
+
+                    continue;
+                }
+
+                $frame = $frames[0];
+                $actual = [$frame->subject, $frame->sid, $frame->replyTo, $frame->headerBytes, $frame->payload];
+                if ($actual !== $expected) {
+                    $failures[] = sprintf(
+                        '0x%02x in the %s: subject %s, sid %s, reply subject %s (expected subject %s, sid 1, reply subject %s)',
+                        $byte,
+                        $place,
+                        self::quoteBytes($frame->subject),
+                        var_export($frame->sid, true),
+                        self::quoteBytes($frame->replyTo),
+                        self::quoteBytes($expectedSubject),
+                        self::quoteBytes($expectedReplyTo),
+                    );
+                }
+            }
+        }
+
+        self::assertSame(1524, $cases, 'the sweep covers 254 byte values in 6 places');
+        self::assertSame([], $failures, sprintf("%d of %d cases did not come through whole:\n%s", count($failures), $cases, implode("\n", $failures)));
+    }
+
+    private static function quoteBytes(?string $value): string
+    {
+        return $value === null ? 'none' : '"' . addcslashes($value, "\0..\37\"\\\177..\377") . '"';
     }
 
     /**
