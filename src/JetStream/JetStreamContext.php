@@ -2907,8 +2907,8 @@ final class JetStreamContext
                             // This wait segment ended (overall deadline or a heartbeat check came due);
                             // loop around to re-evaluate the deadlines against fresh activity.
                         } catch (ConnectionException $e) {
-                            // The read failed with the connection going: lost, or failed over from a server in lame duck
-                            // mode, with waiting for a reconnect disabled (#178, #191), closed with reconnect off, or ended
+                            // The read failed with the connection going: lost, with waiting for a reconnect disabled
+                            // (#178), closed with reconnect off, or ended
                             // by a reconnect that gave up or by a fatal -ERR. A partial batch is still returned, as above:
                             // those messages are real, and the server counted them as delivered. So is it after a fatal
                             // -ERR whose reconnect has reopened the connection by now (#196): the failure ended the
@@ -2995,8 +2995,8 @@ final class JetStreamContext
      *    answer was read: the client closed it, is recovering it, has replaced it or is draining it, the application
      *    is closing it, or its server announced lame duck mode. Read the pull as empty, and pull again after a pause:
      *    once the server has closed the connection the next pull goes out on the connection that follows, and until
-     *    then - lame duck mode keeps it open for its grace period when the client has no other server to fail over
-     *    to - a pull gets the 503 again at once, and this answers ServerGoingAway at once, without asking.
+     *    then - lame duck mode keeps it open for its grace period, and the client stays on it (#265) - a pull gets
+     *    the 503 again at once, and this answers ServerGoingAway at once, without asking.
      *  - {@see NoRespondersCause::NoAnswer}: nothing answered within the timeout, on a connection that stays: a user
      *    allowed to pull but not to ask for consumer info, a server too busy to answer, or a server whose graceful
      *    stop takes longer than the timeout, as one released before 2.14.10 and 2.15.3 closes the connections only
@@ -3091,8 +3091,8 @@ final class JetStreamContext
      * It looks at the connection every 20 ms whatever the reads do, the same way {@see awaitWhileTheConnectionStays()}
      * watches the question's wait. The reads run one after another in a fiber of their own, each bounded by the
      * question's time, until the watch ends them or the question's time is over. That fiber has no subscription of
-     * its own, so no wake-up, and a read without one that is the first to notice a lost connection, or the lame duck
-     * INFO of a server naming another one, runs the reconnect or the failover itself and waits for all of it
+     * its own, so no wake-up, and a read without one that is the first to notice a lost connection runs the reconnect
+     * itself and waits for all of it
      * ({@see \IDCT\NATS\Connection\NatsConnection::readIncomingForOperation()}). The fiber is awaited only until the
      * next look, so when it is still inside such a read the look sees the connection left and the cause is
      * ServerGoingAway, while the fiber keeps running the reconnect on its own (#257). A read that consumed nothing is
@@ -3100,7 +3100,7 @@ final class JetStreamContext
      * the fiber would otherwise spin, and no timer of the process, the question's deadline included, would fire
      * again (#256). Once the watch returns, $watchEnd is cancelled, which is $readTime's own end requested: a read of
      * the fiber still waiting on the socket ends with it ({@see \IDCT\NATS\Connection\NatsConnection::readIncomingForOperation()}'s
-     * own cancellation), while a reconnect or a failover it is running itself goes on, unhandled
+     * own cancellation), while a reconnect it is running itself goes on, unhandled
      * (`testTheWatchsReadOfTheSocketEndsWithTheWatch`, `testAReconnectThatTheWatchsReadStartedMayFailAfterTheWatchHasReturned`).
      */
     private function watchTheConnectionUntil(int $generation, Cancellation $questionTime): NoRespondersCause
