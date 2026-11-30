@@ -19,9 +19,11 @@ use PHPUnit\Framework\TestCase;
  * before the TLS upgrade is plaintext and not authenticated, so its `connect_urls` must not enter the reconnect pool,
  * or whoever can rewrite it chooses the server a reconnect dials and sends the CONNECT credentials to. The pool takes
  * its servers only from an INFO received inside TLS: one ahead of the first PONG, the one a 2.12+ server sends right
- * after it (in the PONG's chunk or a later read), and any later one. The first INFO inside TLS stands in for the
- * initial seed and, like it, emits no DiscoveredServers event. A plain connection, a `tlsHandshakeFirst` connection
- * and a `wss://` connection read their INFO without a TLS upgrade after it and still seed from it.
+ * after it (in the PONG's chunk or a later read), and any later one. On a 2.12+ server, that first INFO inside TLS
+ * stands in for the initial seed and, like it, emits no DiscoveredServers event; before 2.12, the server sends no
+ * INFO there, so the first later INFO instead announces its list, as nats.go does. A plain connection, a
+ * `tlsHandshakeFirst` connection and a `wss://` connection read their INFO without a TLS upgrade after it and still
+ * seed from it.
  *
  * Over `tests/Support/FakeTransport.php` with `canUpgrade`: the INFO queued first is read before `upgradeTls()`, so
  * in plaintext; every dial starts without TLS. The plaintext INFO names `evil.example:4222`, an INFO inside TLS names

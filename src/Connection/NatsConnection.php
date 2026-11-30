@@ -623,8 +623,10 @@ final class NatsConnection
     private array $knownConnectUrls = [];
     /**
      * Set when {@see connectOnce()} left the pool unseeded because the connection's INFO was read in plaintext
-     * before the TLS upgrade (#307): the next INFO, the first one received inside TLS, then fills the pool without
-     * a DiscoveredServers event, as the seed would have. Cleared by that INFO ({@see handleServerInfoUpdate()}).
+     * before the TLS upgrade (#307) and the server is 2.12 or later ({@see sendsInfoAfterPong()}): on such a
+     * server, the INFO it sends right after the first PONG fills the pool without a DiscoveredServers event, as
+     * the seed would have. Before 2.12, the first later INFO instead announces its list, as nats.go does. Cleared
+     * by that INFO ({@see handleServerInfoUpdate()}).
      */
     private bool $discoveryAwaitsInfoInsideTls = false;
     /** The server URL the transport is currently attached to (set on each successful connect). */

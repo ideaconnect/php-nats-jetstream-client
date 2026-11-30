@@ -50,9 +50,11 @@ of the next release that names the release and the entry it corrects.
 - `[bugfix]` With TLS after INFO, discovered servers come only from an INFO received inside TLS (#307). The connect no
   longer seeds the reconnect pool from the INFO it read before `upgradeTls()`, and the pool keeps what an earlier INFO
   inside TLS put there: a reconnect's plaintext INFO neither adds to it nor clears it. An INFO received inside TLS
-  ahead of the first PONG still seeds it, as before. The first INFO after a seed left out this way - the one a 2.12+
-  server sends right after the PONG, in the PONG's chunk or in a later read - fills the pool without a
-  `DiscoveredServers` event, as the seed does; the INFOs after it announce a changed list as before. Plain `nats://`,
+  ahead of the first PONG still seeds it, as before. The first INFO after a seed left out this way fills the pool
+  without a `DiscoveredServers` event, as the seed does, only on a server that sends an INFO right after the PONG
+  (nats-server 2.12 and later) - in the PONG's chunk or in a later read; on a server before 2.12, which sends no
+  such INFO, the first later INFO instead announces its list, as nats.go does. The INFOs after it announce a
+  changed list as before. Plain `nats://`,
   `tlsHandshakeFirst` and `wss://` connections still seed from their initial INFO. A custom transport that does not
   implement `TlsAwareTransportInterface` is taken for TLS after INFO whenever the upgrade runs.
 
