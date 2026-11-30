@@ -20,6 +20,29 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` `ObjectStoreBucket::put()` and `putStream()` no longer purge the new upload's chunks when the publish of
+  its meta record times out or loses its connection (#325). Such a failure says nothing about the meta: when the
+  server had stored it, the meta named chunks the client had just purged, `get()` of the name failed with
+  `Incomplete object download: expected 4 chunks, received 0`, and the previous revision's chunks were named by no
+  meta, also after a successful retry. Measured on nats-server 2.10.29, 2.12.15 and 2.15.3 with a proxy that swallowed
+  the meta's answer, or the answer and the connection. The `TimeoutException` or `ConnectionException` now goes
+  through as it is and nothing is purged: the outcome is unknown (`info()` says which revision the name holds), and
+  chunks that no meta names may be left behind. A meta the server refuses, a no-responders 503, a permission refusal
+  and a meta that cannot be encoded still purge the new chunks, as does any failure before the meta.
+- `[bugfix]` A purge or a lookup of the previous revision that fails no longer fails a write that was stored (#325).
+  `put()`, `putStream()` and `delete()` ignored only a `JetStreamException` of that best-effort cleanup: a purge whose
+  answer was lost made `put()` throw a `TimeoutException` for an object that was stored and whose old chunks the
+  server had purged, and a lost lookup made it throw for an object that was stored, leaving the old chunks behind.
+  Every `NatsException` of the purge and the lookup is now ignored; a lookup that fails purges nothing.
+- `[bugfix]` `delete()` and an overwrite with an empty object purge the previous revision's chunks (#325). The lookup of
+  the previous revision ran alongside the write and was awaited after the new meta, so with no chunk to upload first
+  its request reached the server after the tombstone or the new meta and read that record: `delete()` left the
+  deleted object's chunks in all 60 rounds measured (20 each on nats-server 2.10.29, 2.12.15 and 2.15.3), an empty
+  `put()` in 59 of 60. The lookup still starts where it did and overlaps the chunk upload, and is awaited before the
+  meta is written; `delete()` pays one round trip for it, as nats.go's `Delete`, which reads first, does.
+
 ### Testing & CI
 
 - `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
