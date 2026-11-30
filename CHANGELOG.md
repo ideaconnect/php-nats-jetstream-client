@@ -18,6 +18,15 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
+  (#306): a guard that `serverAddressKey()` keeps the `:` between the host and the port, so two different
+  `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
+  entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
+
 ## [2.39.0] - 2026-11-30
 
 ### Added
