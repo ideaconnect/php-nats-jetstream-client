@@ -707,6 +707,59 @@ final class JetStreamInboxRejectionTest extends TestCase
     }
 
     /**
+     * The fast-ingest publisher's twin of the previous two tests (#12). The control inbox SUB of a fast batch's first
+     * add() fails - the socket dies while the write is held up - and the new server rejects its replay for the limit
+     * (the limit lowered to one, app.one replayed first): the subscribe the add() still waits in reports the
+     * rejection, and the add() fails within 1 s of the drop with the batch's own SubscriptionLimitException naming its
+     * control inbox, the subscribe's own one as its previous, without publishing its message. The publisher is closed,
+     * the recovery completes Open with the -ERR reported, the new connection holds only app.one, and nothing of the
+     * inbox's guard is left behind.
+     */
+    public function testAFastBatchWhoseControlInboxSubWriteFailedAndWhoseReplayIsRejectedFailsWithTheLimitError(): void
+    {
+        $server = $this->pullServer(limit: 2);
+        $recorder = new LifecycleRecorder();
+        $client = $this->connect($server, reconnect: true, recorder: $recorder);
+        $connection = self::connectionOf($client);
+        // Replayed ahead of the inbox, so it keeps the one slot left after the reconnect.
+        $this->subscribe($client, 'app.one');
+        $fast = $client->jetStream()->fastPublisher();
+        $inbox = '_INBOX.' . $fast->batchId() . '.>';
+
+        $server->stallNextWriteContaining('SUB ' . $inbox, 5.0);
+        $adding = $fast->add('fi.events', 'm-1');
+        $adding->ignore();
+        // The inbox is registered, unconfirmed, in the step that hands its SUB write to the socket, where it is held up.
+        $this->waitUntil(static fn(): bool => self::privateArray($connection, 'unconfirmedSids') !== []);
+        self::assertSame([], $server->controlLines('SUB ' . $inbox), 'the SUB write is held up');
+
+        $server->limit = 1;
+        $start = hrtime(true);
+        $server->dropConnection();
+        try {
+            $adding->await(new TimeoutCancellation(2.0));
+            self::fail('expected the add() to fail: the new server rejected its replayed control inbox');
+        } catch (SubscriptionLimitException $e) {
+            self::assertStringContainsString('Fast batch publish failed', $e->getMessage());
+            self::assertStringContainsString('control-inbox subscription "' . $inbox . '"', $e->getMessage());
+            self::assertStringContainsString('because the connection is at its subscription limit', $e->getMessage());
+            self::assertInstanceOf(SubscriptionLimitException::class, $e->getPrevious(), 'the subscribe reported the rejection, typed (#242)');
+            self::assertStringContainsString('Subscribe to "' . $inbox . '"', $e->getPrevious()->getMessage());
+        }
+        $elapsed = self::secondsSince($start);
+
+        self::assertLessThan(1.0, $elapsed, sprintf('the add() failed after %.3f s', $elapsed));
+        self::assertTrue($fast->isClosed());
+        $published = array_filter($server->writes, static fn(array $write): bool => str_contains($write['bytes'], 'PUB fi.events'));
+        self::assertSame([], $published, 'the first message was not published');
+        $this->waitUntil(static fn(): bool => $client->state() === ConnectionState::Open);
+        self::assertSame(1, $server->epoch());
+        self::assertNotSame([], $recorder->errorsContaining('maximum subscriptions exceeded'), 'the replayed inbox SUB was rejected');
+        self::assertSame(['app.one'], array_values($server->heldSubscriptions()));
+        self::assertGuardStateEmpty($connection, 'after the add() failed');
+    }
+
+    /**
      * The pull pipeline's replay: a run in flight across a reconnect whose replay of its inbox the new server rejects
      * for the limit (the limit lowered to one, app.one replayed first). handle() fails within 1 s of the drop with the
      * JetStreamException saying the inbox may have been rejected for the limit, where the engine used to re-issue its
