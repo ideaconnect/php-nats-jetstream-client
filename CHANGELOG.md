@@ -18,7 +18,47 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.40.1] - 2026-11-30
+
+### Fixed
+
+- `[bugfix]` `ObjectStoreBucket::put()` and `putStream()` no longer purge the new upload's chunks when the publish of
+  its meta record times out or loses its connection (#325). Such a failure says nothing about the meta: when the
+  server had stored it, the meta named chunks the client had just purged, `get()` of the name failed with
+  `Incomplete object download: expected 4 chunks, received 0`, and the previous revision's chunks were named by no
+  meta, also after a successful retry. Measured on nats-server 2.10.29, 2.12.15 and 2.15.3 with a proxy that swallowed
+  the meta's answer, or the answer and the connection. The `TimeoutException` or `ConnectionException` now goes
+  through as it is and nothing is purged: the outcome is unknown (`info()` says which revision the name holds), and
+  chunks that no meta names may be left behind. A meta the server refuses, a no-responders 503, a permission refusal
+  and a meta that cannot be encoded still purge the new chunks, as does any failure before the meta.
+- `[bugfix]` A purge or a lookup of the previous revision that fails no longer fails a write that was stored (#325).
+  `put()`, `putStream()` and `delete()` ignored only a `JetStreamException` of that best-effort cleanup: a purge whose
+  answer was lost made `put()` throw a `TimeoutException` for an object that was stored and whose old chunks the
+  server had purged, and a lost lookup made it throw for an object that was stored, leaving the old chunks behind.
+  Every `NatsException` of the purge and the lookup is now ignored; a lookup that fails purges nothing.
+- `[bugfix]` `delete()` and an overwrite with an empty object purge the previous revision's chunks (#325). The lookup of
+  the previous revision ran alongside the write and was awaited after the new meta, so with no chunk to upload first
+  its request reached the server after the tombstone or the new meta and read that record: `delete()` left the
+  deleted object's chunks in all 60 rounds measured (20 each on nats-server 2.10.29, 2.12.15 and 2.15.3), an empty
+  `put()` in 59 of 60. The lookup still starts where it did and overlaps the chunk upload, and is awaited before the
+  meta is written; `delete()` pays one round trip for it, as nats.go's `Delete`, which reads first, does.
+
+## [2.40.0] - 2026-11-30
+
+### Added
+
+- `[feature]` An opt-in upload window deeper than 16 for the Object Store's `put()` and `putStream()` (#328): the
+  number of chunk publishes an upload keeps in flight is now a setting of the bucket handle,
+  `JetStreamContext::objectStore(string $bucket, int $uploadWindow = 16)` and the new last constructor parameter
+  `ObjectStoreBucket::__construct(..., int $uploadWindow = ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW)`. It takes 1 to
+  `ObjectStoreBucket::MAX_UPLOAD_WINDOW` (64); any other value is refused with a `JetStreamException` that names the
+  range and the value, before anything is sent. The default stays 16 (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`),
+  so nothing changes for a caller who leaves it alone. A deeper window pays at longer round trips (64 MiB through
+  `putStream()` at +20 ms: 0.950 s at 16, 0.348 s at 64) and is the only upload speed-up on servers before 2.14. Each
+  chunk in flight costs about 4.5 times the chunk size of PHP memory (measured: +9.0 MiB at 16 and +36.1 MiB at 64
+  with 128 KiB chunks); for `put()` that comes on top of the object itself. The README's "Upload window" part has
+  the measured table. `putStream()`'s docblock now gives that measured cost instead of "roughly chunkSize plus the
+  pipeline window".
 
 ### Upgrade notes
 

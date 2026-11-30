@@ -1149,6 +1149,10 @@ $client->disconnect()->await();
 
 _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testInfoFallbackFailsWhenTheStoreDoesNotExist`, `testGetFailsWhenTheStoreDoesNotExist`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail`)._
 
+A `TimeoutException` or a `ConnectionException` from `put()` or `putStream()` means that the outcome is unknown: the server may have stored the object's meta record, or not. `info()` says which revision the name holds, and chunks that no meta names may be left behind, the new upload's when the meta was not stored, the previous revision's when it was. The upload purges its own chunks only when the meta certainly was not stored: the server refused it (an error answer, a no-responders 503, a permission refusal) or it could not be encoded. Up to 2.40.0 a timeout or a lost connection purged them too, and a meta the server had stored then named chunks that no longer existed, so `get()` of the name failed (#325). Overwrites and `delete()` purge the previous revision's chunks as a best effort: a purge or a lookup of the previous revision that fails, times out or loses its connection no longer fails a write that was stored, and the lookup has its answer before the new meta is written, so `delete()` and an overwrite with an empty object purge those chunks too (they used to read the new record and leave them).
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testAnUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testAnUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks`, `testAPutWhosePurgeOfThePreviousRevisionGetsNoAnswerReturnsTheObject`, `testAPutWhoseLookupGetsNoAnswerReturnsTheObjectAndPurgesNothing`, `testThePreviousRevisionIsReadBeforeTheNewMetaIsWritten`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreDeleteAndEmptyOverwritePurgeThePreviousChunks`)._
+
 Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID).
 
 `addLink()` refuses a name that any non-link record already holds, including the tombstone of a
@@ -1295,6 +1299,40 @@ echo $info->size . ' bytes in ' . $info->chunks . ' chunks' . PHP_EOL;
 $store->deleteBucket()->await();
 $client->disconnect()->await();
 ```
+
+#### Upload window
+
+`put()` and `putStream()` publish an object's chunks in windows: up to the bucket handle's upload window of chunks
+are published, then all their acknowledgements are awaited before the next ones are published. The window is 16
+chunks by default (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`). Set it per handle, from 1 to 64
+(`ObjectStoreBucket::MAX_UPLOAD_WINDOW`), with the second argument of `objectStore()`, for example
+`objectStore('assets', 64)`, or with the `uploadWindow` argument of the `ObjectStoreBucket` constructor. Any other
+value is refused with a `JetStreamException` before anything is sent. A handle is cheap, so a caller who wants a
+deep window for one large upload can take a second handle for it.
+
+A deeper window pays when the round trip to the server is long: with 16 chunks in flight, the wait for each window's
+acknowledgements, not the server, sets the speed. On servers before 2.14, which have no fast-ingest upload, it is
+the only way to speed an upload up. On loopback the gain is small (see the table).
+
+The cost is memory: each chunk in flight takes about 4.5 times the chunk size of PHP memory, about 0.56 MiB with the
+default 128 KiB chunk. For `put()` this comes on top of the object itself, which `put()` holds whole.
+
+| | window 16 (default) | window 64 |
+| --- | --- | --- |
+| `putStream()` 64 MiB, loopback | 0.194 s | 0.161 s |
+| `putStream()` 64 MiB, +2 ms round trip | 0.279 s | 0.171 s |
+| `putStream()` 64 MiB, +20 ms round trip | 0.950 s | 0.348 s |
+| `putStream()` 8 MiB, +20 ms round trip | 0.141 s | 0.072 s |
+| `put()` 64 MiB, +20 ms round trip | 0.945 s | 0.361 s |
+| `put()` 8 MiB, +20 ms round trip | 0.134 s | 0.066 s |
+| PHP memory peak above the upload's start | +9.0 MiB (`put()` and `putStream()`) | +36.1 MiB (`put()`), +36.2 MiB (`putStream()`) |
+| whole process peak, `put()` of a 64 MiB object | 78.2 MiB | 105.3 MiB |
+
+Measured on one machine over loopback, with a delay proxy for the longer round trips, against nats-server 2.14.10 on
+PHP 8.5 with 128 KiB chunks; the timings are medians of 3 runs. Every 64 MiB upload completed under the default
+`memory_limit` of 128M, at windows 16, 32, 48 and 64. Not measured: a real network, TLS, a replicated stream, CPU.
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testASetUploadWindowStopsPublishingChunksWhenItsFlushFails`, `testObjectStoreHandsItsUploadWindowToTheHandle`, `testTheConstructorRefusesAnUploadWindowOutOfRange`, `testObjectStoreRefusesAnUploadWindowOutOfRange`, `testAnUploadWindowAtEitherEndOfTheRangeIsAccepted`, `testTheOrderCheckSpansWindowsAtWindowOne`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip`)._
 
 ### Services Framework
 
