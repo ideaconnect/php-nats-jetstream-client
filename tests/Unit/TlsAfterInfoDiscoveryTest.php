@@ -121,6 +121,38 @@ final class TlsAfterInfoDiscoveryTest extends TestCase
         self::assertSame([ConnectionEvent::Connected, ConnectionEvent::DiscoveredServers], $this->events);
     }
 
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function serversBefore212(): iterable
+    {
+        yield 'nats-server 2.11.17' => ['2.11.17'];
+        yield 'nats-server 2.10.29' => ['2.10.29'];
+        yield 'a version that does not parse' => ['dev'];
+    }
+
+    /**
+     * A server before 2.12 sends no INFO after the first PONG, so the first INFO after connect() is a later change (a
+     * server joining the cluster): it fills the pool and announces it, as nats.go does.
+     */
+    #[DataProvider('serversBefore212')]
+    public function testOnAServerBefore212TheFirstInfoAfterConnectAnnouncesItsList(string $version): void
+    {
+        $transport = $this->transport([
+            self::info(['connect_urls' => ['evil.example:4222'], 'tls_required' => true, 'version' => $version]),
+            self::PONG,
+            self::info(['connect_urls' => ['n2.example:4222'], 'tls_required' => true, 'version' => $version]),
+        ]);
+        $connection = $this->connection($transport);
+
+        $connection->connect()->await();
+        self::assertSame([], $connection->discoveredServers());
+
+        $connection->processIncoming()->await();
+        self::assertSame(['n2.example:4222'], $connection->discoveredServers());
+        self::assertSame([ConnectionEvent::Connected, ConnectionEvent::DiscoveredServers], $this->events);
+    }
+
     /** T7: a plain connection upgrades nothing and still seeds from its initial INFO. */
     public function testAPlainConnectionSeedsFromItsInitialInfo(): void
     {
@@ -404,7 +436,7 @@ final class TlsAfterInfoDiscoveryTest extends TestCase
      */
     private static function info(array $fields): string
     {
-        $info = ['server_id' => 'S1', 'server_name' => 'n1', 'version' => '2.12.0', 'max_payload' => 1048576, 'headers' => true] + $fields;
+        $info = $fields + ['server_id' => 'S1', 'server_name' => 'n1', 'version' => '2.12.0', 'max_payload' => 1048576, 'headers' => true];
 
         return 'INFO ' . json_encode($info, JSON_THROW_ON_ERROR) . "\r\n";
     }
