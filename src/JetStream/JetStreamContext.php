@@ -1137,8 +1137,8 @@ final class JetStreamContext
                 }
 
                 // The loop ends before the end-of-batch marker only on a refusal of a call that has received nothing.
-                if (!$done) {
-                    $this->throwIfDirectGetBatchRefused($subject, $refusal);
+                if (!$done && $refusal !== null) {
+                    throw $this->publishRefusedException('Direct Get batch request', $subject, $refusal);
                 }
 
                 return $messages;
@@ -5500,25 +5500,6 @@ final class JetStreamContext
         }
 
         throw $this->publishRefusedException('pull', $subject, $serverError, $previous);
-    }
-
-    /**
-     * Fails a batched Direct Get whose request the server refused for lack of permission (#260), as the connection
-     * recorded it ({@see NatsClient::watchPublishRefusal()}); nothing while it recorded none. The request reached no
-     * stream, so no reply came for it, and a request to the same subject is refused again on this connection until the
-     * user's permissions change. A {@see PermissionViolationException}, as for a refused request() and a refused pull,
-     * and not a JetStreamException: callers that fall back on a 503, as KV getAll() and Object Store list() do, take no
-     * fallback for it.
-     *
-     * @param string|null $serverError The -ERR text the connection recorded; null while the server has not refused.
-     */
-    private function throwIfDirectGetBatchRefused(string $subject, ?string $serverError): void
-    {
-        if ($serverError === null) {
-            return;
-        }
-
-        throw $this->publishRefusedException('Direct Get batch request', $subject, $serverError);
     }
 
     /**
