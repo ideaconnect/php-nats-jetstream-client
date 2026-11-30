@@ -55,6 +55,10 @@ of the next release that names the release and the entry it corrects.
 
 ### Testing & CI
 
+- `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
+  (#306): a guard that `serverAddressKey()` keeps the `:` between the host and the port, so two different
+  `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
+  entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
 - `[docs]` New `JetStreamInboxPrefixTest` (#283): over the scripted JetStream servers, each of the nine places that
   makes a JetStream inbox (fetch, pull consumer, Direct Get batch, durable and ephemeral push, ordered consumer and its
   recreate, KV watch, `keys()`, `history()`), with the prefix `acc` and with the default, asserting the whole subject
