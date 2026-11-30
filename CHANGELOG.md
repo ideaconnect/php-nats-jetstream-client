@@ -18,6 +18,17 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Documentation
+
+- `[docs]` Two corrections to the docs 2.38.0 shipped with its readers, and one example that uses them (#318).
+  - `StreamInfo::clusterName()`'s docblock said that a single server sends no `cluster`: it sends `cluster` with its
+    `leader` only, without a `name`, so the reader answers null there, as before.
+  - `TESTS.md` and the comment on `SubjectTest`'s rows said that k1 and k2 pin that the tokens after a `*` of the
+    filter are still compared: only k1 does (`*.bar` does not take `foo.baz`); k2 is the positive row beside it.
+  - The README's `onConsumerCreated` example reads `$info->numPending()` instead of the raw payload.
+
 ## [2.40.2] - 2026-11-30
 
 ### Upgrade notes
