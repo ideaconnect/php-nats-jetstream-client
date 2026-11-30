@@ -18,6 +18,54 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.36.6] - 2026-11-30
+
+### Security
+
+- **Discovered servers dialled with the identity their `connect_urls` entry chose, and without TLS behind a
+  `tls://` URL (#306).** Versions 2.3.0 through 2.36.5 dialled a server learned from INFO `connect_urls` with
+  whatever userinfo its entry carried, and URL credentials win over the configured `token`, `username` and
+  `password`: whoever could write `connect_urls` (a server of the cluster, or, up to 2.36.3, anyone able to rewrite
+  an INFO sent before TLS) chose the identity, and so the permissions and the account, the client logged in with
+  on a failover. The same versions dialled every discovered server `nats://`, so behind a `tls://` URL with neither
+  `tlsRequired` nor `tlsContext` the CONNECT with the credentials went out in cleartext to a peer whose INFO did not
+  require TLS, and a client keeping its credentials in the server URL failed over to a discovered server without
+  them. Fixed: a discovered server is dialled at its entry's address only, with the scheme and credentials of the
+  server whose INFO listed it, as nats.go v1.56.0 does. **Upgrading is recommended for anyone connecting to a
+  cluster**, and above all for clients with credentials in a server URL or behind a `tls://` URL. See the Fixed
+  entries below.
+
+### Upgrade notes
+
+- A cluster behind a `tls://` URL whose peers do not offer TLS now fails over only to peers that do: a discovered
+  server is dialled `tls://` behind a `tls://` URL, and a peer without TLS fails that dial instead of receiving the
+  CONNECT in cleartext. Give such peers TLS, or list the servers to dial in `servers`.
+
+### Fixed
+
+- `[bugfix]` The userinfo of an INFO `connect_urls` entry chose the identity the client logged in with (#306): an
+  entry such as `planted@host:4222` or `mallory:planted@host:4222` was dialled with that token or user and
+  password, which replaced the configured `token`, `username` and `password` for that server. An entry's userinfo is
+  now never used: the entry is kept without it, and `discoveredServers()` returns the entries as advertised,
+  without their userinfo. A list that differs from the last one only in its entries' userinfo is the same list and
+  emits no `DiscoveredServers` event.
+- `[bugfix]` Credentials in the server URL (`nats://alice:secret@n1:4222`, `nats://token@n1:4222`, #37) were lost on
+  a failover to a discovered server (#306): a discovered bare `host:port` was dialled with no credentials, and the
+  reconnect, or the lame-duck failover, ended in `Authorization Violation`. A discovered server now gets the
+  scheme and userinfo of the server whose INFO listed it, recorded when that INFO came, so a server listed by
+  another configured server gets that server's credentials, and one listed by a discovered server the credentials
+  that server inherited. `connectedUrl()` shows the URL dialled, so after such a failover it shows the inherited
+  credentials, as it shows a configured URL's own.
+- `[bugfix]` A server that lists itself in `connect_urls`, as nats-server does, added a twin of the configured entry
+  without its credentials (#306): with the configured URL `nats://alice:secret@n1:4222`, the pool became that URL,
+  `nats://n1:4222` and the peers, and a reconnect dialled that twin without credentials, which a server requiring
+  them refuses. Discovered entries are now compared with the pool by address (the host in lower case and the port,
+  4222 when none is given), and a configured server's address is dialled as configured.
+- `[bugfix]` Behind a `tls://` URL, a discovered server was dialled `nats://` (#306): with neither `tlsRequired` nor
+  `tlsContext` it was upgraded to TLS only when its own INFO said `tls_required`, so the CONNECT carrying the
+  credentials could go out in cleartext. It is now dialled with the scheme of the server that listed it, `tls://`
+  here. See the upgrade note above.
+
 ## [2.36.5] - 2026-11-30
 
 ### Upgrade notes
