@@ -181,11 +181,11 @@ final class ObjectStoreBucket
      * allowed - nats.go permits re-pointing an alias (a link stores no chunks, nothing is
      * orphaned) - or no record at all. The lookup does NOT swallow errors: a transient lookup
      * failure read as "name free" would let the publish overwrite a live object anyway - the exact
-     * loss this guard exists to prevent - so only a definitive 404 means free.
+     * loss this guard exists to prevent - so only a 404 for the record (not for the stream) means free.
      */
     private function assertNameFreeForLink(string $name): void
     {
-        // fetchInfo(swallowErrors: false) maps a definitive 404 to null and PROPAGATES everything
+        // fetchInfo(swallowErrors: false) maps a 404 for the record to null and PROPAGATES everything
         // else (a transient 503 must fail the addLink, not read as "name free").
         $existing = $this->fetchInfo($name, false);
 
@@ -767,6 +767,10 @@ final class ObjectStoreBucket
     /**
      * Retrieves object metadata only.
      *
+     * Returns null when the object has no record. A store whose stream does not exist (never created,
+     * or deleted since this handle was made) fails with a {@see JetStreamException} with code 404 and
+     * err_code {@see ApiErrCode::STREAM_NOT_FOUND} (#303).
+     *
      * @return Future<ObjectInfo|null>
      */
     public function info(string $name): Future
@@ -821,8 +825,9 @@ final class ObjectStoreBucket
 
     /**
      * Leader STREAM.MSG.GET read of the latest meta record under an exact meta SUBJECT, with the
-     * same metadata/seq hydration as {@see fetchInfo()} (which delegates here); a definitive 404
-     * maps to null, every other error propagates. list()'s per-subject 503 fallback must query the
+     * same metadata/seq hydration as {@see fetchInfo()} (which delegates here); a 404 maps to null
+     * unless it says the stream does not exist (err_code 10059, #303), and every other error
+     * propagates. list()'s per-subject 503 fallback must query the
      * subject the stream enumeration reported VERBATIM: decoding its token to a name and letting
      * the padded re-encode rebuild the subject is lossy for non-canonical (unpadded base64url)
      * tokens written by other clients - the rebuilt subject 404s and the record silently vanishes
@@ -833,7 +838,7 @@ final class ObjectStoreBucket
         try {
             $response = $this->requestStreamMessage($subject);
         } catch (JetStreamException $e) {
-            if ($e->getCode() === 404) {
+            if ($e->getCode() === 404 && $e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
                 return null;
             }
 
@@ -1219,11 +1224,18 @@ final class ObjectStoreBucket
     private function publishMeta(string $name, array $info): void
     {
         // The official Object Store meta schema declares `metadata` as a map with `omitempty`. PHP's
-        // json_encode([]) emits a JSON array (`"metadata":[]`), which the Go client cannot unmarshal into
+        // json_encode() of a list array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
+        // list (`"metadata":[]`, `"metadata":["x"]`), which the Go client cannot unmarshal into
         // map[string]string ("object-store meta information invalid"). Omit an empty map so the record
-        // stays interoperable with the `nats` CLI / nats.go (#109).
+        // stays interoperable with the `nats` CLI / nats.go (#109), and cast any other list metadata to a
+        // JSON object so keys 0, 1, ... survive the round trip too (#299). A non-list array (any other
+        // key, including one starting with a NUL byte) already serializes as a JSON object and is left
+        // alone: casting it to a stdClass would silently drop a NUL-leading name instead, since
+        // json_encode() skips such object properties as private or protected.
         if (($info['metadata'] ?? null) === []) {
             unset($info['metadata']);
+        } elseif (is_array($info['metadata'] ?? null) && array_is_list($info['metadata'])) {
+            $info['metadata'] = (object) $info['metadata'];
         }
 
         // Normalize a no-responders failure to JetStreamException(503) like jsRequest(), so a

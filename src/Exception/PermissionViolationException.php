@@ -24,12 +24,13 @@ namespace IDCT\NATS\Exception;
  * their own and are not covered: a refused pull of theirs still ends at its expiry.
  * The -ERR names the subject and not the publish: one left unread from an earlier refused publish to the subject
  * refuses a later request, or a pull that has received no message, to it as well, whatever the server did with that
- * request's own publish. A pull that has received a message is not refused: its own publish got through. It is
- * matched as the server writes it, so one the client cannot match to the subject it published to - one the account
- * maps to another subject, or one with a character Go writes as a \u escape (#259) - throws nothing: the request ends
- * with its TimeoutException, and the pull as one nothing answers, by default with its 408 at its expiry, or, with an
- * idle_heartbeat, with the missed-heartbeat JetStreamException (code 0) once two heartbeat intervals pass with
- * nothing, as before.
+ * request's own publish. A pull that has received a message is not refused: its own publish got through.
+ *
+ * Not thrown for a subject the account maps to another one: the server checks the permission on the mapped subject
+ * and names that one in the -ERR, not the subject the request or the pull published to (#259). Such a request
+ * still fails with its {@see TimeoutException} at its timeout, and such a pull ends as one nothing answers, by
+ * default with its 408 at its expiry, or, with an idle_heartbeat, with the missed-heartbeat JetStreamException
+ * (code 0) once two heartbeat intervals pass with nothing.
  */
 final class PermissionViolationException extends NatsException
 {

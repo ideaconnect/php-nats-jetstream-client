@@ -2545,6 +2545,114 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
+     * get()'s STREAM.MSG.GET fallback fails when the bucket's stream does not exist (#303), instead of
+     * reading the server's 404 "stream not found" (err_code 10059) as a missing key.
+     */
+    public function testGetFallbackFailsWhenTheBucketDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, [
+            $this->kvDirectStatus(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->keyValue('cfg')->get('theme')->await();
+            self::fail('a bucket whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * get()'s STREAM.MSG.GET fallback still returns null for the server's other 404, "no message
+     * found" (err_code 10037), a real server's reply for a missing key.
+     */
+    public function testGetFallbackReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, [
+            $this->kvDirectStatus(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $entry = $client->jetStream()->keyValue('cfg')->get('theme')->await();
+
+        self::assertNull($entry);
+    }
+
+    /**
+     * getRevision() fails when the bucket's stream does not exist (#303), instead of reading the
+     * server's 404 "stream not found" (err_code 10059) as a missing revision.
+     */
+    public function testGetRevisionFailsWhenTheBucketDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->keyValue('cfg')->getRevision('theme', 5)->await();
+            self::fail('a bucket whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * getRevision() still returns null for the server's other 404, "no message found" (err_code
+     * 10037), a real server's reply for an empty sequence.
+     */
+    public function testGetRevisionReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $entry = $client->jetStream()->keyValue('cfg')->getRevision('theme', 99)->await();
+
+        self::assertNull($entry);
+    }
+
+    /**
      * A STREAM.MSG.GET fallback nothing answers (status 503, no responders) fails with JetStreamException(503), as
      * every JetStream path reports no responders (#161). It used to let the connection's bare NatsException through.
      */

@@ -11,7 +11,6 @@ use Amp\DeferredCancellation;
 use Amp\Future;
 use Amp\TimeoutCancellation;
 use IDCT\NATS\Connection\Enum\ConnectionState;
-use IDCT\NATS\Connection\IncomingChunkResult;
 use IDCT\NATS\Core\Inbox;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
@@ -2645,7 +2644,7 @@ final class JetStreamContext
      * count) is refused, whichever publish the -ERR answers (as for requestMany(), #258). Frames that came ahead of the
      * -ERR and another fiber's read had not delivered yet are delivered first: a message among them counts as received,
      * and a terminal status among them decides as it would without the -ERR. A refusal whose subject the client cannot
-     * match to the pull's (an account's subject mapping, a name Go writes with \u escapes, #259) is not seen: the pull
+     * match to the pull's (an account's subject mapping, #259) is not seen: the pull
      * ends as one nothing answers, as an empty one at the deadline (the 408), or, with an `idle_heartbeat`, with the
      * missed-heartbeat JetStreamException (code 0) once two intervals pass with nothing. A server PING that the fetch's
      * own read brings in is answered without holding the fetch: it waits for the PONG's write only within its deadline,
@@ -2976,10 +2975,17 @@ final class JetStreamContext
      * drops every JetStream API reply from then on, before it stops the first consumer, and closes the connection
      * after the last; lame duck mode stops JetStream, whose API then answers nothing, before it tells the clients it is
      * going away (INFO `ldm`) and closes their connections over its lame duck duration. Measured on nats-server 2.15.2
-     * with 48 consumers on a file stream: after SIGTERM, pulls got 503 from about 100 ms on and every CONSUMER.INFO sent
-     * from then on went unanswered until the close, about 570 ms in; after SIGUSR2 (lame duck mode), pulls got 503 from
+     * with 48 consumers on a file stream, pulling from one of them: after SIGTERM, CONSUMER.INFO went unanswered from
+     * about 110 ms until the close, about 570 ms in, and the pulls got 503 between about 300 and 550 ms, at a different
+     * moment in each round, always after the API had gone silent; after SIGUSR2 (lame duck mode), pulls got 503 from
      * 50 ms on, CONSUMER.INFO went unanswered from 45 ms on, and the client read the lame duck INFO about 515 ms in,
-     * the connection staying open. The causes:
+     * the connection staying open. nats-server 2.14.10 and 2.15.3 changed both: a graceful stop closes the client
+     * connections before it stops JetStream, and lame duck mode keeps JetStream running until it has closed them, so
+     * a client of such a server sees its connection close and its pulls get no 503 from the stop. Measured on both
+     * with 48 consumers on a file stream: after SIGTERM the connection closed within 0.5 ms in 11 of 12 rounds and at
+     * 50 ms in one, before any 503; after SIGUSR2 the lame duck INFO came within 1 ms, and pulls and CONSUMER.INFO
+     * were answered as before. Releases before them, 2.15.0 to 2.15.2 and 2.12.15 among them, stop in the order
+     * described above. The causes:
      *
      *  - {@see NoRespondersCause::ConsumerNotFound} or {@see NoRespondersCause::StreamNotFound}: the 404 (err_code
      *    10014 or 10059; a 404 without err_code is taken for the consumer's).
@@ -2993,10 +2999,11 @@ final class JetStreamContext
      *    to - a pull gets the 503 again at once, and this answers ServerGoingAway at once, without asking.
      *  - {@see NoRespondersCause::NoAnswer}: nothing answered within the timeout, on a connection that stays: a user
      *    allowed to pull but not to ask for consumer info, a server too busy to answer, or a server whose graceful
-     *    stop takes longer than the timeout, as it closes the connections only once it has stopped every consumer. The
-     *    server refuses the question of such a user at once, with a permissions violation (read as soon as it comes
-     *    since client 2.30.0), and the connection is then watched until the timeout all the same, as a server going
-     *    away refuses it too: that user still tells a server going away from one that stays.
+     *    stop takes longer than the timeout, as one released before 2.14.10 and 2.15.3 closes the connections only
+     *    once it has stopped every consumer. The server refuses the question of such a user at once, with a
+     *    permissions violation (read as soon as it comes since client 2.30.0), and the connection is then watched
+     *    until the timeout all the same, as a server going away refuses it too: that user still tells a server going
+     *    away from one that stays.
      *
      * The question waits for its answer only while that connection stays. The client keeps a request waiting for its
      * reply across a reconnect, up to its timeout, but the server that would have answered this one is gone, and an
@@ -3034,43 +3041,26 @@ final class JetStreamContext
             $questionTime = new TimeoutCancellation(($timeoutMs ?? $this->client->options()->requestTimeoutMs) / 1000);
             $question = $this->client->request($subject, '{}', $timeoutMs, $giveUp->getCancellation());
 
-            while (true) {
-                try {
-                    $answer = $question->await(new TimeoutCancellation(self::NO_RESPONDERS_LOOK_SECONDS));
-
-                    break;
-                } catch (\Exception $failure) {
-                    if ($failure instanceof CancelledException && !$question->isComplete()) {
-                        // The look at the connection came due with the question still waiting.
-                        if (!$this->connectionLeftSince($generation)) {
-                            continue;
-                        }
-
-                        $giveUp->cancel();
-
-                        return NoRespondersCause::ServerGoingAway;
-                    }
-
-                    // The question ended unanswered: with the connection's exception, the request's timeout, its inbox
-                    // refused, or a write that failed on the new connection too (the raw transport error then). The
-                    // server had no responder for the question either when it says so: JetStream is not there to
-                    // answer it.
-                    if ($this->connectionLeftSince($generation)) {
-                        return NoRespondersCause::ServerGoingAway;
-                    }
-
-                    if ($failure instanceof PermissionViolationException) {
-                        return $this->watchTheConnectionUntil($generation, $questionTime);
-                    }
-
-                    return $failure instanceof NatsException && str_contains($failure->getMessage(), 'No responders')
-                        ? NoRespondersCause::JetStreamError
-                        : NoRespondersCause::NoAnswer;
-                }
-            }
+            $this->awaitWhileTheConnectionStays($generation, $question, $giveUp);
 
             if ($this->connectionLeftSince($generation)) {
                 return NoRespondersCause::ServerGoingAway;
+            }
+
+            try {
+                $answer = $question->await();
+            } catch (\Exception $failure) {
+                // The question ended unanswered: with the connection's exception, the request's timeout, its inbox
+                // refused, or a write that failed on the new connection too (the raw transport error then). The
+                // server had no responder for the question either when it says so: JetStream is not there to
+                // answer it.
+                if ($failure instanceof PermissionViolationException) {
+                    return $this->watchTheConnectionUntil($generation, $questionTime);
+                }
+
+                return $failure instanceof NatsException && str_contains($failure->getMessage(), 'No responders')
+                    ? NoRespondersCause::JetStreamError
+                    : NoRespondersCause::NoAnswer;
             }
 
             try {
@@ -3098,60 +3088,87 @@ final class JetStreamContext
      * waits: without a read, neither the close nor the lame duck INFO would be seen. Before client 2.30.0 the refused
      * question waited out its timeout, which watched the connection the same way.
      *
-     * It looks at the connection every 20 ms whatever the read does, as the question's wait does, with one read kept in
-     * flight across the looks and bounded by the question's time. The read has no subscription of its own, so no
-     * wake-up, and a read without one that is the first to notice a lost connection, or the lame duck INFO of a server
-     * naming another one, runs the reconnect or the failover itself and waits for all of it
-     * ({@see \IDCT\NATS\Connection\NatsConnection::readIncomingForOperation()}). Awaited only until the next look, it
-     * goes on in its own fiber, the look sees the connection left and the cause is ServerGoingAway, while the client
-     * still reconnects. Awaiting the read itself made the watch return only once the reconnect was over, past the
-     * question's time (#257). A read that consumed nothing is followed by a 1 ms pause, as in the client's other wait
-     * loops: on a transport whose idle read returns at once the watch would otherwise spin, and no timer of the process,
-     * the question's deadline included, would fire again (#256). The read still in flight when the watch returns is
-     * let go of: its wait on the socket, or for a reconnect another fiber runs, ends with the watch, a reconnect or a
-     * failover it runs itself goes on, and what it ends with is nobody's to handle.
+     * It looks at the connection every 20 ms whatever the reads do, the same way {@see awaitWhileTheConnectionStays()}
+     * watches the question's wait. The reads run one after another in a fiber of their own, each bounded by the
+     * question's time, until the watch ends them or the question's time is over. That fiber has no subscription of
+     * its own, so no wake-up, and a read without one that is the first to notice a lost connection, or the lame duck
+     * INFO of a server naming another one, runs the reconnect or the failover itself and waits for all of it
+     * ({@see \IDCT\NATS\Connection\NatsConnection::readIncomingForOperation()}). The fiber is awaited only until the
+     * next look, so when it is still inside such a read the look sees the connection left and the cause is
+     * ServerGoingAway, while the fiber keeps running the reconnect on its own (#257). A read that consumed nothing is
+     * followed by a 1 ms pause, as in the client's other wait loops: on a transport whose idle read returns at once
+     * the fiber would otherwise spin, and no timer of the process, the question's deadline included, would fire
+     * again (#256). Once the watch returns, $watchEnd is cancelled, which is $readTime's own end requested: a read of
+     * the fiber still waiting on the socket ends with it ({@see \IDCT\NATS\Connection\NatsConnection::readIncomingForOperation()}'s
+     * own cancellation), while a reconnect or a failover it is running itself goes on, unhandled
+     * (`testTheWatchsReadOfTheSocketEndsWithTheWatch`, `testAReconnectThatTheWatchsReadStartedMayFailAfterTheWatchHasReturned`).
      */
     private function watchTheConnectionUntil(int $generation, Cancellation $questionTime): NoRespondersCause
     {
         $watchEnd = new DeferredCancellation();
         $readTime = new CompositeCancellation($questionTime, $watchEnd->getCancellation());
-        /** @var Future<IncomingChunkResult>|null $read */
-        $read = null;
-
-        try {
-            while (!$this->connectionLeftSince($generation)) {
-                if ($questionTime->isRequested()) {
-                    return NoRespondersCause::NoAnswer;
-                }
-
-                $read ??= $this->client->readIncomingForOperation($readTime);
+        // The reads of the socket, one after the other until the question's time is over or the watch ends.
+        $reads = async(function () use ($readTime): void {
+            while (!$readTime->isRequested()) {
+                $pause = 0.0;
                 try {
-                    $result = $read->await(new CompositeCancellation($questionTime, new TimeoutCancellation(self::NO_RESPONDERS_LOOK_SECONDS)));
-                } catch (CancelledException) {
-                    // The look came due with the read still in flight, which goes on across the next look, or the
-                    // question's time is over, which ends the read too: look again.
-                    continue;
+                    if (!$this->client->readIncomingForOperation($readTime)->await()->consumedBytes) {
+                        // Nothing read - an idle transport whose read returns at once, or another fiber's read:
+                        // yield, so that the event loop goes on and the deadlines fire (#256).
+                        $pause = 0.001;
+                    }
                 } catch (\Throwable) {
-                    // A read that fails: the connection is gone, which the next look sees, or it stays, and a pause
-                    // keeps the watch from spinning.
-                    $read = null;
-                    delay(self::NO_RESPONDERS_LOOK_SECONDS);
-
-                    continue;
+                    // A read that fails: the connection is gone, which the look sees, or it stays, and a pause
+                    // keeps the reads from spinning. A read ended by the watch's time ends the loop.
+                    $pause = self::NO_RESPONDERS_LOOK_SECONDS;
                 }
 
-                $read = null;
-                if (!$result->consumedBytes) {
-                    // Nothing read - an idle transport whose read returns at once, or another fiber's read: yield, so
-                    // that the event loop goes on and the deadlines fire.
-                    delay(0.001);
+                if ($pause > 0.0) {
+                    try {
+                        delay($pause, cancellation: $readTime);
+                    } catch (CancelledException) {
+                        // The question's time is over, or the watch has ended.
+                    }
                 }
             }
+        });
 
-            return NoRespondersCause::ServerGoingAway;
+        try {
+            $this->awaitWhileTheConnectionStays($generation, $reads, $watchEnd, $questionTime);
         } finally {
             $watchEnd->cancel();
-            $read?->ignore();
+            $reads->ignore();
+        }
+
+        return $this->connectionLeftSince($generation) ? NoRespondersCause::ServerGoingAway : NoRespondersCause::NoAnswer;
+    }
+
+    /**
+     * Waits until $wait has completed, $until is over, or the connection that was current at $generation has left,
+     * looking at the connection every 20 ms whatever $wait does. It returns with $wait still running in two cases:
+     * the connection has left, and $stop is cancelled, which ends $wait; or $until is over, and $wait is the
+     * caller's to end.
+     *
+     * @param Future<mixed> $wait
+     */
+    private function awaitWhileTheConnectionStays(int $generation, Future $wait, DeferredCancellation $stop, ?Cancellation $until = null): void
+    {
+        while (!$wait->isComplete() && !($until?->isRequested() ?? false)) {
+            if ($this->connectionLeftSince($generation)) {
+                // No test tells this apart from the callers' own cancel: the watch cancels $stop in its finally
+                // right after this returns, and the diagnosis returns at once and drops it (a DeferredCancellation
+                // cancels in its destructor). It is kept so that the helper ends $wait itself once the connection
+                // has left, whatever its caller does next.
+                $stop->cancel();
+
+                return;
+            }
+
+            try {
+                $wait->await(new TimeoutCancellation(self::NO_RESPONDERS_LOOK_SECONDS));
+            } catch (\Throwable) {
+                // The look came due, or $wait ended with an error, which its caller reads: look again.
+            }
         }
     }
 
@@ -5555,6 +5572,30 @@ final class JetStreamContext
     }
 
     /**
+     * Returns $config with a list `metadata` (empty or keyed 0, 1, ...) cast to a JSON object, so it
+     * serializes as `{}` or `{"0":"x"}` instead of `[]` or `["x"]`: the server's `metadata` is
+     * `map[string]string`, and `json_encode()` of such an array always emits a JSON list, which the
+     * server refuses the whole create/update for (#299). An array that is not a list (any non-list key,
+     * including one starting with a NUL byte) already serializes as a JSON object and is left alone:
+     * `json_encode()` of the cast `stdClass` would silently drop a NUL-leading name instead, since it
+     * skips such object properties as private or protected. Anything that is not an array, such as a
+     * `stdClass` a caller passed through `set('metadata', ...)` (e.g. symfony-nats-messenger's own
+     * `array_is_list()` workaround), is left unchanged too. Only the config sent to {@see requestJson()}
+     * is affected; {@see FeatureSupport::assertHonored()} keeps getting the caller's $config, unmodified.
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    private static function withJsonObjectMetadata(array $config): array
+    {
+        if (is_array($config['metadata'] ?? null) && array_is_list($config['metadata'])) {
+            $config['metadata'] = (object) $config['metadata'];
+        }
+
+        return $config;
+    }
+
+    /**
      * Sends a stream create or update request and returns the server's answer. A server older than a
      * version-gated field of $config does not reject the field by default, it drops it (#266), so the call
      * fails when the server's reply does not confirm such a field: the returned config lacks it, or the
@@ -5569,7 +5610,7 @@ final class JetStreamContext
      */
     private function requestStreamChange(string $subject, string $name, array $config): StreamInfo
     {
-        $response = $this->requestJson($subject, $config);
+        $response = $this->requestJson($subject, self::withJsonObjectMetadata($config));
 
         FeatureSupport::assertHonored(
             $config,
@@ -5589,7 +5630,7 @@ final class JetStreamContext
      */
     private function requestConsumerChange(string $subject, string $stream, array $config): ConsumerInfo
     {
-        $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => $config]);
+        $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => self::withJsonObjectMetadata($config)]);
 
         // The consumer's name comes from the reply, which describes what exists, else from the request's
         // durable name; an ephemeral consumer whose reply carries no name is described by its stream.
