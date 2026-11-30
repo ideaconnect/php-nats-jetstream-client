@@ -24,7 +24,7 @@ use PHPUnit\Framework\TestCase;
  * chunk is the connection's own and is handled as any other chunk: its PING is answered, and an INFO behind the notice
  * applies. Only a LameDuck listener that closes the connection itself ends it while the chunk is handled: the rest of
  * the chunk is then the closed connection's, its PING not answered on the closed transport and its messages gone with
- * the connection. Up to 2.36.1 the notice failed the connection over (#47), and this class pinned what became of the
+ * the connection. Up to 2.37.0 the notice failed the connection over (#47), and this class pinned what became of the
  * remainder on the server the connection moved to; those tests went with the failover.
  *
  * The guards run over `tests/Support/FakeTransport.php`; the close over the scripted server in
@@ -69,7 +69,7 @@ final class LameDuckChunkRemainderTest extends TestCase
 
     /**
      * No failover - reconnect disabled, a pool of one, or reconnect enabled with the INFO naming another server, which
-     * failed over up to 2.36.1 - and [INFO ldm | PING | INFO stale] is handled as any other chunk: LameDuck is emitted,
+     * failed over up to 2.37.0 - and [INFO ldm | PING | INFO stale] is handled as any other chunk: LameDuck is emitted,
      * the PING is answered on the only connection, and the stale INFO applies.
      */
     #[DataProvider('connectionsThatDoNotFailOver')]

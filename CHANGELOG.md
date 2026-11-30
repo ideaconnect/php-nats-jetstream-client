@@ -51,7 +51,7 @@ of the next release that names the release and the entry it corrects.
   `request()`, a JetStream `publish()` and a `fetchBatch()` of one with the lame-duck notice alone and the reply 50 ms
   later on the same session; each gets its reply with no second dial, your own `processIncoming()` of the notice
   dials nothing, the connection is still on the first server 0.3 s after the reply, and the server's close then
-  reconnects once, to the server the notice named. Each fails on 2.36.1. Removed with the failover:
+  reconnects once, to the server the notice named. Each fails on 2.37.0. Removed with the failover:
   `OperationReadLameDuckFailoverTest`, `ListenerOperationFailoverTest`, the failover tests of
   `LameDuckChunkRemainderTest` and `LameDuckAuthenticationReportingTest`,
   `NatsConnectionTest::testLameDuckWithFailoverEmitsErrorWhenRecoveryFails`,
