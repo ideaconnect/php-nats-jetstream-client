@@ -23,10 +23,10 @@ of the next release that names the release and the entry it corrects.
 ### Upgrade notes
 
 - A stalled `FastPublisher::add()` whose reconnect takes longer than the ack timeout now ends with a
-  `TimeoutException` at the ack timeout and closes the batch (#322). In 2.39.0 the call threw the server's fatal
-  `-ERR` (or the connection's error) at the end of one wait, a third of the ack timeout, and left the batch open with
-  the call's message in it. A stalled `add()` whose client reconnects within the ack timeout now returns once the ack
-  arrives instead of throwing, and a nonfatal `-ERR` read in a stall goes to the `errorListener` instead of failing
+  `TimeoutException` at the ack timeout and closes the batch (#322). In 2.39.0 and 2.39.1 the call threw the server's
+  fatal `-ERR` (or the connection's error) at the end of one wait, a third of the ack timeout, and left the batch open
+  with the call's message in it. A stalled `add()` whose client reconnects within the ack timeout now returns once the
+  ack arrives instead of throwing, and a nonfatal `-ERR` read in a stall goes to the `errorListener` instead of failing
   the call.
 
 ### Fixed
@@ -55,10 +55,6 @@ of the next release that names the release and the entry it corrects.
 
 ### Testing & CI
 
-- `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
-  (#306): a guard that `serverAddressKey()` keeps the `:` between the host and the port, so two different
-  `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
-  entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
 - `[docs]` `FastPublisherTest` (#322): `testAFatalErrInAStallWaitsOnAcrossTheReconnectForTheAck` and
   `testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckWaitsOnAcrossTheReconnect` replace
   `testAReadThatFailsInAStallLeavesTheBatchOpenForTheNextCall` and
@@ -82,6 +78,57 @@ of the next release that names the release and the entry it corrects.
 - `[docs]` README "Fast-ingest Batch Publish", "Older servers": a default 2.10 or a non-strict 2.11 server has
   created the stream without `allow_batched` by the time `createStream(..., ['allow_batched' => true])` throws its
   `UnsupportedFeatureException`; inspect it before you change or delete it (#322).
+
+## [2.39.1] - 2026-11-30
+
+### Upgrade notes
+
+- Every inbox JetStream subscribes to starts with `NatsOptions::inboxPrefix` now (#283). With the default prefix,
+  `_INBOX`, no subject changes. A connection with a custom `inboxPrefix` whose subscribe grants or account exports
+  reach the JetStream inboxes by their old names (`_INBOX.JS.*`, `_INBOX.KV.*`) has to grant or export `<prefix>.>`
+  instead. `<prefix>.*.*` is not enough: it covers the request inbox, `<prefix>.<id>.*`, but not
+  `<prefix>.JS.FETCH.<id>` or `<prefix>.JS.PULL.<id>.*`. Until the grant covers them, `request()` works,
+  `fetchBatch()`, `fetchNext()` and `directGetBatch()` throw a `ConnectionException` at once and
+  `pullConsumer()->handle()` a `JetStreamException`, each naming the subject; `keys()` and `history()` throw a
+  `JetStreamException` "... stalled: no progress" once their progress timeout is over; and a `watch()`, an ordered
+  consumer or a push subscription without a `deliverSubject` receives nothing, the violation ("Permissions Violation
+  for Subscription to ...") reaching the error listener only.
+
+### Fixed
+
+- `[bugfix]` JetStream's reply and delivery inboxes follow `NatsOptions::inboxPrefix`, as the request inbox always
+  did (#283): `<inboxPrefix>.JS.FETCH.<id>` for `fetchBatch()` and `fetchNext()`, `<inboxPrefix>.JS.PULL.<id>.*` for
+  `pullConsumer()->handle()`, `<inboxPrefix>.JS.DGET.<id>` for `directGetBatch()` and `directGetLastForSubjects()`,
+  `<inboxPrefix>.JS.PUSH.<id>` for `subscribePushConsumer()` and `subscribeEphemeralPushConsumer()` without a
+  `deliverSubject`, `<inboxPrefix>.JS.ORD.<id>` for `subscribeOrderedConsumer()` (its first subscription and every
+  recreate) and the `watch()` of KeyValue and Object Store, `<inboxPrefix>.KV.KEYS.<id>` for `keys()` and
+  `<inboxPrefix>.KV.HIST.<id>` for `history()`. Each of them started with a fixed `_INBOX.` literal, so a user who
+  may subscribe only under its own prefix (`permissions: { subscribe: { allow: ["acc.>"] } }`, `inboxPrefix: 'acc'`)
+  could not fetch, pull, read a Direct Get batch, list keys, read a key's history, or receive anything on a watch, an
+  ordered consumer or a push subscription, and an account import had to export four `_INBOX.*` prefixes that every
+  client of the library shares, which handed the exporting account's own deliveries to the importing account as well.
+  One grant of `<prefix>.>`, or one stream export of `<prefix>.>` per importing account, now covers them all. The
+  pull consumer's permission error names the wildcard in use, `"<inboxPrefix>.JS.PULL.>"`, in place of
+  `"_INBOX.JS.PULL.>" (or the configured inbox prefix)`. Strictly a `[bc-break]` for a setup with a custom prefix
+  whose grants or exports name the old subjects (see the upgrade note), flagged `[bugfix]` per the note above: the
+  option failed at the one job it is set for. The README's option table, Request/Reply (what to grant) and "Account
+  imports" (one prefix export in place of the four) say so.
+
+### Testing & CI
+
+- `[docs]` New `testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers` in `DiscoveredServerCredentialsTest`
+  (#306): a guard that `serverAddressKey()` keeps the `:` between the host and the port, so two different
+  `host:port` pairs whose digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two pool
+  entries. Catches the `:` of an address key dropped or moved in front of the host (#315).
+- `[docs]` New `JetStreamInboxPrefixTest` (#283): over the scripted JetStream servers, each of the nine places that
+  makes a JetStream inbox (fetch, pull consumer, Direct Get batch, durable and ephemeral push, ordered consumer and its
+  recreate, KV watch, `keys()`, `history()`), with the prefix `acc` and with the default, asserting the whole subject
+  by pattern, the subscription the client writes and, for a push delivery, the `deliver_subject` of the consumer it
+  creates. Each of them fails with `acc` when its own site is left on the `_INBOX.` literal.
+  `PullPipelineTest::testPermissionRejectedPullInboxFailsFastInsteadOfSpinning` runs with both prefixes and pins the
+  new wording. New live `InboxPrefixIntegrationTest`, over the new user `prefixed-user` of `build/nats/userpass.conf`,
+  who may subscribe under `acc.>` only: the seven calls that failed for such a user, each of which fails without this
+  change.
 
 ## [2.39.0] - 2026-11-30
 
