@@ -7,6 +7,7 @@ namespace IDCT\NATS\Tests\Unit;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\JetStream\ObjectStore\ObjectData;
 use IDCT\NATS\JetStream\ObjectStore\ObjectInfo;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreBucket;
@@ -16,6 +17,7 @@ use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ServerWithoutBatchedDirectGet;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
 
 final class ObjectStoreBucketTest extends TestCase
 {
@@ -470,11 +472,11 @@ final class ObjectStoreBucketTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
-        // With no chunk to await first, the meta publish is issued before the concurrent lookup, so
-        // the mux replies arrive meta-ack first, then the not-found lookup (FIFO by write order).
+        // The lookup is awaited before the meta is written (#325), so the mux replies arrive the
+        // not-found lookup first, then the meta ack (FIFO by write order).
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -756,11 +758,11 @@ final class ObjectStoreBucketTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
-        // The tombstone publish is issued before the concurrent lookup (no chunk to await first), then
-        // the purge; mux replies arrive in that write order.
+        // The lookup is awaited before the tombstone is written (#325), then the purge; mux replies
+        // arrive in that write order.
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])), $this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])),
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])), $this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen('{"success":true,"purged":1}'), '{"success":true,"purged":1}'),
         ]);
 
@@ -2380,11 +2382,11 @@ final class ObjectStoreBucketTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
-        // delete() publishes the tombstone before awaiting the concurrent lookup, then purges - so the
-        // mux replies arrive tombstone-ack, lookup, purge (FIFO by write order, not the old sid order).
+        // delete() awaits the lookup before it publishes the tombstone (#325), then purges - so the mux
+        // replies arrive lookup, tombstone-ack, purge (FIFO by write order).
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),  // tombstone ack
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($meta), $meta),                       // existing-object lookup
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),  // tombstone ack
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($purgeError), $purgeError),            // purge -> error (swallowed)
         ]);
 
@@ -2394,6 +2396,8 @@ final class ObjectStoreBucketTest extends TestCase
         $deleted = $client->jetStream()->objectStore('assets')->delete('logo.txt')->await();
 
         self::assertTrue($deleted->deleted);
+        // The purge was made and failed: a script in the wrong order would skip it and pass anyway.
+        self::assertStringContainsString('$O.assets.C.delnuidfail', implode('', $transport->writes));
     }
 
     /**
@@ -2442,8 +2446,8 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),        // tombstone ack
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($lookupError), $lookupError),               // lookup -> 500 swallowed
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($lookupError), $lookupError),               // lookup -> 500 swallowed
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),        // tombstone ack
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -2466,8 +2470,8 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($publishError), $publishError),            // tombstone publish -> error
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),    // lookup -> 404
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),    // lookup -> 404
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($publishError), $publishError),            // tombstone publish -> error
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -4420,5 +4424,366 @@ final class ObjectStoreBucketTest extends TestCase
         $writes = implode('', $transport->writes);
         self::assertSame(1, substr_count($writes, 'multi_last'), 'the batched request is tried once');
         self::assertStringContainsString('"last_by_subj":"$O.assets.M.' . $readmeEnc . '"', $writes, 'the fan-out reads each object');
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // #325: a meta whose outcome is unknown, the previous revision's purge and lookup, the lookup's order
+    // ---------------------------------------------------------------------------------------------
+
+    private const OLD_NUID = 'oldnuid325';
+
+    private const LOOKUP = '$JS.API.STREAM.MSG.GET.OBJ_assets';
+
+    private const PURGE = '$JS.API.STREAM.PURGE.OBJ_assets';
+
+    private const META = '$O.assets.M.';
+
+    /** @return iterable<string, array{string}> */
+    public static function uploads(): iterable
+    {
+        yield 'put()' => ['put'];
+        yield 'putStream()' => ['putStream'];
+    }
+
+    /**
+     * A meta whose answer never comes may have been stored: the upload purges nothing, neither its own chunks nor
+     * the previous revision's, and the TimeoutException goes through as it is (#325). It used to purge the new
+     * chunks, which a stored meta names, and leave a meta whose object get() cannot read.
+     */
+    #[DataProvider('uploads')]
+    public function testAnUploadWhoseMetaGetsNoAnswerPurgesNothing(string $method): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => null], [], $log);
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->upload($bucket, $method, 'abcdefghij');
+            self::fail('a meta whose answer never comes must fail the upload');
+        } catch (TimeoutException) {
+            // The outcome is unknown: the meta may be stored.
+        }
+
+        self::assertCount(3, $this->uploadedNuids($transport), 'three chunks went out under one NUID');
+        self::assertContains('write ' . self::META . $this->encodeName('logo.txt'), $log);
+        self::assertSame([], $this->purgedNuids($transport), 'no chunks are purged when the meta may be stored');
+    }
+
+    /**
+     * A meta the server refuses was not stored: the new chunks are purged, and only those (#325 keeps this).
+     */
+    #[DataProvider('uploads')]
+    public function testAnUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks(string $method): void
+    {
+        $refusal = '{"error":{"code":400,"err_code":10054,"description":"message size exceeds maximum allowed"}}';
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => $refusal, self::PURGE => '{"success":true,"purged":3}'], [], $log);
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->upload($bucket, $method, 'abcdefghij');
+            self::fail('a refused meta must fail the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame(10054, $e->getErrCode());
+        }
+
+        $nuids = array_values(array_unique($this->uploadedNuids($transport)));
+        self::assertCount(1, $nuids);
+        self::assertSame($nuids, $this->purgedNuids($transport), 'the new chunks are purged, the previous revision is kept');
+    }
+
+    /**
+     * A meta that cannot be encoded never left the client: the new chunks are purged (#325 keeps this), and the
+     * JsonException goes through.
+     */
+    #[DataProvider('uploads')]
+    public function testAnUploadWhoseMetaCannotBeEncodedPurgesTheNewChunks(string $method): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::PURGE => '{"success":true,"purged":3}'], [], $log);
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->upload($bucket, $method, 'abcdefghij', ['bad' => "\xff"]);
+            self::fail('a meta that cannot be encoded must fail the upload');
+        } catch (\JsonException) {
+            // The meta was never written.
+        }
+
+        $nuids = array_values(array_unique($this->uploadedNuids($transport)));
+        self::assertCount(1, $nuids);
+        self::assertSame($nuids, $this->purgedNuids($transport));
+        self::assertNotContains('write ' . self::META . $this->encodeName('logo.txt'), $log);
+    }
+
+    /**
+     * The previous revision's purge whose answer never comes does not fail an overwrite that was stored (#325): put()
+     * returns the new object.
+     */
+    public function testAPutWhosePurgeOfThePreviousRevisionGetsNoAnswerReturnsTheObject(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => $this->pubAck(9), self::PURGE => null], [], $log);
+        $client = $this->quickClient($transport);
+
+        $stored = $client->jetStream()->objectStore('assets')->put('logo.txt', 'new')->await();
+
+        self::assertSame('logo.txt', $stored->name);
+        self::assertSame(3, $stored->size);
+        self::assertSame([self::OLD_NUID], $this->purgedNuids($transport), 'the purge went out and was not answered');
+    }
+
+    /**
+     * The same for delete(): the tombstone is stored, and a purge whose answer never comes does not fail it (#325).
+     */
+    public function testADeleteWhosePurgeGetsNoAnswerReturnsTheTombstone(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => $this->pubAck(9), self::PURGE => null], [], $log);
+        $client = $this->quickClient($transport);
+
+        $deleted = $client->jetStream()->objectStore('assets')->delete('logo.txt')->await();
+
+        self::assertTrue($deleted->deleted);
+        self::assertSame([self::OLD_NUID], $this->purgedNuids($transport), 'the purge went out and was not answered');
+    }
+
+    /**
+     * The previous revision's lookup whose answer never comes does not fail the put (#325): it is stored, and nothing
+     * is purged, since no previous revision is known.
+     */
+    public function testAPutWhoseLookupGetsNoAnswerReturnsTheObjectAndPurgesNothing(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => null, self::META => $this->pubAck(9)], [], $log);
+        $client = $this->quickClient($transport);
+
+        $stored = $client->jetStream()->objectStore('assets')->put('logo.txt', 'new')->await();
+
+        self::assertSame('logo.txt', $stored->name);
+        self::assertContains('write ' . self::LOOKUP, $log);
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /**
+     * A lookup refused for lack of permission does not fail the put either (#325): every NatsException of the lookup
+     * means "no previous revision known", not only a JetStreamException or a timeout.
+     */
+    public function testAPutWhoseLookupIsRefusedReturnsTheObjectAndPurgesNothing(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $refusal = "-ERR 'Permissions Violation for Publish to \"" . self::LOOKUP . "\"'\r\n";
+        $this->answerBySubject($transport, [self::LOOKUP => $refusal, self::META => $this->pubAck(9)], [], $log);
+        $client = $this->quickClient($transport);
+
+        $stored = $client->jetStream()->objectStore('assets')->put('logo.txt', 'new')->await();
+
+        self::assertSame('logo.txt', $stored->name);
+        self::assertContains('write ' . self::LOOKUP, $log);
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function writesThatReplaceAnObject(): iterable
+    {
+        yield 'delete()' => ['delete'];
+        yield 'put() of an empty object' => ['empty put'];
+        yield 'putStream() with chunks' => ['putStream'];
+    }
+
+    /**
+     * The previous revision's lookup has its answer before the new meta is written, however late that answer comes
+     * (#325). A lookup that reached the server after the meta read the new record: after delete() the tombstone,
+     * whose NUID is empty, so the deleted object's chunks were never purged, and after an empty put() the new meta.
+     * Here the lookup's answer is held back 50 ms.
+     */
+    #[DataProvider('writesThatReplaceAnObject')]
+    public function testThePreviousRevisionIsReadBeforeTheNewMetaIsWritten(string $write): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject(
+            $transport,
+            [self::LOOKUP => $this->previousRevision(), self::META => $this->pubAck(9), self::PURGE => '{"success":true,"purged":4}'],
+            [self::LOOKUP => 0.05],
+            $log,
+        );
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        match ($write) {
+            'delete' => $bucket->delete('logo.txt')->await(),
+            'empty put' => $bucket->put('logo.txt', '')->await(),
+            default => $this->upload($bucket, 'putStream', 'abcdefghij'),
+        };
+
+        $answered = array_search('answer ' . self::LOOKUP, $log, true);
+        $metaWritten = array_search('write ' . self::META . $this->encodeName('logo.txt'), $log, true);
+        self::assertIsInt($answered, 'the lookup was answered');
+        self::assertIsInt($metaWritten, 'the meta was written');
+        self::assertLessThan($metaWritten, $answered, 'the lookup is answered before the meta is written: ' . implode(', ', $log));
+        self::assertSame([self::OLD_NUID], $this->purgedNuids($transport));
+    }
+
+    private function scriptedServer(): FakeTransport
+    {
+        return new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+    }
+
+    /** A connected client with a short request timeout, for the answers that never come. */
+    private function quickClient(FakeTransport $transport): NatsClient
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 300), $transport));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** The STREAM.MSG.GET answer of the object's previous revision: four chunks under OLD_NUID. */
+    private function previousRevision(): string
+    {
+        return $this->metaGetResponse('logo.txt', ['nuid' => self::OLD_NUID, 'size' => 16, 'chunks' => 4, 'digest' => $this->digestOf('0123456789abcdef')]);
+    }
+
+    /**
+     * Uploads $data as logo.txt with put() or putStream() (in blocks of 3 bytes).
+     *
+     * @param array<string,string> $metadata
+     */
+    private function upload(ObjectStoreBucket $bucket, string $method, string $data, array $metadata = []): ObjectInfo
+    {
+        if ($method === 'put') {
+            return $bucket->put('logo.txt', $data, $metadata)->await();
+        }
+
+        $blocks = $data === '' ? [] : str_split($data, 3);
+        $index = 0;
+
+        return $bucket->putStream('logo.txt', static function () use (&$index, $blocks): ?string {
+            return $blocks[$index++] ?? null;
+        }, $metadata)->await();
+    }
+
+    /**
+     * A scripted server that answers each request by its subject, not in the order the requests are written (#325),
+     * so that a test does not encode the order it checks. $answers maps a subject prefix to the reply's body: null
+     * takes the request and never answers it (the answer lost), and a value starting with "-ERR" is sent as that
+     * frame. Chunk publishes are acked with rising sequences. $hold delays the answer to a prefix by that many
+     * seconds. $log gets "write <subject>" for each request as it is written and "answer <subject>" for each held
+     * answer as it is delivered to the read queue.
+     *
+     * @param array<string, string|null> $answers
+     * @param array<string, float> $hold
+     * @param list<string> $log
+     */
+    private function answerBySubject(FakeTransport $transport, array $answers, array $hold, array &$log): void
+    {
+        $base = null;
+        $sequence = 0;
+
+        $transport->onWrite = function (string $bytes) use ($transport, $answers, $hold, &$log, &$base, &$sequence): array {
+            $head = strtok($bytes, "\r\n");
+            if ($head === false) {
+                return [];
+            }
+
+            $tokens = explode(' ', $head);
+            if ($tokens[0] === 'SUB') {
+                $subject = $tokens[1] ?? '';
+                if (str_starts_with($subject, '_INBOX.') && str_ends_with($subject, '.*')) {
+                    $base = substr($subject, 0, -1);
+                }
+
+                return [];
+            }
+
+            if ($base === null || ($tokens[0] !== 'PUB' && $tokens[0] !== 'HPUB')) {
+                return [];
+            }
+
+            $subject = $tokens[1] ?? '';
+            $replyTo = $tokens[2] ?? '';
+            if (!str_starts_with($replyTo, $base)) {
+                return [];
+            }
+
+            $log[] = 'write ' . $subject;
+
+            $prefix = null;
+            foreach (array_keys($answers) as $candidate) {
+                if (str_starts_with($subject, $candidate)) {
+                    $prefix = $candidate;
+
+                    break;
+                }
+            }
+
+            if ($prefix !== null) {
+                $answer = $answers[$prefix];
+            } elseif (str_starts_with($subject, '$O.assets.C.')) {
+                $answer = $this->pubAck(++$sequence);
+            } else {
+                $answer = null;
+            }
+
+            if ($answer === null) {
+                return [];
+            }
+
+            $frame = str_starts_with($answer, '-ERR')
+                ? $answer
+                : sprintf("MSG %s 1 %d\r\n%s\r\n", $replyTo, strlen($answer), $answer);
+
+            if ($prefix !== null && isset($hold[$prefix])) {
+                EventLoop::delay($hold[$prefix], static function () use ($transport, $frame, $subject, &$log): void {
+                    $log[] = 'answer ' . $subject;
+                    $transport->pushReadChunk($frame);
+                });
+
+                return [];
+            }
+
+            return [$frame];
+        };
+    }
+
+    /** @return list<string> the NUID of every chunk publish written, one entry per chunk */
+    private function uploadedNuids(FakeTransport $transport): array
+    {
+        $nuids = [];
+        foreach ($transport->writes as $write) {
+            if (preg_match('/^PUB \$O\.assets\.C\.(\S+) /', $write, $match) === 1) {
+                $nuids[] = $match[1];
+            }
+        }
+
+        return $nuids;
+    }
+
+    /** @return list<string> the NUID each STREAM.PURGE written filters on, in write order */
+    private function purgedNuids(FakeTransport $transport): array
+    {
+        $nuids = [];
+        foreach ($transport->writes as $write) {
+            if (str_starts_with($write, 'PUB ' . self::PURGE . ' ')
+                && preg_match('/"filter":"\$O\.assets\.C\.([^"]+)"/', $write, $match) === 1) {
+                $nuids[] = $match[1];
+            }
+        }
+
+        return $nuids;
     }
 }

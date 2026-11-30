@@ -2055,6 +2055,51 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * delete() and an overwrite with an empty object purge the previous revision's chunks (#325). Their lookup of the
+     * previous revision used to reach the server after the new meta, read the new record (the tombstone, whose NUID
+     * is empty, or the empty object's meta) and purge nothing. An overwrite with data is the control.
+     */
+    public function testJetStreamObjectStoreDeleteAndEmptyOverwritePurgeThePreviousChunks(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'op' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), $bucket, 4096);
+        $store->create()->await();
+
+        $writes = [
+            'delete()' => static fn(): mixed => $store->delete('o')->await(),
+            'put() of an empty object' => static fn(): mixed => $store->put('o', '')->await(),
+            'put() of 4 chunks' => static fn(): mixed => $store->put('o', random_bytes(4 * 4096))->await(),
+        ];
+        foreach ($writes as $what => $write) {
+            $previous = $store->put('o', random_bytes(4 * 4096))->await();
+            self::assertSame(4, $this->storedChunks($client, $bucket, $previous->nuid), $what . ': the previous revision is stored in 4 chunks');
+
+            $write();
+
+            self::assertSame(0, $this->storedChunks($client, $bucket, $previous->nuid), $what . ' purges the previous revision\'s chunks');
+        }
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /** How many messages the Object Store's stream holds on the chunk subject of $nuid (STREAM.INFO with a subjects_filter). */
+    private function storedChunks(NatsClient $client, string $bucket, string $nuid): int
+    {
+        $subject = '$O.' . $bucket . '.C.' . $nuid;
+        $reply = $client->request('$JS.API.STREAM.INFO.OBJ_' . $bucket, json_encode(['subjects_filter' => $subject], JSON_THROW_ON_ERROR))->await();
+        /** @var array{state?: array{subjects?: array<string,int>}} $info */
+        $info = json_decode($reply->payload, true, 512, JSON_THROW_ON_ERROR);
+
+        return $info['state']['subjects'][$subject] ?? 0;
+    }
+
+    /**
      * Verifies Object Store watch() delivers live updates over a JetStream push consumer and exposes
      * each update's stream sequence as the ObjectInfo revision.
      */
