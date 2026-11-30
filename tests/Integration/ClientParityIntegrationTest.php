@@ -679,6 +679,56 @@ final class ClientParityIntegrationTest extends TestCase
     }
 
     /**
+     * #299: an empty or 0/1-keyed array `metadata` must round-trip through addStream()/addConsumer() on a live
+     * server. `main` refused the whole create for both shapes: json_encode() of an array - even a non-empty
+     * one keyed 0, 1, ... - always emits a JSON list, which the server's `metadata` (`map[string]string`)
+     * cannot unmarshal. "Contains", not "equals": the server adds its own `_nats.*` keys from 2.11 on.
+     */
+    public function testArrayMetadataRoundTripsThroughTypedBuilders(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $stream = 'IT_' . strtoupper(bin2hex(random_bytes(3)));
+        $subject = 'it.' . strtolower($stream) . '.metadata';
+        $consumer = 'C_' . strtoupper(bin2hex(random_bytes(2)));
+        $client = $this->client();
+        $js = $client->jetStream();
+
+        $created = $js->addStream(
+            \IDCT\NATS\JetStream\Configuration\StreamConfiguration::create($stream)
+                ->subjects($subject)
+                ->metadata([]),
+        )->await();
+        self::assertSame($stream, $created->name);
+
+        $consumerInfo = $js->addConsumer(
+            $stream,
+            $this->consumerConfigWithMetadata($consumer, $subject, ['0' => 'x']),
+        )->await();
+        self::assertSame($consumer, $consumerInfo->name);
+        self::assertSame('x', $consumerInfo->raw['config']['metadata']['0'] ?? null);
+
+        $js->deleteConsumer($stream, $consumer)->await();
+        $js->deleteStream($stream)->await();
+        $client->disconnect()->await();
+    }
+
+    /**
+     * Builds a durable ConsumerConfiguration with its metadata typed `mixed`: the literal `['0' => 'x']` is
+     * `array<int,string>` to PHPStan (PHP stores the key '0' as int 0, #299's whole point), while metadata()'s
+     * own docblock says `array<string,string>` - exactly the caller-side mismatch the bug describes. Routing it
+     * through a `mixed` parameter keeps that mismatch out of the test above, without touching metadata()'s own
+     * type.
+     */
+    private function consumerConfigWithMetadata(string $consumer, string $subject, mixed $metadata): \IDCT\NATS\JetStream\Configuration\ConsumerConfiguration
+    {
+        return \IDCT\NATS\JetStream\Configuration\ConsumerConfiguration::create()
+            ->durable($consumer)
+            ->filterSubject($subject)
+            ->metadata($metadata);
+    }
+
+    /**
      * #35 - streamNames() and consumerNames() list names without the full info payload.
      */
     public function testStreamAndConsumerNames(): void
