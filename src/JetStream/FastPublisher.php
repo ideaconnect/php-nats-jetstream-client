@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\JetStream;
 
+use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\Future;
 use Amp\TimeoutCancellation;
+use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Core\Inbox;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
@@ -44,11 +46,17 @@ use function Amp\delay;
  * message, a control reply that is not JSON, and one of a type the client does not know.
  *
  * A call that fails leaves the batch open or closes it. Closed: the start's or the commit's message could not be
- * sent, a read failed while the start or the commit waited for the server (its reply may have been lost with the
- * connection), the server rejected the control inbox, an ack timeout. Open: an appended message could not be sent
- * (its batch sequence is not used), a read failed while a stalled add() waited (once the connection is back, the
- * next call goes on), the control inbox could not be subscribed for another reason (nothing was sent; the next
- * add() or commit() subscribes again).
+ * sent, a read failed or a ping could not be sent while the start or the commit waited for the server (its reply may
+ * have been lost with the connection), the client closed for good while a stalled add() waited, the server rejected
+ * the control inbox, an ack timeout. Open, and in neither case is the call's message in the batch: an appended message
+ * could not be sent (its batch sequence is not used), the control inbox could not be subscribed for another reason
+ * (nothing was sent; the next add() or commit() subscribes again). One exception: an overflow or a failing handler of
+ * another subscription that the options make fail operations, read in a stall, fails that add() with the batch open
+ * and its message in it.
+ *
+ * A stalled add() waits across a reconnect, its message already sent: a fatal -ERR or a lost connection does not end
+ * it, a ping that cannot be sent while the client reconnects is skipped, and a ping after the reconnect recovers an ack
+ * lost with the old connection. A nonfatal -ERR goes to the client's error listener. The ack timeout bounds the wait.
  *
  * Not safe for concurrent use: await each add(), commit() and close() before the next one (one fiber per
  * publisher). A call made while another is still running fails without sending anything. A batch the server has not
@@ -446,11 +454,20 @@ final class FastPublisher
      * Reads the connection until $satisfied, within one ack timeout in all. With $ping, pings the batch every third
      * of the timeout. On the timeout the batch is given up: closed, its inbox released.
      *
-     * A read that fails (a fatal -ERR, a connection lost for good) fails the call with its error. With
-     * $readFailureClosesTheBatch (the start, the commit) the batch is given up as well: the server's first reply or
-     * its PubAck may have been lost with the connection, and nothing may be sent after either. Without it (a stalled
-     * add(), the wait for the PubAck of a batch the server is ending) the batch stays open: once the connection is
-     * back, the control inbox subscribed again, the next call goes on with it.
+     * With $readFailureClosesTheBatch (the start, the commit), a read that fails (a fatal -ERR, a connection lost) or
+     * a ping that cannot be sent fails the call with its error and gives the batch up: the server's first reply or
+     * its PubAck may have been lost with the connection, and nothing may be sent after either.
+     *
+     * Without it (a stalled add(), the wait for the PubAck of a batch the server is ending), the call's message was
+     * sent before the wait and keeps its batch sequence, so the wait goes on across a reconnect, as Orbit's does: a
+     * read that fails while the client reconnects, or after it reconnected, does not end the call. While the client is
+     * not open, the wait sits out the rest of the current wait segment instead of reading again at once, so that the
+     * reconnect can run, and a ping that cannot be sent is skipped; the pings after the reconnect recover an ack lost
+     * with the old connection. The ack timeout still bounds the whole wait, and closes the batch. A nonfatal -ERR goes
+     * to the error listener. A client closed for good (reconnect off or given up, disconnect()) gives the batch up
+     * and fails the call with its error. A read failure on the same open connection (an overflow or a handler
+     * failure that the options make fail operations) still fails the call and leaves the batch open, the call's
+     * message in it.
      *
      * @param \Closure(): bool $satisfied
      */
@@ -478,7 +495,7 @@ final class FastPublisher
             }
 
             if ($ping && $nowNs >= $nextPingNs) {
-                $this->sendPing();
+                $this->ping($readFailureClosesTheBatch);
                 $nextPingNs = $nowNs + $pingIntervalNs;
 
                 continue;
@@ -486,8 +503,9 @@ final class FastPublisher
 
             $untilNs = $ping ? min($deadlineNs, $nextPingNs) : $deadlineNs;
             $wait = new TimeoutCancellation(max(0.001, ($untilNs - $nowNs) / 1_000_000_000));
+            $generation = $this->client->connectionGeneration();
             try {
-                $read = $this->client->readIncomingForOperation($wait, $this->sid)->await();
+                $read = $this->client->readIncomingForOperation($wait, $this->sid, reportServerErrors: !$readFailureClosesTheBatch)->await();
                 if (!$read->consumedBytes) {
                     delay(0.001, cancellation: $wait);
                 }
@@ -498,7 +516,68 @@ final class FastPublisher
                 $this->throwIfInboxRejected($e);
                 if ($readFailureClosesTheBatch) {
                     $this->shutDown('a read failed while it waited for the server', $e);
+
+                    throw $e;
                 }
+
+                $this->waitOnAfterAFailedRead($e, $generation, $wait);
+            }
+        }
+    }
+
+    /**
+     * A read of a stalled add() (or of the wait for the PubAck of a batch the server is ending) failed: the wait goes
+     * on while the client reconnects or once it has reconnected, or the call fails (see {@see waitFor()}).
+     *
+     * @param int $generation The connection generation when the read began.
+     * @param Cancellation $wait The end of the current wait segment.
+     */
+    private function waitOnAfterAFailedRead(NatsException $failure, int $generation, Cancellation $wait): void
+    {
+        $state = $this->client->state();
+        if ($state === ConnectionState::Closed) {
+            $this->shutDown('its connection closed while it waited for the server', $failure);
+
+            throw $failure;
+        }
+
+        if ($state === ConnectionState::Open) {
+            if ($this->client->connectionGeneration() === $generation) {
+                throw $failure;
+            }
+
+            // Reconnected: read on, on the new connection.
+            return;
+        }
+
+        // Still reconnecting: sit out this wait segment. A read fails at once while waitForReconnect is off, and
+        // reading again at once would keep the event loop too busy for the reconnect to run.
+        try {
+            delay($this->ackTimeoutMs / 1000, cancellation: $wait);
+        } catch (CancelledException) {
+            // The segment is over: the deadline and the ping come next.
+        }
+    }
+
+    /**
+     * Sends a ping of a wait. With $failureClosesTheBatch (the commit), one that cannot be sent gives the batch up, as
+     * a failed read does there. In a stalled add() it gives the batch up only when the client is closed for good;
+     * while the client reconnects (a reconnect buffer that is full or off), the ping is skipped, and the next one goes
+     * out at the next interval.
+     */
+    private function ping(bool $failureClosesTheBatch): void
+    {
+        try {
+            $this->sendPing();
+        } catch (NatsException $e) {
+            if ($failureClosesTheBatch) {
+                $this->shutDown('a ping could not be sent while it waited for the server', $e);
+
+                throw $e;
+            }
+
+            if ($this->client->state() === ConnectionState::Closed) {
+                $this->shutDown('its connection closed while it waited for the server', $e);
 
                 throw $e;
             }

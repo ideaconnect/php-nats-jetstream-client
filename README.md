@@ -2222,12 +2222,21 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
   closes.
 - **A call that fails.** It closes the publisher (every later call then fails without sending anything) when the
   first message or the commit could not be sent, when the connection failed while the first `add()` or the commit
-  waited for the server (a fatal `-ERR`, a connection lost for good: the reply may have been lost with it), when the
-  server rejected the control inbox, and on an ack timeout. It leaves the batch open when an appended message could not
-  be sent (an over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no
-  gap), when the connection failed while a stalled `add()` waited (once the client has reconnected, the next call goes
-  on with the batch), and when the control inbox could not be subscribed for another reason (nothing was sent; the next
-  `add()` or `commit()` subscribes again).
+  waited for the server (a fatal `-ERR`, a lost connection, a ping of the commit that could not be sent: the reply may
+  have been lost with it), when the client closed for good (reconnect off or given up, `disconnect()`) while a stalled
+  `add()` waited, when the server rejected the control inbox, and on an ack timeout. It leaves the batch open in two
+  cases, and in neither is the call's message in the batch: an appended message that could not be sent (an
+  over-`max_payload` payload, a closed connection: its batch sequence is not used, so the server sees no gap), and a
+  control inbox that could not be subscribed for another reason (nothing was sent; the next `add()` or `commit()`
+  subscribes again). One exception, with `slowConsumerErrorsFailOperations` or `handlerErrorsFailOperations` on:
+  another subscription's overflow or failing handler, read in a stall, fails that `add()` with its own error and
+  leaves the batch open with the call's message in it.
+- **A stall across a reconnect.** A stalled `add()` has sent its message, which keeps its batch sequence, so it waits
+  across a reconnect, as Orbit's does: a fatal `-ERR` or a lost connection does not end it. While the client
+  reconnects it skips the pings it cannot send (a reconnect buffer that is full or off), and once the client is back a
+  ping recovers the ack the old connection lost. A nonfatal `-ERR` (a permissions violation) goes to the client's
+  `errorListener`. The ack timeout still bounds the whole wait: a reconnect that takes longer ends the `add()` with a
+  `TimeoutException` and closes the batch.
 - **Idle batches.** The server abandons a batch that has had no message for 10 seconds, without a word; what it
   stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
   unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
@@ -2236,13 +2245,14 @@ message (an EOB commit to the subject of the first message), with `batchCount` t
 - **Errors at the start.** A stream without `allow_batched` refuses the batch with 10205; a subject no stream captures
   gets the `JetStreamException` (503) of a JetStream publish without responders. Nothing more is sent.
 - **Older servers.** `createStream(..., ['allow_batched' => true])` fails with an `UnsupportedFeatureException` on a
-  server older than 2.14, like every version-gated field (see [NATS Server Version
+  server older than 2.14, like every version-gated field, and a default 2.10 or a non-strict 2.11 server has created
+  the stream without the field by then: inspect it before you change or delete it (see [NATS Server Version
   Requirements](#nats-server-version-requirements)). A 2.10 to 2.12 server stores a fast-ingest message as a plain
   publish: the first `add()` (or a `commit()` without one) then throws an `UnsupportedFeatureException` (feature
   `allow_batched`, 2.14) naming the stream and sequence the message was stored at, and sends nothing more. The
   publisher never checks the INFO version.
-- **Not covered.** Keep-alive pings while the application is idle, and recovery across a reconnect beyond what the
-  gap mode gives.
+- **Not covered.** Keep-alive pings while the application is idle, and recovering a batch the server ended while the
+  client was away (beyond what the gap mode gives).
 
 ```php
 <?php
