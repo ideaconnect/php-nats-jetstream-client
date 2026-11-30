@@ -312,7 +312,7 @@ final class NatsConnection
     /**
      * Per-sid callbacks invoked when the server rejects THAT subscription with an async permissions
      * -ERR (generalizing the #167 mux latch): a long-lived reply inbox (the pull-pipeline engine's
-     * "_INBOX.JS.PULL.<nuid>.*") whose SUB is rejected can never deliver a reply, so every pull
+     * "<inboxPrefix>.JS.PULL.<nuid>.*") whose SUB is rejected can never deliver a reply, so every pull
      * retires as a silent client-side deadline and the engine would spin forever with zero signal.
      * The owning layer registers a handler to fail fast instead. Cleared with the sid's state.
      *

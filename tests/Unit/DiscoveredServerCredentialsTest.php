@@ -427,6 +427,37 @@ final class DiscoveredServerCredentialsTest extends TestCase
     }
 
     /**
+     * Guard: an address's key keeps the `:` between the host and the port, so two different `host:port` pairs whose
+     * digits would otherwise join to the same text, `n1:14222` and `n11:4222`, stay two servers.
+     */
+    public function testAddressesWhoseHostAndPortJoinToTheSameTextAreTwoServers(): void
+    {
+        $transport = new DiscoveryDialTransport([
+            [
+                self::info(['n1:14222', 'n11:4222', self::HOST . ':4223']),
+                self::PONG,
+                self::EOF,
+            ],
+            [DiscoveryDialTransport::THROW],
+            [DiscoveryDialTransport::THROW],
+            [self::info(), self::PONG],
+        ]);
+        $connection = $this->connection($transport, ['nats://' . self::HOST . ':4222']);
+
+        $this->failOverTo($connection, $transport, 4);
+
+        self::assertSame(
+            [
+                'tcp://' . self::HOST . ':4222',
+                'tcp://n1:14222',
+                'tcp://n11:4222',
+                'tcp://' . self::HOST . ':4223',
+            ],
+            $transport->dials,
+        );
+    }
+
+    /**
      * Connects, then reads until the connection has dialled $dials times, each read taking one chunk of the current
      * dial's queue; a close in the queue starts the reconnect, which that read runs.
      */
