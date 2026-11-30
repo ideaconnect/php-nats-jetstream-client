@@ -561,9 +561,8 @@ final class FastPublisher
 
     /**
      * Sends a ping of a wait. With $failureClosesTheBatch (the commit), one that cannot be sent gives the batch up, as
-     * a failed read does there. In a stalled add() it gives the batch up only when the client is closed for good;
-     * while the client reconnects (a reconnect buffer that is full or off), the ping is skipped, and the next one goes
-     * out at the next interval.
+     * a failed read does there. In a stalled add() it is skipped, and the next one goes out at the next interval: the
+     * client is reconnecting (a reconnect buffer that is full or off), or closed for good, which the next read finds.
      */
     private function ping(bool $failureClosesTheBatch): void
     {
@@ -572,12 +571,6 @@ final class FastPublisher
         } catch (NatsException $e) {
             if ($failureClosesTheBatch) {
                 $this->shutDown('a ping could not be sent while it waited for the server', $e);
-
-                throw $e;
-            }
-
-            if ($this->client->state() === ConnectionState::Closed) {
-                $this->shutDown('its connection closed while it waited for the server', $e);
 
                 throw $e;
             }

@@ -65,7 +65,10 @@ of the next release that names the release and the entry it corrects.
   `testAReadThatFailsWhileAnEndingBatchWaitsForItsPubAckLeavesTheWaitToTheNextCall`, which pinned the old
   behaviour. Seven new tests run over `ReconnectingTransport`: a reconnect that outlasts one wait, `waitForReconnect:
   false`, a reconnect that gives up, a nonfatal `-ERR`, `reconnectBufferSize: 0` with a ping skipped, a reconnect that
-  outlasts the ack timeout, and a commit whose ping cannot be sent. All nine fail on 2.39.0.
+  outlasts the ack timeout, and a commit whose ping cannot be sent. All nine fail on 2.39.0. Two more pin the edges:
+  a client closed for good while a stall with `waitForReconnect: false` sits out its wait closes the publisher (fails
+  on 2.39.0), and an overflow that `slowConsumerErrorsFailOperations` makes fail operations still fails a stalled
+  `add()` with its message in the open batch (as on 2.39.0).
 - `[docs]` `FastIngestIntegrationTest::testAServerBefore214StoresTheFirstMessageAsAPlainPublish` registers its second
   stream for `tearDown()` before it creates it (#322). A default 2.10 or a non-strict 2.11 server creates that stream
   without `allow_batched` before the reply check throws, so the test left it on the server: run against nats-server

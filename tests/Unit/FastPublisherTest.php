@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\NATS\Tests\Unit;
 
 use IDCT\NATS\Connection\Enum\ConnectionState;
+use IDCT\NATS\Connection\Enum\SlowConsumerPolicy;
 use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
@@ -12,6 +13,7 @@ use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\ProtocolException;
+use IDCT\NATS\Exception\SlowConsumerException;
 use IDCT\NATS\Exception\SubscriptionLimitException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
@@ -1589,6 +1591,83 @@ final class FastPublisherTest extends TestCase
             }
         }
         self::assertSame($written, self::fastIngestMessages($transport));
+    }
+
+    /**
+     * With `waitForReconnect: false`, a fatal -ERR in a stall whose reconnect gives up (two attempts, every dial
+     * refused) while the add() sits out the wait segment: the ping at the end of the segment cannot be sent and is
+     * skipped, and the read after it finds the client closed for good, which closes the publisher with that read's
+     * error.
+     */
+    public function testAClientClosedForGoodWhileAStallSitsOutItsWaitClosesThePublisher(): void
+    {
+        [$client, $transport] = $this->connectReconnecting(static function (int $op, int $seq, ReconnectingTransport $transport): array {
+            if ($op === 1 && $seq === 2) {
+                $transport->refuseDials();
+
+                return [self::STALE];
+            }
+
+            return $op === 0 ? [self::ack(0, 1)] : [];
+        }, ['waitForReconnect' => false, 'maxReconnectAttempts' => 2]);
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $fast->add('fi.events', 'm-1')->await();
+
+        $failure = null;
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the add() to fail');
+        } catch (ConnectionException $e) {
+            $failure = $e;
+        }
+
+        self::assertSame(ConnectionState::Closed, $client->state());
+        self::assertTrue($fast->isClosed());
+        self::assertSame(['1.0', '2.1'], self::fastIngestMessages($transport), 'the ping was never written');
+        try {
+            $fast->add('fi.events', 'm-3')->await();
+            self::fail('expected the closed publisher to refuse');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('is closed: its connection closed while it waited for the server', $e->getMessage());
+            self::assertSame($failure, $e->getPrevious());
+        }
+    }
+
+    /**
+     * With `slowConsumerPolicy: Error` and `slowConsumerErrorsFailOperations: true`, another subscription's overflow
+     * read in a stall fails the stalled add() on the same open connection, as before #322: the SlowConsumerException
+     * is thrown and the batch stays open with the call's message in it, so the commit counts 3.
+     */
+    public function testAnOverflowThatTheOptionsMakeFailOperationsFailsAStalledAddWithItsMessageInTheBatch(): void
+    {
+        $batchId = '';
+        [$client, $server, $transport] = $this->connect(static function (array $m) use (&$batchId): array {
+            return match ($m['op']) {
+                0 => [self::ack(0, 1)],
+                2 => [self::pubAck(3, $batchId, 3)],
+                default => [],
+            };
+        }, options: [
+            'maxPendingMessagesPerSubscription' => 1,
+            'slowConsumerPolicy' => SlowConsumerPolicy::Error,
+            'slowConsumerErrorsFailOperations' => true,
+        ]);
+        $queue = $client->subscribeQueue('backlog')->await();
+        $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
+        $batchId = $fast->batchId();
+        $fast->add('fi.events', 'm-1')->await();
+        $transport->enqueueOnWriteContaining['.2.1.$FI'] = [sprintf("MSG backlog %1\$d 2\r\nb1\r\nMSG backlog %1\$d 2\r\nb2\r\n", $queue->sid)];
+
+        try {
+            $fast->add('fi.events', 'm-2')->await();
+            self::fail('expected the overflow to fail the add()');
+        } catch (SlowConsumerException $e) {
+            self::assertSame($queue->sid, $e->sid);
+        }
+
+        self::assertFalse($fast->isClosed());
+        self::assertSame(3, $fast->commit('fi.events', 'm-3')->await()->batchCount);
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
     }
 
     /**
