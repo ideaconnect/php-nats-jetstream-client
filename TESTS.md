@@ -221,7 +221,7 @@ Which address, scheme and credentials a server discovered through INFO `connect_
 - `testATokenInTheServerUrlGoesToADiscoveredServer` - P04: the configured URL `nats://cfg-token@127.0.0.1:4222`: dial 2 sends `auth_token` cfg-token.
 - `testAPlantedTokenInAnAsyncInfoDoesNotReplaceTheConfiguredToken` - P05: as P01, the planted entry in an async INFO after the PONG.
 - `testUserAndPasswordInTheServerUrlGoToAServerOfAnAsyncInfo` - P06: as P03, the entry in an async INFO after the PONG.
-- `testUserAndPasswordInTheServerUrlGoToTheServerOfALameDuckFailover` - P07: as P03, the entry in a lame-duck INFO, then the server's close.
+- `testUserAndPasswordInTheServerUrlGoToTheServerALameDuckInfoNamed` - P07: as P03, the entry in a lame-duck INFO, then the server's close.
 - `testAPlantedTokenInALameDuckInfoDoesNotReplaceTheConfiguredToken` - P08: as P01, the planted entry in a lame-duck INFO, then the server's close.
 - `testAConfiguredServerListedByTheInfoIsDialledAsConfigured` - P09: configured `nats://alice:s3cret@127.0.0.1:4222` and `nats://bob:pw@127.0.0.1:4223`, every INFO listing both: the dials are 4222, 4223 with bob, 4222 with alice, a pool of two.
 - `testAServerListingItselfAddsNoTwinWithoutCredentials` - P10: alice's URL for 4222, the INFO lists 4222 and 4223: dial 2 is `tcp://127.0.0.1:4223` with alice, not a twin of 4222 without credentials.
@@ -3424,7 +3424,7 @@ Discovered servers on a connection that starts TLS after the server's INFO (#307
 - `testAServerNamedInsideTlsIsDialledOnReconnect` - T11: the INFO inside TLS names n2, then EOF: dials n1, n2.
 - `testAReconnectsPlaintextInfoKeepsThePoolAsTheInfoInsideTlsLeftIt` - T12: the INFO inside TLS names n2 and n3; EOF; the reconnect to n2 reads a plaintext INFO naming evil and no INFO inside TLS, and the pool stays n2, n3; EOF again: dials n1, n2, n3.
 - `testALameDuckWithoutAListInsideTlsReconnectsToTheConfiguredServer` - T13: no list inside TLS, a lame-duck INFO inside TLS, then the server's close: the pool holds n1 alone, no failover; dials n1, n1, never evil.
-- `testALameDuckAfterAListInsideTlsMovesToTheServerItNamed` - T14: the list inside TLS names n2, a lame-duck INFO, then the server's close: the first two dials are n1, n2, and evil is never dialled. The lame-duck failover dials n2 at the notice and its handshake reads the server's close from the fake's single read queue, so n1 is dialled once more; a client that waits for the server's close (#265) dials n1, n2 only.
+- `testALameDuckAfterAListInsideTlsMovesToTheServerItNamed` - T14: the list inside TLS names n2, a lame-duck INFO, then the server's close: the dials are n1, n2 and nothing else, and evil is never dialled. The notice starts no failover (#265), so only the reconnect after the close dials n2; a failover at the notice would read the server's close from the fake's single read queue during its dial of n2 and dial n1 a third time.
 - `testASeedingReconnectAfterALeftOutSeedLetsTheNextInfoAnnounceItsList` - Servers `tls://n1` and `nats://n4`: n1's seed is left out, EOF, the reconnect to n4 seeds `['n2.example:4222']` from its plain INFO, and the next INFO, naming n2 and n3, emits `DiscoveredServers` (events Connected, Disconnected, Reconnected, DiscoveredServers).
 - `testATransportWithoutTlsAwarenessIsTakenForTlsAfterInfo` - A transport without `TlsAwareTransportInterface` (`tests/Support/CompletionHoldingTransport.php` around the fake) on a `tls://` URL: the upgrade runs once, and the plaintext INFO adds no servers (`[]`).
 
