@@ -18,6 +18,17 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` Two new guard tests in `RefusedDirectGetBatchTest` cover a `LogicalAndAllSubExprNegation` mutant of the
+  publish-wait check in `JetStreamContext::directGetBatch()` that Infection's local run found escaping (#320,
+  review of #310): it passed the whole unit suite, since no test staged a batch whose end-of-batch marker and a
+  refusal of the subject arrive in the same chunk while the call's own PUB write is still held, or a stall while
+  that write is held and nothing answers at all. Both pass on 2.38.0's code as well (before #310): they are guards,
+  not regression tests.
+
 ## [2.39.1] - 2026-11-30
 
 ### Upgrade notes
