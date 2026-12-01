@@ -3776,9 +3776,9 @@ final class NatsConnectionTest extends TestCase
         try {
             $connection->request('svc.echo', '{"x":1}', 1_000, $deferredCancellation->getCancellation())->await();
         } finally {
-            // Post-#118 cleanup is removeMuxWaiter (no wire frame). The waiter map must no longer hold
+            // Post-#118 cleanup is removeMuxWaiter (no wire frame). The request map must no longer hold
             // the cancelled request's token - the mux inbox itself stays subscribed for reuse.
-            $waiters = (new \ReflectionProperty($connection, 'muxWaiters'))->getValue($connection);
+            $waiters = (new \ReflectionProperty($connection, 'muxRequests'))->getValue($connection);
             self::assertSame([], $waiters, 'the cancelled request must remove its mux waiter');
         }
     }
@@ -6355,7 +6355,7 @@ final class NatsConnectionTest extends TestCase
 
         // Post-#118 cleanup is removeMuxWaiter (no wire frame): the finally must still run and drop the
         // timed-out request's waiter, and no per-request UNSUB is written.
-        $waiters = (new \ReflectionProperty($connection, 'muxWaiters'))->getValue($connection);
+        $waiters = (new \ReflectionProperty($connection, 'muxRequests'))->getValue($connection);
         self::assertSame([], $waiters, 'the timed-out request must remove its mux waiter during cleanup');
         self::assertSame([], array_values(array_filter(
             $transport->writes,

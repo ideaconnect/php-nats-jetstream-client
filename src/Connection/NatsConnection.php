@@ -184,66 +184,56 @@ final class NatsConnection
      */
     private bool $muxRejected = false;
     /**
-     * In-flight request waiters keyed by per-request suffix token. Each value routes one reply: a single
-     * request completes its DeferredFuture; requestMany appends to its collector. Removed on EVERY request
-     * exit - the no-late-leak mechanism that replaces per-request sid removal (#118).
+     * The requests in flight on the mux inbox, keyed by their suffix token ({@see MuxRequest}, #291). Each one's
+     * handler routes one reply: a single request completes its DeferredFuture; requestMany appends to its collector.
+     * Registered before the request's PUB is written ({@see registerMuxWaiter()}) and removed on EVERY request exit
+     * ({@see removeMuxWaiter()}) - the no-late-leak mechanism that replaces per-request sid removal (#118) - so that no
+     * wake-up is left behind for a request that is gone (#180).
      *
-     * @var array<string, callable(NatsMessage):void>
+     * Each one's wake-up ends its waits: request()'s fires with its reply, requestMany()'s with each reply, which rotates
+     * it ({@see renewMuxWake()}). The request reads with it, and waits with it for the read slot while another fiber's
+     * read holds the socket. The connection fires every one of them when it drops or rejects the reply inbox
+     * ({@see wakeMuxWaiters()}, #180), so that a request whose read is parked on the socket, or which waits for the read
+     * slot, while another fiber's read met the -ERR looks again at once, instead of with the server's next bytes, when
+     * that read ends, or at its deadline.
+     *
+     * A token made only of digits is an int key here, as PHP makes it: the key indexes, and the token is read from the
+     * record.
+     *
+     * @var array<array-key, MuxRequest>
      */
-    private array $muxWaiters = [];
+    private array $muxRequests = [];
     /**
-     * The wake-up of each in-flight request's waits, keyed like {@see $muxWaiters}: request()'s fires with its reply,
-     * requestMany()'s with each reply, which rotates it ({@see renewMuxWake()}). The request reads with it, and waits
-     * with it for the read slot while another fiber's read holds the socket. The connection fires every one of them
-     * when it drops or rejects the reply inbox ({@see wakeMuxWaiters()}, #180), so that a request whose read is parked
-     * on the socket, or which waits for the read slot, while another fiber's read met the -ERR looks again at once,
-     * instead of with the server's next bytes, when that read ends, or at its deadline. Registered and removed with
-     * the waiter, so it holds nothing once a request ends.
+     * The requests of {@see $muxRequests} that an -ERR for their subject can still refuse, by that subject and then by
+     * their token: a permissions violation for a publish names the subject alone, so every request listed under it is
+     * refused by it, with one lookup ({@see refuseRequestsTo()}), and leaves the list then. A request is listed when it
+     * is registered and leaves the list when it is removed, when it is refused, or at requestMany()'s first reply (#258),
+     * a message on the inbox being proof that this request's own publish got through, so it can no longer be the one
+     * an -ERR for the subject answers ({@see confirmMuxPublish()}). Every request listed here is in {@see $muxRequests},
+     * and a subject with no request left is no key.
      *
-     * @var array<string, DeferredCancellation>
+     * @var array<array-key, array<array-key, MuxRequest>>
      */
-    private array $muxWakes = [];
+    private array $muxRequestsBySubject = [];
     /**
-     * The subject each in-flight request is sent to, keyed like {@see $muxWaiters}. A permissions violation for a
-     * publish names the subject alone, so every request to it is refused by it ({@see refuseRequestsTo()}).
-     * Registered with the waiter; removed with it, and also by requestMany()'s waiter at its first reply (#258), a
-     * message on the inbox being proof that this request's own publish got through, so it can no longer be the one
-     * an -ERR for the subject answers.
+     * The publishes of operations with a reply inbox of their own watched for a refusal, such as pulls in flight, keyed
+     * by the sid of that inbox ({@see watchPublishRefusal()}, {@see PublishRefusalWatch}): such an operation publishes
+     * with an inbox of its own, not through a request, so {@see refuseRequestsTo()} does not know it. Registered before
+     * the publish and removed when the operation ends ({@see unwatchPublishRefusal()}), with the refusal it recorded
+     * and its callback; not at a terminal close, which each operation outlives to remove its own.
      *
-     * @var array<string, string>
-     */
-    private array $muxSubjects = [];
-    /**
-     * The server's -ERR text for each in-flight request whose publish the server refused for lack of permission,
-     * keyed like {@see $muxWaiters}: the request fails with it at its next look ({@see requestRefusedException()}).
-     * Removed with the waiter.
-     *
-     * @var array<string, string>
-     */
-    private array $muxRefusals = [];
-    /**
-     * The subject each pull in flight publishes to, keyed by the sid of the pull's own reply inbox
-     * ({@see watchPublishRefusal()}): a pull publishes with an inbox of its own, not through a request, so
-     * {@see refuseRequestsTo()} does not know it. Registered before the pull is published and removed when it ends.
-     *
-     * @var array<int, string>
+     * @var array<int, PublishRefusalWatch>
      */
     private array $publishRefusalWatches = [];
     /**
-     * The server's -ERR text for each watched pull whose publish the server refused for lack of permission, keyed like
-     * {@see $publishRefusalWatches}. Removed with the watch.
+     * The watches of {@see $publishRefusalWatches} not refused yet, by the subject they publish to and then by their
+     * sid: an -ERR for the subject refuses every one listed under it, with one lookup
+     * ({@see refuseWatchedPublishesTo()}), and they leave the list then. Every watch listed here is in
+     * {@see $publishRefusalWatches}, and a subject with no watch left is no key.
      *
-     * @var array<int, string>
+     * @var array<array-key, array<int, PublishRefusalWatch>>
      */
-    private array $publishRefusals = [];
-    /**
-     * What to call once the publish watched for a sid is refused ({@see watchPublishRefusal()}), keyed like
-     * {@see $publishRefusalWatches}: a fetch's cancellation of its wait, so that it learns of the refusal while it
-     * waits for its own publish to complete (review of #264). Removed with the watch.
-     *
-     * @var array<int, \Closure(): void>
-     */
-    private array $publishRefusalCallbacks = [];
+    private array $publishRefusalWatchesBySubject = [];
     /**
      * Strictly-increasing per-connection token counter. Guarantees pairwise-distinct request tokens
      * within an epoch by construction (never reset); the random $muxBase provides unguessability (#118).
@@ -1583,19 +1573,17 @@ final class NatsConnection
         $this->deliveredCounts = [];
         $this->autoUnsubMax = [];
         // Mux request inbox (#118): a terminal close ends the epoch. Clearing muxSid/muxBase forces a
-        // fresh ensureMuxInbox() (new random base + sid) on the next connect(); clearing muxWaiters drops
-        // any still-registered in-flight waiter - its request fiber terminates via the wait-loop state
+        // fresh ensureMuxInbox() (new random base + sid) on the next connect(); clearing muxRequests drops
+        // any still-registered in-flight request - its fiber terminates via the wait-loop state
         // gate / recovery exception, not via the map. muxTokenSeq is intentionally NOT reset (the new
-        // random base makes any cross-epoch token undeliverable regardless). The waiters' wake-ups are
+        // random base makes any cross-epoch token undeliverable regardless). The requests' wake-ups are
         // dropped with them, not fired (#180): nothing waits on past a terminal close - a read on the socket
         // fails with the closed transport, one parked for the read slot is released with it, one waiting for a
         // recovery that gave up fails with it - and each request's loop exits on the close count anyway
         // ({@see $terminalCloses}), as the one a rejection woke right before this close does.
         $this->forgetMux();
-        $this->muxWaiters = [];
-        $this->muxWakes = [];
-        $this->muxSubjects = [];
-        $this->muxRefusals = [];
+        $this->muxRequests = [];
+        $this->muxRequestsBySubject = [];
         // A fresh connect() may target an account/server that permits the reply-inbox wildcard, so a
         // terminal close clears the rejection latch and lets ensureMuxInbox() re-attempt the mux (#167).
         $this->muxRejected = false;
@@ -5649,21 +5637,26 @@ final class NatsConnection
     }
 
     /**
-     * Registers a request's reply-dispatch callback under its suffix token, before its PUB is written, together with
-     * the wake-up of the request's read ({@see $muxWakes}): the request fires it when its reply is in, and the
+     * Registers a request under its suffix token, before its PUB is written ({@see $muxRequests}): its reply-dispatch
+     * callback, together with the wake-up of the request's read: the request fires it when its reply is in, and the
      * connection fires it when it drops or rejects the reply inbox ({@see wakeMuxWaiters()}, #180). A waiter that
-     * rotates its wake-up at each reply registers the new one with {@see renewMuxWake()}.
+     * rotates its wake-up at each reply registers the new one with {@see renewMuxWake()}. The request is listed under
+     * its subject as one an -ERR for the subject can refuse ({@see $muxRequestsBySubject}).
      *
-     * @param callable(NatsMessage):void $handler
+     * @param string $token A token {@see newMuxToken()} minted, which no other request of the epoch has.
+     * @param \Closure(NatsMessage): void $handler
      * @param DeferredCancellation $wake What the request reads with next; fires once, like any wake-up.
      * @param string $subject The subject the request is sent to, which a refusal of its publish names
      *        ({@see refuseRequestsTo()}).
+     * @return MuxRequest The request's record, whose refusal the request reads at each look.
      */
-    private function registerMuxWaiter(string $token, callable $handler, DeferredCancellation $wake, string $subject): void
+    private function registerMuxWaiter(string $token, \Closure $handler, DeferredCancellation $wake, string $subject): MuxRequest
     {
-        $this->muxWaiters[$token] = $handler;
-        $this->muxWakes[$token] = $wake;
-        $this->muxSubjects[$token] = $subject;
+        $request = new MuxRequest($token, $handler, $wake, $subject);
+        $this->muxRequests[$token] = $request;
+        $this->muxRequestsBySubject[$subject][$token] = $request;
+
+        return $request;
     }
 
     /**
@@ -5673,17 +5666,50 @@ final class NatsConnection
      */
     private function renewMuxWake(string $token, DeferredCancellation $wake): void
     {
-        $this->muxWakes[$token] = $wake;
+        $this->muxRequests[$token]->wake = $wake;
     }
 
     /**
-     * Removes a request's waiter, with its wake-up. Runs in the finally of both request methods, on every exit
+     * Takes the request registered for $token off the list of those an -ERR for its subject can refuse, and clears a
+     * refusal it has: requestMany()'s waiter calls it at each message on the request's inbox, a 503 included, which is
+     * proof that the request's one publish got through, so an -ERR for the subject answered another publish (#258). The
+     * refusal it clears was set by an -ERR read ahead of the message in the same chunk. Called from the waiter, so the
+     * token is still registered.
+     */
+    private function confirmMuxPublish(string $token): void
+    {
+        $request = $this->muxRequests[$token];
+        $this->unlistMuxRequest($request);
+        $request->refusal = null;
+    }
+
+    /**
+     * Removes a request, with its wake-up. Runs in the finally of both request methods, on every exit
      * path - the removal that makes a later/duplicate reply for a terminated request undeliverable (#118), and
      * that leaves no wake-up behind for a request that is gone (#180).
      */
     private function removeMuxWaiter(string $token): void
     {
-        unset($this->muxWaiters[$token], $this->muxWakes[$token], $this->muxSubjects[$token], $this->muxRefusals[$token]);
+        $request = $this->muxRequests[$token] ?? null;
+        if ($request === null) {
+            // Never registered, or dropped by a terminal close (releaseRuntimeState()).
+            return;
+        }
+
+        unset($this->muxRequests[$token]);
+        $this->unlistMuxRequest($request);
+    }
+
+    /**
+     * Takes $request off {@see $muxRequestsBySubject}, with its subject once no other request is listed under it.
+     * Nothing when it is not listed: refused, or its publish confirmed.
+     */
+    private function unlistMuxRequest(MuxRequest $request): void
+    {
+        unset($this->muxRequestsBySubject[$request->subject][$request->token]);
+        if (($this->muxRequestsBySubject[$request->subject] ?? null) === []) {
+            unset($this->muxRequestsBySubject[$request->subject]);
+        }
     }
 
     /**
@@ -5698,20 +5724,19 @@ final class NatsConnection
      * permissions are the user's, so a request to that subject is refused whichever publish the -ERR answers, a plain
      * publish() to it included: every request in flight to it is refused, and a later -ERR finds none to refuse. A
      * request to another subject is left alone. "In flight" leaves out a requestMany() that has already collected a
-     * reply on its inbox (#258): that reply is proof its own publish got through, so it stops being tracked here at
-     * its first reply, and that reply's waiter drops a mark set here by an -ERR read ahead of it in the same chunk.
+     * reply on its inbox (#258): that reply is proof its own publish got through, so it stops being listed here at
+     * its first reply, and that reply's waiter drops a mark set here by an -ERR read ahead of it in the same chunk
+     * ({@see confirmMuxPublish()}). The requests to $subject are one lookup ({@see $muxRequestsBySubject}, #291), and
+     * each refused one leaves the list, so that a later -ERR does not refuse it again.
      * Called from the dispatch of the -ERR, so it must not suspend.
      */
     private function refuseRequestsTo(string $subject, string $error): void
     {
-        foreach ($this->muxSubjects as $token => $requested) {
-            if ($requested !== $subject || isset($this->muxRefusals[$token])) {
-                continue;
-            }
-
-            $this->muxRefusals[$token] = $error;
-            // Registered with the subject, and renewed but never removed without it.
-            $this->muxWakes[$token]->cancel();
+        $refused = $this->muxRequestsBySubject[$subject] ?? [];
+        unset($this->muxRequestsBySubject[$subject]);
+        foreach ($refused as $request) {
+            $request->refusal = $error;
+            $request->wake->cancel();
         }
     }
 
@@ -5735,6 +5760,9 @@ final class NatsConnection
      * account's subject mapping (#259) - marks nothing, and the operation ends as it
      * would without the refusal.
      *
+     * A sid that is watched already is watched afresh: its earlier watch ends, with the refusal it recorded and its
+     * callback.
+     *
      * @internal For the library's own operations; not part of the supported API.
      *
      * @param int $sid The operation's own reply inbox, which keys the watch.
@@ -5743,10 +5771,10 @@ final class NatsConnection
      */
     public function watchPublishRefusal(int $sid, string $subject, ?\Closure $onRefused = null): void
     {
-        $this->publishRefusalWatches[$sid] = $subject;
-        if ($onRefused !== null) {
-            $this->publishRefusalCallbacks[$sid] = $onRefused;
-        }
+        $this->unwatchPublishRefusal($sid);
+        $watch = new PublishRefusalWatch($sid, $subject, $onRefused);
+        $this->publishRefusalWatches[$sid] = $watch;
+        $this->publishRefusalWatchesBySubject[$subject][$sid] = $watch;
     }
 
     /**
@@ -5757,7 +5785,7 @@ final class NatsConnection
      */
     public function publishRefusalOf(int $sid): ?string
     {
-        return $this->publishRefusals[$sid] ?? null;
+        return ($this->publishRefusalWatches[$sid] ?? null)?->refusal;
     }
 
     /**
@@ -5768,7 +5796,15 @@ final class NatsConnection
      */
     public function unwatchPublishRefusal(int $sid): void
     {
-        unset($this->publishRefusalWatches[$sid], $this->publishRefusals[$sid], $this->publishRefusalCallbacks[$sid]);
+        $watch = $this->publishRefusalWatches[$sid] ?? null;
+        if ($watch === null) {
+            return;
+        }
+
+        unset($this->publishRefusalWatches[$sid], $this->publishRefusalWatchesBySubject[$watch->subject][$sid]);
+        if (($this->publishRefusalWatchesBySubject[$watch->subject] ?? null) === []) {
+            unset($this->publishRefusalWatchesBySubject[$watch->subject]);
+        }
     }
 
     /**
@@ -5796,26 +5832,24 @@ final class NatsConnection
 
     /**
      * Marks every watched publish to $subject as refused ({@see watchPublishRefusal()}), calls its callback and wakes
-     * the operations reading for them. A watch on another subject, or one already refused, is left alone. Called from
-     * the dispatch of the -ERR, so it must not suspend.
+     * the operations reading for them. A watch on another subject, or one already refused, is left alone: the watches
+     * to $subject not refused yet are one lookup ({@see $publishRefusalWatchesBySubject}, #291), and each refused one
+     * leaves that list. Called from the dispatch of the -ERR, so it must not suspend.
      */
     private function refuseWatchedPublishesTo(string $subject, string $error): void
     {
-        foreach ($this->publishRefusalWatches as $sid => $watched) {
-            if ($watched !== $subject || isset($this->publishRefusals[$sid])) {
-                continue;
-            }
-
-            $this->publishRefusals[$sid] = $error;
-            $onRefused = $this->publishRefusalCallbacks[$sid] ?? null;
-            if ($onRefused !== null) {
+        $refused = $this->publishRefusalWatchesBySubject[$subject] ?? [];
+        unset($this->publishRefusalWatchesBySubject[$subject]);
+        foreach ($refused as $watch) {
+            $watch->refusal = $error;
+            if ($watch->onRefused !== null) {
                 try {
-                    $onRefused();
+                    ($watch->onRefused)();
                 } catch (\Throwable) {
                     // A throwing callback must never break frame dispatch.
                 }
             }
-            $this->wakeReadsWaitingFor($sid);
+            $this->wakeReadsWaitingFor($watch->sid);
         }
     }
 
@@ -5955,8 +5989,8 @@ final class NatsConnection
      */
     private function wakeMuxWaiters(): void
     {
-        foreach ($this->muxWakes as $wake) {
-            $wake->cancel();
+        foreach ($this->muxRequests as $request) {
+            $request->wake->cancel();
         }
     }
 
@@ -5985,13 +6019,13 @@ final class NatsConnection
         }
 
         $token = substr($subject, strlen($prefix));
-        $waiter = $this->muxWaiters[$token] ?? null;
-        if ($waiter === null) {
+        $request = $this->muxRequests[$token] ?? null;
+        if ($request === null) {
             // Late / duplicate / stale reply for a terminated request -> drop.
             return;
         }
 
-        $waiter($message);
+        ($request->handler)($message);
     }
 
     /**
@@ -6396,7 +6430,7 @@ final class NatsConnection
         // Registered by token on the shared mux inbox instead of a fresh per-request SUB (#118). The
         // handler body is unchanged and idempotent: a coalesced duplicate arriving in the same drain
         // batch (before the finally removes the waiter) is ignored by the isComplete() guard.
-        $this->registerMuxWaiter($token, static function (NatsMessage $message) use ($deferred, &$replyReceived, $replyArrived, &$resent, $isInterimReply): void {
+        $request = $this->registerMuxWaiter($token, static function (NatsMessage $message) use ($deferred, &$replyReceived, $replyArrived, &$resent, $isInterimReply): void {
             // The server's answer to the frame written again can be that the first frame is still being processed
             // (#249): not the outcome, which the reply to the first frame brings, to the same reply subject.
             if ($deferred->isComplete() || ($resent && $isInterimReply !== null && $isInterimReply($message))) {
@@ -6433,8 +6467,8 @@ final class NatsConnection
 
                 // The server refused the request's publish for lack of permission: no responder got it, so no reply
                 // can come ({@see refuseRequestsTo()}).
-                if (isset($this->muxRefusals[$token])) {
-                    throw $this->requestRefusedException($subject, $this->muxRefusals[$token]);
+                if ($request->refusal !== null) {
+                    throw $this->requestRefusedException($subject, $request->refusal);
                 }
 
                 // The mux reply inbox was permission-rejected mid-flight (the async -ERR was just read);
@@ -6703,12 +6737,13 @@ final class NatsConnection
 
         // Registered by token on the shared mux inbox instead of a fresh per-request SUB (#118); the
         // collector body (incl. the #160 cap and #135 tick rotation) is unchanged.
-        $this->registerMuxWaiter($token, function (NatsMessage $message) use (&$messages, &$lastAt, &$noResponders, &$replyTick, &$replyWake, $maxResponses, $token): void {
+        $request = $this->registerMuxWaiter($token, function (NatsMessage $message) use (&$messages, &$lastAt, &$noResponders, &$replyTick, &$replyWake, $maxResponses, $token): void {
             // Any message on this request's inbox, a 503 included, is proof that its one publish got through: an
-            // -ERR for the subject names a publish, and this one was not refused, so it answered another. Drop the
-            // subject refuseRequestsTo() matches against, so a later -ERR for it cannot mark this token any more, and
-            // any mark already set by an -ERR read ahead of this message in the same chunk (#258).
-            unset($this->muxSubjects[$token], $this->muxRefusals[$token]);
+            // -ERR for the subject names a publish, and this one was not refused, so it answered another. Take the
+            // request off the list refuseRequestsTo() looks up by subject, so a later -ERR for it cannot mark this
+            // request any more, and drop any mark already set by an -ERR read ahead of this message in the same chunk
+            // (#258).
+            $this->confirmMuxPublish($token);
 
             if ($this->isNoRespondersStatus($message)) {
                 // The server's 503 sentinel: no service is listening. Stop immediately with whatever
@@ -6751,11 +6786,11 @@ final class NatsConnection
                 }
 
                 // The server refused the request's publish for lack of permission ({@see refuseRequestsTo()}). The
-                // waiter above removes this token from $muxSubjects at its first reply (#258), so this mark can only
-                // be set while nothing has been collected yet; unlike the close/rejection checks around it, this one
-                // never returns what was collected.
-                if (isset($this->muxRefusals[$token])) {
-                    throw $this->requestRefusedException($subject, $this->muxRefusals[$token]);
+                // waiter above takes this request off $muxRequestsBySubject at its first reply (#258), so this mark can
+                // only be set while nothing has been collected yet; unlike the close/rejection checks around it, this
+                // one never returns what was collected.
+                if ($request->refusal !== null) {
+                    throw $this->requestRefusedException($subject, $request->refusal);
                 }
 
                 // The mux reply inbox was permission-rejected (the async -ERR was just read); no further

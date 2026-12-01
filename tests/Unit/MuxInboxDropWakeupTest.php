@@ -10,6 +10,7 @@ use Amp\DeferredFuture;
 use Amp\Future;
 use Amp\TimeoutCancellation;
 use IDCT\NATS\Connection\Enum\ConnectionState;
+use IDCT\NATS\Connection\MuxRequest;
 use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
@@ -197,7 +198,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             self::assertInstanceOf(PermissionViolationException::class, $error, sprintf('the pull ended after %.3f s with %s', $elapsed, self::describe($error)));
             self::assertSame($pull, $error->getSubject());
             self::assertLessThan(0.5, $elapsed, sprintf('the pull failed after %.3f s, with a 4 s budget', $elapsed));
-            foreach (['publishRefusalWatches', 'publishRefusals', 'publishRefusalCallbacks'] as $property) {
+            foreach (['publishRefusalWatches', 'publishRefusalWatchesBySubject'] as $property) {
                 $state = (new \ReflectionProperty(NatsConnection::class, $property))->getValue(self::connectionOf($client));
                 self::assertSame([], $state, $property . ' is empty once the pull has ended');
             }
@@ -236,7 +237,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             self::assertInstanceOf(PermissionViolationException::class, $error, sprintf('the call ended after %.3f s with %s', $elapsed, self::describe($error)));
             self::assertSame($directGet, $error->getSubject());
             self::assertLessThan(0.5, $elapsed, sprintf('the call failed after %.3f s, with a 4 s interval', $elapsed));
-            foreach (['publishRefusalWatches', 'publishRefusals', 'publishRefusalCallbacks'] as $property) {
+            foreach (['publishRefusalWatches', 'publishRefusalWatchesBySubject'] as $property) {
                 $state = (new \ReflectionProperty(NatsConnection::class, $property))->getValue(self::connectionOf($client));
                 self::assertSame([], $state, $property . ' is empty once the call has ended');
             }
@@ -998,11 +999,31 @@ final class MuxInboxDropWakeupTest extends TestCase
         return $connection;
     }
 
-    /** @return array<array-key, mixed> The wake-ups registered with the request waiters, by token. */
+    /**
+     * The wake-ups registered with the requests in flight, by token. Asserts that every request listed by its subject
+     * is one of them, so that a request removed with its listing left behind fails each check of this.
+     *
+     * @return array<array-key, DeferredCancellation>
+     */
     private static function muxWakes(NatsConnection $connection): array
     {
-        $wakes = (new \ReflectionProperty(NatsConnection::class, 'muxWakes'))->getValue($connection);
-        self::assertIsArray($wakes);
+        $requests = (new \ReflectionProperty(NatsConnection::class, 'muxRequests'))->getValue($connection);
+        self::assertIsArray($requests);
+        $bySubject = (new \ReflectionProperty(NatsConnection::class, 'muxRequestsBySubject'))->getValue($connection);
+        self::assertIsArray($bySubject);
+        $wakes = [];
+        foreach ($requests as $token => $request) {
+            self::assertInstanceOf(MuxRequest::class, $request);
+            $wakes[$token] = $request->wake;
+        }
+        foreach ($bySubject as $listed) {
+            self::assertIsArray($listed);
+            self::assertNotSame([], $listed, 'a subject with no request left is no key');
+            foreach ($listed as $request) {
+                self::assertInstanceOf(MuxRequest::class, $request);
+                self::assertSame($request, $requests[$request->token] ?? null, 'a request listed by its subject is in flight');
+            }
+        }
 
         return $wakes;
     }

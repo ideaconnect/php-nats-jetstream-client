@@ -79,8 +79,8 @@ final class MuxRequestInboxInternalsTest extends TestCase
         $this->invokePrivate($connection, 'dispatchMuxReply', $this->message('_INBOX.base.zzz'));
 
         self::assertSame(0, $calls);
-        self::assertSame([], $this->getPrivate($connection, 'muxWaiters'));
-        self::assertSame([], $this->getPrivate($connection, 'muxWakes'), 'the wake-up goes with the waiter (#180)');
+        self::assertSame([], $this->getPrivate($connection, 'muxRequests'), 'the wake-up goes with the request (#180)');
+        self::assertSame([], $this->getPrivate($connection, 'muxRequestsBySubject'), 'and so does its listing by subject (#291)');
     }
 
     /** A reply addressed to a DIFFERENT base (wrong prefix) never reaches a waiter (the strncmp guard). */
@@ -157,17 +157,16 @@ final class MuxRequestInboxInternalsTest extends TestCase
         $connection = $this->connection();
         $this->setPrivate($connection, 'muxBase', '_INBOX.old');
         $this->setPrivate($connection, 'muxSid', 7);
-        $this->setPrivate($connection, 'muxWaiters', ['a' => static function (): void {}]);
         $wake = new DeferredCancellation();
-        $this->setPrivate($connection, 'muxWakes', ['a' => $wake]);
+        $this->invokePrivate($connection, 'registerMuxWaiter', 'a', static function (NatsMessage $m): void {}, $wake, 'svc.echo');
         $this->setPrivate($connection, 'unboundedSids', [7 => true]);
 
         $this->invokePrivate($connection, 'releaseRuntimeState');
 
         self::assertNull($this->getPrivate($connection, 'muxBase'));
         self::assertNull($this->getPrivate($connection, 'muxSid'));
-        self::assertSame([], $this->getPrivate($connection, 'muxWaiters'));
-        self::assertSame([], $this->getPrivate($connection, 'muxWakes'), 'the wake-ups go with the waiters (#180)');
+        self::assertSame([], $this->getPrivate($connection, 'muxRequests'), 'the wake-ups go with the requests (#180)');
+        self::assertSame([], $this->getPrivate($connection, 'muxRequestsBySubject'), 'and so do their listings by subject (#291)');
         self::assertFalse($wake->isCancelled(), 'a terminal close drops the wake-ups without firing them: the reads fail with the closed connection, and a fired one would make a read return at once');
         self::assertSame([], $this->getPrivate($connection, 'unboundedSids'));
     }

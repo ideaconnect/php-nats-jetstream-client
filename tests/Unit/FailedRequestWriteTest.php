@@ -407,9 +407,10 @@ final class FailedRequestWriteTest extends TestCase
         return $variant === 'headers' || $variant === 'manyHeaders' ? 'HPUB svc' : 'PUB svc';
     }
 
+    /** No request, with its waiter and wake-up, nor a listing by its subject is left once it has ended. */
     private static function assertNoMuxWaiters(NatsConnection $connection): void
     {
-        self::assertSame([], (new \ReflectionProperty(NatsConnection::class, 'muxWaiters'))->getValue($connection));
-        self::assertSame([], (new \ReflectionProperty(NatsConnection::class, 'muxWakes'))->getValue($connection));
+        self::assertSame([], (new \ReflectionProperty(NatsConnection::class, 'muxRequests'))->getValue($connection));
+        self::assertSame([], (new \ReflectionProperty(NatsConnection::class, 'muxRequestsBySubject'))->getValue($connection));
     }
 }

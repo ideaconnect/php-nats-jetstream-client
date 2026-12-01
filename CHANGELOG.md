@@ -20,7 +20,27 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Changed
+
+- Internal: `NatsConnection` kept a request in flight on the shared reply inbox in four arrays keyed by its token
+  (`$muxWaiters`, `$muxWakes`, `$muxSubjects`, `$muxRefusals`), and a watched pull's publish in three keyed by its
+  sid (`$publishRefusalWatches`, `$publishRefusals`, `$publishRefusalCallbacks`). Each is now one record, `MuxRequest`
+  and `PublishRefusalWatch` (both `@internal`), in one array, `$muxRequests` and `$publishRefusalWatches`. Each side
+  also keeps a map from a subject to the records an -ERR for it can still refuse (`$muxRequestsBySubject`,
+  `$publishRefusalWatchesBySubject`), so a "Permissions Violation for Publish" -ERR finds them with one lookup instead
+  of a scan of every request and every watch in flight (#291). A record leaves its map when it is refused, when it ends,
+  or, for a `requestMany()`, at its first reply (#258). No public API or wire-format change. The one change in
+  behavior is on a path the library does not take: `watchPublishRefusal()` called again for a sid that is already
+  watched now starts a new watch, unrefused and with only the new callback. Before, it kept the earlier refusal, and
+  the earlier callback too when no new one was given.
+
 ### Testing & CI
+
+- `[docs]` The unit tests that read the request and pull bookkeeping by reflection read the new records and maps,
+  and still fail when a request or a watch leaves its record or its listing by subject behind (#291). New tests:
+  `RefusedRequestTest::testARequestFailsWithTheFirstRefusalOfItsSubject` and
+  `testARequestThatEndsLeavesAnotherRequestToItsSubjectRefusable`, and
+  `RefusedPullTest::testAWatchThatEndsLeavesAnotherWatchOnItsSubjectRefusable` and `testASidWatchedAgainIsWatchedAfresh`.
 
 - `[docs]` The `nats-214` fixture runs with the `js_ack_fc_v2` feature flag (`build/nats/nats-214.conf`), so the
   second `composer test:e2e` integration stage runs the whole suite on the v2 JetStream ack and flow-control subjects,

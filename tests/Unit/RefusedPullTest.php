@@ -1032,6 +1032,76 @@ final class RefusedPullTest extends TestCase
     }
 
     /**
+     * Guard of the listing by subject (#291): a watch that ends leaves another watch on its subject refusable, and
+     * the -ERR then marks, calls back and wakes that one alone. A variant that dropped the subject's whole list when one
+     * of its watches ended would mark nothing.
+     */
+    public function testAWatchThatEndsLeavesAnotherWatchOnItsSubjectRefusable(): void
+    {
+        $transport = self::server([]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+        $ended = 0;
+        $calls = 0;
+        $client->watchPublishRefusal(901, self::PULL, static function () use (&$ended): void {
+            $ended++;
+        });
+        $client->watchPublishRefusal(902, self::PULL, static function () use (&$calls): void {
+            $calls++;
+        });
+        $client->unwatchPublishRefusal(901);
+
+        $transport->pushReadChunk(self::refusal(self::PULL));
+        self::assertGreaterThan(0, $client->processIncoming()->await());
+
+        self::assertNotNull($client->publishRefusalOf(902), 'the watch still on the subject is refused');
+        self::assertSame(1, $calls);
+        self::assertNull($client->publishRefusalOf(901), 'the watch that ended is not');
+        self::assertSame(0, $ended);
+
+        $client->unwatchPublishRefusal(902);
+        self::assertNoWatchLeft($client);
+    }
+
+    /**
+     * Guard: a sid watched again is watched afresh, on its new subject and with its new callback alone. Its earlier
+     * watch ends: a refusal of the earlier subject marks nothing and calls the earlier callback no more. A sid refused
+     * and watched again starts unrefused. Fails on a variant that leaves the earlier watch listed under its subject,
+     * whose refusal calls the earlier callback.
+     */
+    public function testASidWatchedAgainIsWatchedAfresh(): void
+    {
+        $transport = self::server([]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+        $earlier = 0;
+        $later = 0;
+        $client->watchPublishRefusal(901, self::PULL, static function () use (&$earlier): void {
+            $earlier++;
+        });
+        $client->watchPublishRefusal(901, self::OTHER_PULL, static function () use (&$later): void {
+            $later++;
+        });
+
+        $transport->pushReadChunk(self::refusal(self::PULL));
+        self::assertGreaterThan(0, $client->processIncoming()->await());
+        self::assertNull($client->publishRefusalOf(901), 'a refusal of the earlier subject marks nothing');
+        self::assertSame(0, $earlier, 'and calls the earlier callback no more');
+        self::assertSame(0, $later);
+
+        $transport->pushReadChunk(self::refusal(self::OTHER_PULL));
+        self::assertGreaterThan(0, $client->processIncoming()->await());
+        self::assertNotNull($client->publishRefusalOf(901), 'a refusal of the new subject is recorded');
+        self::assertSame(1, $later);
+
+        $client->watchPublishRefusal(901, self::PULL);
+        self::assertNull($client->publishRefusalOf(901), 'the refusal the earlier watch recorded ends with it');
+
+        $client->unwatchPublishRefusal(901);
+        self::assertNoWatchLeft($client);
+    }
+
+    /**
      * A client over the scripted server, seen through a WatchedTransport, which tells when a read takes the socket,
      * and a CompletionHoldingTransport, which holds a writer after its bytes reached the server. No heartbeat, and no
      * reconnect: nothing writes or reads but the test's operations. The holds are let go when the test ends, whatever
@@ -1325,11 +1395,11 @@ final class RefusedPullTest extends TestCase
         return $lines;
     }
 
-    /** No watch, refusal or refusal callback is left for a pull that has ended. */
+    /** No watch, with its refusal or refusal callback, nor a listing by its subject is left once every pull has ended. */
     private static function assertNoWatchLeft(NatsClient $client): void
     {
         $connection = self::connectionOf($client);
-        foreach (['publishRefusalWatches', 'publishRefusals', 'publishRefusalCallbacks'] as $property) {
+        foreach (['publishRefusalWatches', 'publishRefusalWatchesBySubject'] as $property) {
             $state = (new \ReflectionProperty(NatsConnection::class, $property))->getValue($connection);
             self::assertSame([], $state, $property . ' is empty once every pull has ended');
         }
