@@ -572,12 +572,12 @@ final class PullConsumerRefusedPullTest extends TestCase
         return $error === null ? 'nothing' : $error::class . ': ' . $error->getMessage();
     }
 
-    /** No watch, refusal or refusal callback is left for a run that has ended. */
+    /** No watch, with its refusal or refusal callback, nor a listing by its subject is left once every run has ended. */
     private static function assertNoWatchLeft(NatsClient $client): void
     {
         $connection = (new \ReflectionProperty(NatsClient::class, 'connection'))->getValue($client);
         self::assertInstanceOf(NatsConnection::class, $connection);
-        foreach (['publishRefusalWatches', 'publishRefusals', 'publishRefusalCallbacks'] as $property) {
+        foreach (['publishRefusalWatches', 'publishRefusalWatchesBySubject'] as $property) {
             $state = (new \ReflectionProperty(NatsConnection::class, $property))->getValue($connection);
             self::assertSame([], $state, $property . ' is empty once every run has ended');
         }

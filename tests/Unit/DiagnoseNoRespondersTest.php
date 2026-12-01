@@ -757,7 +757,7 @@ final class DiagnoseNoRespondersTest extends TestCase
     {
         $connection = (new \ReflectionProperty(NatsClient::class, 'connection'))->getValue($client);
         self::assertInstanceOf(NatsConnection::class, $connection);
-        $waiters = (new \ReflectionProperty(NatsConnection::class, 'muxWaiters'))->getValue($connection);
+        $waiters = (new \ReflectionProperty(NatsConnection::class, 'muxRequests'))->getValue($connection);
         self::assertIsArray($waiters);
 
         /** @var array<string, mixed> $waiters */

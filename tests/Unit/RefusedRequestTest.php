@@ -353,6 +353,75 @@ final class RefusedRequestTest extends TestCase
     }
 
     /**
+     * A request fails with the first -ERR that refuses it: a later one for its subject, read before the request looks,
+     * finds it refused already and leaves its refusal as it is. Here one chunk brings the quoted form and then the bare
+     * one, and the request's message carries the quoted one. A variant that refused a request again at each -ERR would
+     * fail it with the bare one.
+     */
+    public function testARequestFailsWithTheFirstRefusalOfItsSubject(): void
+    {
+        $transport = self::server([]);
+        $inner = $transport->onWrite;
+        self::assertNotNull($inner);
+        $transport->onWrite = static function (string $bytes) use ($inner): array {
+            if (str_starts_with($bytes, 'PUB ' . self::REFUSED . ' ')) {
+                return ["-ERR 'Permissions Violation for Publish to \"" . self::REFUSED . "\"'\r\n"
+                    . "-ERR 'Permissions Violation for Publish to " . self::REFUSED . "'\r\n"];
+            }
+
+            return $inner($bytes);
+        };
+        $connection = $this->own(new NatsConnection(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $connection->connect()->await();
+
+        $failure = self::failureOf($connection->request(self::REFUSED, 'x'));
+
+        self::assertInstanceOf(PermissionViolationException::class, $failure, self::describe($failure));
+        self::assertStringContainsString('Permissions Violation for Publish to "svc.secret".', $failure->getMessage());
+        self::assertNoRequestStateLeft($connection);
+    }
+
+    /**
+     * A request that ends leaves another request in flight to its subject refusable (#291): the requests are listed by
+     * their subject for the -ERR, and the one that ends takes only itself off that list. Here a request to the subject
+     * gets its reply while another one to it waits; a plain publish() to the subject is then refused, and the waiting
+     * request fails at once. A variant that dropped the subject's whole list when one of its requests ended would leave
+     * the waiting one to its 5 s timeout.
+     */
+    public function testARequestThatEndsLeavesAnotherRequestToItsSubjectRefusable(): void
+    {
+        $transport = self::server([]);
+        $inner = $transport->onWrite;
+        self::assertNotNull($inner);
+        $transport->onWrite = static function (string $bytes) use ($inner): array {
+            if (!str_starts_with($bytes, 'PUB ' . self::REFUSED . ' ')) {
+                return $inner($bytes);
+            }
+
+            return match (true) {
+                // The request that gets its reply.
+                str_ends_with($bytes, "\r\nanswered\r\n") => $inner($bytes),
+                // The plain publish, refused.
+                str_ends_with($bytes, "\r\npublished\r\n") => ["-ERR 'Permissions Violation for Publish to \"" . self::REFUSED . "\"'\r\n"],
+                // The request that waits.
+                default => [],
+            };
+        };
+        $connection = $this->own(new NatsConnection(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $connection->connect()->await();
+
+        $start = hrtime(true);
+        $waiting = $connection->request(self::REFUSED, 'waits');
+        $waiting->ignore();
+        self::assertSame('ok', $connection->request(self::REFUSED, 'answered')->await()->payload);
+        $connection->publish(self::REFUSED, 'published')->await();
+
+        self::assertInstanceOf(PermissionViolationException::class, self::failureOf($waiting));
+        self::assertLessThan(2.5, (hrtime(true) - $start) / 1e9, 'the waiting request failed well before its 5 s timeout');
+        self::assertNoRequestStateLeft($connection);
+    }
+
+    /**
      * A requestMany() that has collected a reply is no longer ended by a later -ERR for its subject (#258): the
      * reply is proof that this request's own single publish got through, so the -ERR answered a different one - a
      * plain publish() to the same subject, as here. The collection goes on and gets a second reply, sent only once
@@ -585,10 +654,10 @@ final class RefusedRequestTest extends TestCase
         return $error === null ? 'no failure' : $error::class . ': ' . $error->getMessage();
     }
 
-    /** No waiter, wake-up, subject or refusal is left for a request that has ended. */
+    /** No request, with its waiter, wake-up, subject or refusal, nor a listing by its subject is left once it has ended. */
     private static function assertNoRequestStateLeft(NatsConnection $connection): void
     {
-        foreach (['muxWaiters', 'muxWakes', 'muxSubjects', 'muxRefusals'] as $property) {
+        foreach (['muxRequests', 'muxRequestsBySubject'] as $property) {
             $state = (new \ReflectionProperty(NatsConnection::class, $property))->getValue($connection);
             self::assertSame([], $state, $property . ' is empty once every request has ended');
         }

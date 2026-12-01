@@ -800,11 +800,11 @@ final class RefusedDirectGetBatchTest extends TestCase
         return array_map(static fn(NatsMessage $message): string => $message->payload, $messages);
     }
 
-    /** No watch, refusal or refusal callback is left for a call that has ended. */
+    /** No watch, with its refusal or refusal callback, nor a listing by its subject is left once every call has ended. */
     private static function assertNoWatchLeft(NatsClient $client): void
     {
         $connection = self::connectionOf($client);
-        foreach (['publishRefusalWatches', 'publishRefusals', 'publishRefusalCallbacks'] as $property) {
+        foreach (['publishRefusalWatches', 'publishRefusalWatchesBySubject'] as $property) {
             $state = (new \ReflectionProperty(NatsConnection::class, $property))->getValue($connection);
             self::assertSame([], $state, $property . ' is empty once every call has ended');
         }

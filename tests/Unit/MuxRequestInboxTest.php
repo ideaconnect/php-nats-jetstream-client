@@ -139,8 +139,8 @@ final class MuxRequestInboxTest extends TestCase
 
         $connection->request('svc.echo', 'x', 500)->await();
 
-        $waiters = new \ReflectionProperty($connection, 'muxWaiters');
-        self::assertSame([], $waiters->getValue($connection));
+        self::assertSame([], (new \ReflectionProperty($connection, 'muxRequests'))->getValue($connection));
+        self::assertSame([], (new \ReflectionProperty($connection, 'muxRequestsBySubject'))->getValue($connection));
     }
 
     /** After requestMany completes, its waiter is removed (the requestMany finally cleanup). */
@@ -159,7 +159,7 @@ final class MuxRequestInboxTest extends TestCase
         $messages = $connection->requestMany('svc.scan', 'x', null, 1, 5_000)->await();
         self::assertCount(1, $messages);
 
-        $waiters = new \ReflectionProperty($connection, 'muxWaiters');
-        self::assertSame([], $waiters->getValue($connection));
+        self::assertSame([], (new \ReflectionProperty($connection, 'muxRequests'))->getValue($connection));
+        self::assertSame([], (new \ReflectionProperty($connection, 'muxRequestsBySubject'))->getValue($connection));
     }
 }
