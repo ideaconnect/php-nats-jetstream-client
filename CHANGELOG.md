@@ -28,6 +28,15 @@ of the next release that names the release and the entry it corrects.
   test, `ClientParityIntegrationTest::testMessageMetadataAndStreamSequenceOfReadTheV2AckSubject`, checks every field
   that `messageMetadata()` and `streamSequenceOf()` read from the v2 subject, on a delivery whose fields all differ.
   It skips on a server that sends the v1 form, and the 2.14 stage fails on that skip.
+- `[docs]` New `nats-accounts` fixture (an ORIGIN account running JetStream and a TARGET account, with none of its
+  own, that imports it, port 14233) in `docker-compose.yml` (`build/nats/accounts.conf`, the README's "Account
+  imports" `accounts { }` block); `scripts/wait-for-nats-services.sh` also waits for its monitoring port. New
+  `JetStreamAccountImportIntegrationTest`, through the import: TARGET's default context gets no responders and the
+  prefix context ORIGIN's account info; `fetchBatch()` of 5 and a finite pull consume of 3; `ackSync()` and `ack()`
+  confirmed on ORIGIN's consumer; a KV bucket's `keys()`, `history()` and `getAll()`; a multi-chunk Object Store
+  object written and read back; a `watch()`, an ordered consumer and both push-consumer shapes; an ordered consumer
+  over 300 16 KB messages; a KV `put()` and a `publish()` read back by ORIGIN's client. It skips when the fixture
+  is not running. New `AccountImportConfigDocsTest` keeps the README's block and the fixture's config equal.
 
 ### Documentation
 
