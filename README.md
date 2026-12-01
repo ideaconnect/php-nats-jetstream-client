@@ -39,6 +39,7 @@ Source repository: https://github.com/ideaconnect/php-nats-jetstream-client
 - [JetStream Stream and Durable Consumer](#jetstream-stream-and-durable-consumer)
 - [JetStream Stream Update and Consumer Info](#jetstream-stream-update-and-consumer-info)
 - [JetStream Pull Consumer (Fetch + ACK)](#jetstream-pull-consumer-fetch--ack)
+- [JetStream Message Metadata](#jetstream-message-metadata)
 - [JetStream Pull Consumer (NAK, Delayed NAK, TERM, In-Progress)](#jetstream-pull-consumer-nak-delayed-nak-term-in-progress)
 - [Queue Group Subscribe](#queue-group-subscribe)
 - [Polling Subscribe (SubscriptionQueue)](#polling-subscribe-subscriptionqueue)
@@ -715,6 +716,50 @@ $js->ackSync($message, 250)->await();
 
 $client->disconnect()->await();
 ```
+
+### JetStream Message Metadata
+
+_Verified by: [JsMessageMetadataTest](tests/Unit/JsMessageMetadataTest.php); [ClientParityIntegrationTest](tests/Integration/ClientParityIntegrationTest.php) (`testMessageMetadataAndStreamSequenceOfReadTheV2AckSubject`, `testAckSyncAndMessageMetadataOnPulledMessage`)._
+
+A message delivered by a JetStream consumer (pull or push) carries its delivery metadata in its `$JS.ACK` reply subject. `messageMetadata()` parses it into a `JsMessageMetadata` and throws `JetStreamException` for a message that was not a JetStream delivery (no parseable `$JS.ACK` reply subject). `streamSequenceOf()` returns only the stream sequence, or null for such a message.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+$js = $client->jetStream();
+$message = $js->fetchNext('ORDERS', 'PULL', 3000)->await();
+
+$meta = $js->messageMetadata($message);
+echo $meta->stream . '/' . $meta->consumer . ' #' . $meta->streamSequence . PHP_EOL;
+if ($meta->numDelivered > 1) {
+    echo 'Redelivery ' . $meta->numDelivered . ', stored at ' . $meta->timestamp()->format(DATE_RFC3339_EXTENDED) . PHP_EOL;
+}
+
+$sequence = $js->streamSequenceOf($message); // the same as $meta->streamSequence
+
+$js->ack($message)->await();
+$client->disconnect()->await();
+```
+
+The fields of `JsMessageMetadata`:
+
+- `stream`, `consumer`: the stream the message was stored in and the consumer that delivered it.
+- `numDelivered`: the delivery count, 1 on the first delivery and more after a redelivery.
+- `streamSequence`: the message's sequence in the stream (a Key/Value revision, for a bucket's stream).
+- `consumerSequence`: this delivery's sequence in the consumer.
+- `numPending`: how many messages the consumer still has to deliver after this one.
+- `timestampNanos`: the server's store time in nanoseconds since the Unix epoch; `timestamp()` returns it as a UTC `DateTimeImmutable`.
+- `domain`: the JetStream domain, or null.
+
+`domain` is null for a server without a JetStream domain (its reply subject carries `_`), and for every delivery in the v1 form, whatever the server's domain. The v1 form (`$JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<ts>.<pending>`) has no domain token. Every server before 2.14 sends it, and so do 2.14 and 2.15 unless the `js_ack_fc_v2` feature flag is on (`feature_flags { js_ack_fc_v2: true }`); per [ADR-53](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-53.md), servers send the v2 form (`$JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<ts>.<pending>`) by default from 2.16. The client reads both forms, and ignores tokens a server appends to the v2 form.
 
 ### JetStream Pull Consumer (NAK, Delayed NAK, TERM, In-Progress)
 
