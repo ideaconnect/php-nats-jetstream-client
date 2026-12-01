@@ -18,6 +18,24 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` The `nats-214` fixture runs with the `js_ack_fc_v2` feature flag (`build/nats/nats-214.conf`), so the
+  second `composer test:e2e` integration stage runs the whole suite on the v2 JetStream ack and flow-control subjects,
+  which nats-server sends by default from 2.16 (ADR-53), while the 2.12 stage keeps the v1 form (#338). A new live
+  test, `ClientParityIntegrationTest::testMessageMetadataAndStreamSequenceOfReadTheV2AckSubject`, checks every field
+  that `messageMetadata()` and `streamSequenceOf()` read from the v2 subject, on a delivery whose fields all differ.
+  It skips on a server that sends the v1 form, and the 2.14 stage fails on that skip.
+
+### Documentation
+
+- `[docs]` README "JetStream Message Metadata": `messageMetadata()`, `streamSequenceOf()`, the fields of
+  `JsMessageMetadata`, and that `domain` is null for a server without a JetStream domain and for every delivery in
+  the v1 form, whatever the server's domain: every server before 2.14, and 2.14 and 2.15 unless `js_ack_fc_v2` is on
+  (#338). The `$domain` docblock says the same.
+
 ## [2.42.0] - 2026-11-30
 
 ### Added

@@ -324,6 +324,84 @@ final class ClientParityIntegrationTest extends TestCase
     }
 
     /**
+     * #338 - the v2 ack subject that a server with `js_ack_fc_v2` sends (opt-in on 2.14 and 2.15, the default from
+     * 2.16): `$JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<ts>.<pending>`, with `_`
+     * as the domain when none is configured. The consumer starts at stream sequence 4 of 11, so the delivery count,
+     * the stream and consumer sequences and the pending count of the second message all differ, and a parser that
+     * reads one field from another's token fails. Skips on a server that sends the 9-token v1 form (the 2.12 stage);
+     * the 2.14 stage, whose fixture turns the flag on, fails on that skip.
+     */
+    public function testMessageMetadataAndStreamSequenceOfReadTheV2AckSubject(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $stream = 'IT_' . strtoupper(bin2hex(random_bytes(3)));
+        $subject = 'it.' . strtolower($stream) . '.v2';
+        $consumer = 'C_' . strtoupper(bin2hex(random_bytes(2)));
+        $client = $this->client();
+        $js = $client->jetStream();
+        $js->createStream($stream, [$subject])->await();
+
+        try {
+            for ($i = 1; $i <= 11; $i++) {
+                $js->publish($subject, 'm' . $i)->await();
+            }
+            $js->createConsumer($stream, $consumer, $subject, [
+                'deliver_policy' => 'by_start_sequence',
+                'opt_start_seq' => 4,
+            ])->await();
+
+            $messages = $js->fetchBatch($stream, $consumer, 2, 2000)->await();
+            self::assertCount(2, $messages);
+            [$first, $second] = $messages;
+
+            $replyTo = $second->replyTo;
+            self::assertNotNull($replyTo);
+            $tokens = explode('.', $replyTo);
+            if (count($tokens) === 9) {
+                self::markTestSkipped(
+                    'The server sends the 9-token v1 ack subject (' . $replyTo . '); the v2 form needs js_ack_fc_v2, '
+                    . 'opt-in on nats-server 2.14 and 2.15 and the default from 2.16.',
+                );
+            }
+
+            // ADR-37: servers may append tokens to the v2 form, so 11 is a minimum.
+            self::assertGreaterThanOrEqual(11, count($tokens), $replyTo);
+            self::assertSame('_', $tokens[2], $replyTo);
+
+            $meta = $js->messageMetadata($second);
+            self::assertSame($stream, $meta->stream);
+            self::assertSame($consumer, $meta->consumer);
+            self::assertSame(1, $meta->numDelivered);
+            self::assertSame(5, $meta->streamSequence);
+            self::assertSame(2, $meta->consumerSequence);
+            self::assertSame(6, $meta->numPending);
+            self::assertNull($meta->domain);
+            $skewSeconds = abs(microtime(true) - $meta->timestampNanos / 1e9);
+            self::assertLessThan(60.0, $skewSeconds, 'The store timestamp is within a minute of now.');
+
+            $firstMeta = $js->messageMetadata($first);
+            self::assertSame(4, $firstMeta->streamSequence);
+            self::assertSame(1, $firstMeta->consumerSequence);
+            self::assertSame(7, $firstMeta->numPending);
+
+            self::assertSame(5, $js->streamSequenceOf($second));
+            self::assertSame(4, $js->streamSequenceOf($first));
+
+            // The server takes both acknowledgements on the v2 subjects.
+            $js->ack($first)->await();
+            $js->ackSync($second, 2000)->await();
+
+            $info = $js->getConsumer($stream, $consumer)->await();
+            self::assertSame(0, $info->numAckPending());
+            self::assertSame(5, $info->raw['ack_floor']['stream_seq'] ?? null);
+        } finally {
+            $js->deleteStream($stream)->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
      * #32 - a pull consumer's handle loop stops promptly when stop() is signalled from the handler.
      */
     public function testPullConsumerStopHaltsLoop(): void
