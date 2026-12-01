@@ -34,6 +34,13 @@ final class ApiErrCode
     public const CONSUMER_INVALID_RESET = 10204;
 
     /**
+     * `400 batch publish is disabled` (nats-server `JSBatchPublishDisabledErr`, NATS 2.14+): a fast-ingest batch (ADR-50)
+     * sent to a stream without `allow_batched`
+     * (https://github.com/nats-io/nats-server/blob/v2.14.10/server/errors.json#L2033-L2036).
+     */
+    public const BATCH_PUBLISH_DISABLED = 10205;
+
+    /**
      * Extracts `err_code` from a decoded error envelope, or null when absent (a server predating the
      * field). A zero is treated as absent: real servers never emit `err_code: 0` (Go omitempty), so
      * it can only come from a malformed proxy - taking it as authoritative would disable the

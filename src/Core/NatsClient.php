@@ -675,37 +675,17 @@ final class NatsClient
     }
 
     /**
-     * Sends a request with headers as {@see requestWithHeaders()} does, with $beforeWrite called before each attempt to
-     * write its frame, in the step that writes it, after any wait for a reconnect; what it throws fails the request,
-     * the frame not written. See {@see NatsConnection::requestWithHeadersGuarded()}.
-     *
-     * @internal For JetStreamContext::publishScheduled() (#267); not part of the supported API.
-     *
-     * @param array<string,string> $headers
-     * @param \Closure():void $beforeWrite Must not suspend.
-     * @return Future<NatsMessage>
-     */
-    public function requestWithHeadersGuarded(
-        string $subject,
-        string $payload,
-        array $headers,
-        \Closure $beforeWrite,
-        ?int $timeoutMs = null,
-        ?Cancellation $cancellation = null,
-    ): Future {
-        return $this->connection->requestWithHeadersGuarded($subject, $payload, $headers, $beforeWrite, $timeoutMs, $cancellation);
-    }
-
-    /**
      * Sends one request and collects multiple replies (scatter-gather), terminating on the first of:
      * {@see $maxResponses} replies, a no-responders sentinel, the per-message {@see $stallMs} gap, or
      * the total timeout. Mirrors nats.go `RequestMany` / nats.java `Connection.requestMany`. While a
      * reconnect is in flight it first waits for it within the total timeout
      * ({@see NatsOptions::$waitForReconnect}).
      *
-     * A publish the server refuses for lack of permission ends the collection: with the replies collected
-     * so far, or, with none, with a {@see \IDCT\NATS\Exception\PermissionViolationException}, as
-     * nats.js ends such a request (2.30.0; it returned an empty list at the timeout before).
+     * A publish the server refuses for lack of permission ends the collection only while it has received no
+     * reply, with a {@see \IDCT\NATS\Exception\PermissionViolationException}, as nats.js ends such a request
+     * (2.30.0; it returned an empty list at the timeout before). One that has already received a reply is not
+     * ended by it: the reply is proof its own publish got through, so the refusal answered another, and the
+     * collection goes on to its usual end (#258).
      *
      * @param array<string,string>|null $headers Optional request headers (null = plain request).
      * @param int|null $maxResponses Stop after this many replies (null = time-bounded only).
@@ -737,7 +717,8 @@ final class NatsClient
      * Which connection this is: a different value means a different connection. See
      * {@see NatsConnection::connectionGeneration()}.
      *
-     * @internal For {@see \IDCT\NATS\JetStream\JetStreamContext::diagnoseNoResponders()}; not part of the supported API.
+     * @internal For {@see \IDCT\NATS\JetStream\JetStreamContext::diagnoseNoResponders()} and the stall of
+     *           {@see \IDCT\NATS\JetStream\FastPublisher::add()}; not part of the supported API.
      */
     public function connectionGeneration(): int
     {

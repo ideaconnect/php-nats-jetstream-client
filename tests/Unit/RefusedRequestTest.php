@@ -121,6 +121,141 @@ final class RefusedRequestTest extends TestCase
     }
 
     /**
+     * Every subject nats-server 2.15.3 wrote with Go's %q over 32 published subjects (an NBSP, a soft hyphen, a ZWSP,
+     * a BOM, a surrogate, an unassigned code point and more, besides the plain, apostrophe, backslash and double-quote
+     * forms already covered above), plus three more rows for TAB/LF/CR: Go's %q rule for them, not measured against
+     * a live server, since `validateSubject()` refuses a subject with whitespace before publish. Each row holds the
+     * published subject and the -ERR text as the parser hands it over (`trim(substr($line, 4))` in
+     * `src/Protocol/ProtocolParser.php`). A bin2hex() of both sides makes a mismatch readable.
+     *
+     * @return iterable<string, array{string, string}>
+     */
+    public static function subjectsGoWritesWithPercentQ(): iterable
+    {
+        yield 'plain' => ['svc.plain', "'Permissions Violation for Publish to \"svc.plain\"'"];
+        yield 'apostrophe' => ["svc.o'brien", "'Permissions Violation for Publish to \"svc.o'brien\"'"];
+        yield 'backslash' => ['svc.a\\b', "'Permissions Violation for Publish to \"svc.a\\\\b\"'"];
+        yield 'double quote' => ['svc.a"b', "'Permissions Violation for Publish to \"svc.a\\\"b\"'"];
+        yield 'e acute U+00E9' => ["svc.caf\u{e9}", "'Permissions Violation for Publish to \"svc.caf\u{e9}\"'"];
+        yield 'emoji U+1F600' => ["svc.\u{1f600}", "'Permissions Violation for Publish to \"svc.\u{1f600}\"'"];
+        yield 'combining U+0301' => ["svc.e\u{301}", "'Permissions Violation for Publish to \"svc.e\u{301}\"'"];
+        yield 'replacement U+FFFD' => ["svc.a\u{fffd}b", "'Permissions Violation for Publish to \"svc.a\u{fffd}b\"'"];
+        yield 'dollar' => ['svc.$x', "'Permissions Violation for Publish to \"svc.\$x\"'"];
+        yield 'NUL' => ["svc.a\x00b", "'Permissions Violation for Publish to \"svc.a\\x00b\"'"];
+        yield 'SOH 0x01' => ["svc.a\x01b", "'Permissions Violation for Publish to \"svc.a\\x01b\"'"];
+        yield 'BEL 0x07' => ["svc.a\x07b", "'Permissions Violation for Publish to \"svc.a\\ab\"'"];
+        yield 'BS 0x08' => ["svc.a\x08b", "'Permissions Violation for Publish to \"svc.a\\bb\"'"];
+        yield 'TAB 0x09 (Go rule, not measured)' => ["svc.a\tb", "'Permissions Violation for Publish to \"svc.a\\tb\"'"];
+        yield 'LF 0x0a (Go rule, not measured)' => ["svc.a\nb", "'Permissions Violation for Publish to \"svc.a\\nb\"'"];
+        yield 'CR 0x0d (Go rule, not measured)' => ["svc.a\rb", "'Permissions Violation for Publish to \"svc.a\\rb\"'"];
+        yield 'VT 0x0b' => ["svc.a\x0bb", "'Permissions Violation for Publish to \"svc.a\\vb\"'"];
+        yield 'FF 0x0c' => ["svc.a\x0cb", "'Permissions Violation for Publish to \"svc.a\\fb\"'"];
+        yield 'ESC 0x1b' => ["svc.a\x1bb", "'Permissions Violation for Publish to \"svc.a\\x1bb\"'"];
+        yield 'DEL 0x7f' => ["svc.a\x7fb", "'Permissions Violation for Publish to \"svc.a\\x7fb\"'"];
+        yield 'byte 0xff' => ["svc.\xffz", "'Permissions Violation for Publish to \"svc.\\xffz\"'"];
+        yield 'UTF-8 surrogate ED A0 80' => ["svc.a\xed\xa0\x80b", "'Permissions Violation for Publish to \"svc.a\\xed\\xa0\\x80b\"'"];
+        yield 'NEL U+0085' => ["svc.a\u{85}b", "'Permissions Violation for Publish to \"svc.a\\u0085b\"'"];
+        yield 'NBSP U+00A0' => ["svc.a\u{a0}b", "'Permissions Violation for Publish to \"svc.a\\u00a0b\"'"];
+        yield 'soft hyphen U+00AD' => ["svc.a\u{ad}b", "'Permissions Violation for Publish to \"svc.a\\u00adb\"'"];
+        yield 'unassigned U+0378' => ["svc.a\u{378}b", "'Permissions Violation for Publish to \"svc.a\\u0378b\"'"];
+        yield 'ZWSP U+200B' => ["svc.a\u{200b}b", "'Permissions Violation for Publish to \"svc.a\\u200bb\"'"];
+        yield 'line separator U+2028' => ["svc.a\u{2028}b", "'Permissions Violation for Publish to \"svc.a\\u2028b\"'"];
+        yield 'BOM U+FEFF' => ["svc.a\u{feff}b", "'Permissions Violation for Publish to \"svc.a\\ufeffb\"'"];
+        yield 'tag U+E0001' => ["svc.a\u{e0001}b", "'Permissions Violation for Publish to \"svc.a\\U000e0001b\"'"];
+        yield 'max U+10FFFF' => ["svc.a\u{10ffff}b", "'Permissions Violation for Publish to \"svc.a\\U0010ffffb\"'"];
+        yield 'backslash then u00a0' => ['svc.a\\u00a0b', "'Permissions Violation for Publish to \"svc.a\\\\u00a0b\"'"];
+        yield 'backslash then U000e0001' => ['svc.a\\U000e0001b', "'Permissions Violation for Publish to \"svc.a\\\\U000e0001b\"'"];
+        yield 'backslash then x41' => ['svc.a\\x41b', "'Permissions Violation for Publish to \"svc.a\\\\x41b\"'"];
+        yield 'NBSP then hex digits' => ["svc.a\u{a0}beef", "'Permissions Violation for Publish to \"svc.a\\u00a0beef\"'"];
+    }
+
+    /**
+     * subjectOfAPublishViolation() undoes Go's %q over every form it writes, called by reflection since it is
+     * private. Before the fix, stripcslashes() read every form but `\u` and `\U`, so 10 of these 35 rows came
+     * back wrong.
+     */
+    #[DataProvider('subjectsGoWritesWithPercentQ')]
+    public function testSubjectOfAPublishViolationUndoesGosPercentQ(string $subject, string $error): void
+    {
+        $method = new \ReflectionMethod(NatsConnection::class, 'subjectOfAPublishViolation');
+        $got = $method->invoke(null, $error);
+
+        self::assertSame(bin2hex($subject), bin2hex((string) $got));
+    }
+
+    /**
+     * A character Go's %q writes with `\u` or `\U` is decoded, not left as literal text: the refused request fails
+     * well within its 5 s timeout, naming the subject as published, and a request in flight to what stripcslashes()
+     * used to make of that subject - a literal "u00a0" or "U000e0001" in place of the escape - still gets its reply,
+     * since nothing refused it. Both subjects end only at their 5 s timeout on the code before the fix.
+     *
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function subjectsGoWritesWithUOrCapitalU(): iterable
+    {
+        yield 'U+00A0, written with \u' => ["svc.a\u{a0}b", 'svc.a\u00a0b', 'svc.au00a0b'];
+        yield 'U+E0001, written with \U' => ["svc.a\u{e0001}b", 'svc.a\U000e0001b', 'svc.aU000e0001b'];
+    }
+
+    #[DataProvider('subjectsGoWritesWithUOrCapitalU')]
+    public function testASubjectGoWritesWithUOrCapitalUIsReadAsItsSubject(string $refused, string $measured, string $misread): void
+    {
+        $transport = self::server([]);
+        $inner = $transport->onWrite;
+        self::assertNotNull($inner);
+        $transport->onWrite = static function (string $bytes) use ($inner, $refused, $measured): array {
+            if (str_starts_with($bytes, 'PUB ' . $refused . ' ')) {
+                return ["-ERR 'Permissions Violation for Publish to \"" . $measured . "\"'\r\n"];
+            }
+
+            return $inner($bytes);
+        };
+        $connection = $this->own(new NatsConnection(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $connection->connect()->await();
+
+        $other = $connection->request($misread, 'x');
+        $other->ignore();
+        $start = hrtime(true);
+        $failure = self::failureOf($connection->request($refused, 'x'));
+
+        self::assertInstanceOf(PermissionViolationException::class, $failure, self::describe($failure));
+        self::assertSame($refused, $failure->getSubject());
+        self::assertLessThan(2.5, (hrtime(true) - $start) / 1e9, 'the refused request failed well before its 5 s timeout');
+        self::assertSame('ok', $other->await()->payload);
+        self::assertNoRequestStateLeft($connection);
+    }
+
+    /**
+     * utf8BytesOfCodePoint() builds the UTF-8 bytes of a code point in each of the four length classes a decoded
+     * `\u`/`\U` escape can fall into, called by reflection since it is private. Go's %q never writes `\u` for a code
+     * point below 0x80 (such a rune is always printable ASCII), but the helper is general and this exercises that
+     * branch directly rather than leaving it reachable only in theory.
+     *
+     * @return iterable<string, array{int, string}>
+     */
+    public static function codePointsAcrossUtf8LengthClasses(): iterable
+    {
+        yield '1 byte, below 0x80' => [0x41, 'A'];
+        yield '2 bytes, bottom of the range, U+0080' => [0x80, "\u{80}"];
+        yield '2 bytes, NBSP U+00A0' => [0xa0, "\u{a0}"];
+        yield '2 bytes, top of the range, U+07FF' => [0x7ff, "\u{7ff}"];
+        yield '3 bytes, bottom of the range, U+0800' => [0x800, "\u{800}"];
+        yield '3 bytes, BOM U+FEFF' => [0xfeff, "\u{feff}"];
+        yield '4 bytes, bottom of the range, U+10000' => [0x10000, "\u{10000}"];
+        yield '4 bytes, tag LATIN CAPITAL LETTER A U+E0041' => [0xe0041, "\u{e0041}"];
+        yield '4 bytes, max U+10FFFF' => [0x10ffff, "\u{10ffff}"];
+    }
+
+    #[DataProvider('codePointsAcrossUtf8LengthClasses')]
+    public function testUtf8BytesOfCodePointBuildsEachLengthClass(int $codePoint, string $expectedUtf8): void
+    {
+        $method = new \ReflectionMethod(NatsConnection::class, 'utf8BytesOfCodePoint');
+        $got = $method->invoke(null, $codePoint);
+
+        self::assertSame(bin2hex($expectedUtf8), bin2hex((string) $got));
+    }
+
+    /**
      * A refusal that names another subject leaves the request alone: it gets its reply. A regression that refused
      * every request on any publish refusal would fail it.
      */
@@ -218,31 +353,125 @@ final class RefusedRequestTest extends TestCase
     }
 
     /**
-     * A requestMany() that has collected a reply returns it when a refusal of its subject arrives after the reply, as one
-     * of a plain publish to the same subject would: the reply answered a publish the server let through. Before the
-     * fix it waited out its timeout and returned the same reply.
+     * A requestMany() that has collected a reply is no longer ended by a later -ERR for its subject (#258): the
+     * reply is proof that this request's own single publish got through, so the -ERR answered a different one - a
+     * plain publish() to the same subject, as here. The collection goes on and gets a second reply, sent only once
+     * the error listener has reported the -ERR, never after a wait, so a regression that drops the wake-up too soon
+     * would stall rather than pass by luck. Before the fix the first -ERR for the subject ended the collection at
+     * once, with only the first reply.
+     *
+     * Two data sets differ only in when the -ERR is read relative to the first reply: behind it, in a read of its
+     * own once the request's own publish is out, or ahead of it, parsed from the same chunk. Both leave the request
+     * able to collect its second reply, through different halves of the fix: the first because the waiter drops
+     * this token from the set `refuseRequestsTo()` matches by subject at the first reply, so the later -ERR never
+     * marks it; the second because the mark the -ERR sets, read first from the same chunk, is dropped moments later
+     * by the first reply's own dispatch within that chunk, before the loop ever looks at it.
      */
-    public function testARequestManyWithRepliesCollectedReturnsThemWhenItsSubjectIsRefusedLater(): void
+    #[DataProvider('errSameChunkAsTheFirstReply')]
+    public function testARequestManyThatHasCollectedAReplyGoesOnPastALaterRefusalOfItsSubject(bool $sameChunk): void
     {
         $transport = self::server([]);
-        $inner = $transport->onWrite;
-        self::assertNotNull($inner);
-        $transport->onWrite = static function (string $bytes) use ($inner): array {
-            $frames = $inner($bytes);
-            if (str_starts_with($bytes, 'PUB svc.scatter ')) {
-                $frames[] = "-ERR 'Permissions Violation for Publish to \"svc.scatter\"'\r\n";
+        /** @var string|null $replyTo */
+        $replyTo = null;
+        $sid = 1;
+        $err = "-ERR 'Permissions Violation for Publish to \"svc.scatter\"'\r\n";
+        $transport->onWrite = static function (string $bytes) use (&$replyTo, &$sid, $sameChunk, $err): array {
+            $head = strtok($bytes, "\r\n");
+            if ($head === false) {
+                return [];
             }
 
-            return $frames;
+            $parts = explode(' ', $head);
+            if ($parts[0] === 'SUB') {
+                $sid = (int) ($parts[2] ?? 1);
+
+                return [];
+            }
+            if ($parts[0] !== 'PUB' || ($parts[1] ?? '') !== 'svc.scatter') {
+                return [];
+            }
+
+            $replyTo = $parts[2] ?? '';
+            $first = sprintf("MSG %s %d 5\r\nfirst\r\n", $replyTo, $sid);
+
+            // (a) the -ERR behind the first reply: two reads, the reply's own and then the -ERR's.
+            // (b) the -ERR ahead of the first reply, in one chunk: a single read carrying both, -ERR first.
+            return $sameChunk ? [$err . $first] : [$first, $err];
+        };
+        /** @var list<string> $reported */
+        $reported = [];
+        $connection = $this->own(new NatsConnection(new NatsOptions(
+            requestTimeoutMs: 5_000,
+            errorListener: function (\Throwable $e) use (&$reported, $transport, &$replyTo, &$sid): void {
+                $reported[] = $e->getMessage();
+                $transport->pushReadChunk(sprintf("MSG %s %d 6\r\nsecond\r\n", $replyTo, $sid));
+            },
+        ), $transport));
+        $connection->connect()->await();
+
+        $start = hrtime(true);
+        $replies = $connection->requestMany('svc.scatter', 'x', null, 2, 5_000)->await();
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        self::assertSame(['first', 'second'], array_map(static fn(NatsMessage $message): string => $message->payload, $replies));
+        self::assertCount(1, $reported, 'the -ERR reached the error listener exactly once');
+        self::assertStringContainsString('Permissions Violation for Publish to "svc.scatter"', $reported[0]);
+        self::assertLessThan(2.5, $elapsed, sprintf('returned at the second reply, well before the 5 s timeout (%.3f s)', $elapsed));
+        self::assertSame(ConnectionState::Open, $connection->state(), 'a refusal of another publish leaves the connection open');
+        self::assertNoRequestStateLeft($connection);
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function errSameChunkAsTheFirstReply(): iterable
+    {
+        yield 'the -ERR behind the first reply' => [false];
+        yield 'the -ERR ahead of the first reply, in one chunk' => [true];
+    }
+
+    /**
+     * A 503 (no responders) for a requestMany() that has collected nothing yet, read behind an -ERR for its subject
+     * in the same chunk: the 503 is itself proof that the request's publish got through, so the mark the -ERR set a
+     * moment earlier in the same chunk is gone by the time the loop looks. The collection ends the way any
+     * no-responders scatter does - with whatever it has collected, nothing here - rather than with the
+     * PermissionViolationException the mark would otherwise have produced.
+     */
+    public function testARequestManyWithNoRespondersBehindARefusalOfItsSubjectReturnsEmptyWithoutThrowing(): void
+    {
+        $transport = self::server([]);
+        $sid = 1;
+        $transport->onWrite = static function (string $bytes) use (&$sid): array {
+            $head = strtok($bytes, "\r\n");
+            if ($head === false) {
+                return [];
+            }
+
+            $parts = explode(' ', $head);
+            if ($parts[0] === 'SUB') {
+                $sid = (int) ($parts[2] ?? 1);
+
+                return [];
+            }
+            if ($parts[0] !== 'PUB' || ($parts[1] ?? '') !== 'svc.scatter') {
+                return [];
+            }
+
+            $replyTo = $parts[2] ?? '';
+            $status = "NATS/1.0 503\r\n\r\n";
+            $noResponders = sprintf('HMSG %s %d %d %d', $replyTo, $sid, strlen($status), strlen($status)) . "\r\n" . $status . "\r\n";
+            $err = "-ERR 'Permissions Violation for Publish to \"svc.scatter\"'\r\n";
+
+            return [$err . $noResponders];
         };
         $connection = $this->own(new NatsConnection(new NatsOptions(requestTimeoutMs: 5_000), $transport));
         $connection->connect()->await();
 
         $start = hrtime(true);
-        $replies = $connection->requestMany('svc.scatter', 'x', null, 5, 5_000)->await();
+        $replies = $connection->requestMany('svc.scatter', 'x', null, 2, 5_000)->await();
+        $elapsed = (hrtime(true) - $start) / 1e9;
 
-        self::assertSame(['ok'], array_map(static fn(NatsMessage $message): string => $message->payload, $replies));
-        self::assertLessThan(2.5, (hrtime(true) - $start) / 1e9, 'returned at the refusal, well before the 5 s timeout');
+        self::assertSame([], $replies);
+        self::assertLessThan(2.5, $elapsed, sprintf('ended at the 503, well before the 5 s timeout (%.3f s)', $elapsed));
+        self::assertSame(ConnectionState::Open, $connection->state());
         self::assertNoRequestStateLeft($connection);
     }
 

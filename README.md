@@ -39,6 +39,7 @@ Source repository: https://github.com/ideaconnect/php-nats-jetstream-client
 - [JetStream Stream and Durable Consumer](#jetstream-stream-and-durable-consumer)
 - [JetStream Stream Update and Consumer Info](#jetstream-stream-update-and-consumer-info)
 - [JetStream Pull Consumer (Fetch + ACK)](#jetstream-pull-consumer-fetch--ack)
+- [JetStream Message Metadata](#jetstream-message-metadata)
 - [JetStream Pull Consumer (NAK, Delayed NAK, TERM, In-Progress)](#jetstream-pull-consumer-nak-delayed-nak-term-in-progress)
 - [Queue Group Subscribe](#queue-group-subscribe)
 - [Polling Subscribe (SubscriptionQueue)](#polling-subscribe-subscriptionqueue)
@@ -50,6 +51,7 @@ Source repository: https://github.com/ideaconnect/php-nats-jetstream-client
 - [Object Store Bucket](#object-store-bucket)
 - [Object Store Streaming to Callback](#object-store-streaming-to-callback)
 - [Object Store Streaming Upload](#object-store-streaming-upload)
+- [Object Store Fast-ingest Uploads](#object-store-fast-ingest-uploads)
 - [Services Framework](#services-framework)
 - [Services: SCHEMA Discovery](#services-schema-discovery)
 - [Graceful Drain](#graceful-drain)
@@ -62,6 +64,7 @@ Source repository: https://github.com/ideaconnect/php-nats-jetstream-client
 - [Stream Message Get](#stream-message-get)
 - [JetStream Direct Get](#jetstream-direct-get)
 - [Atomic Batch Publish](#atomic-batch-publish)
+- [Fast-ingest Batch Publish](#fast-ingest-batch-publish)
 - [Credentials File Authentication](#credentials-file-authentication)
 - [Typed Stream Configuration](#typed-stream-configuration)
 - [Pull Consumer Batching/Iteration](#pull-consumer-batchingiteration)
@@ -107,10 +110,11 @@ Current functionality includes:
 - JetStream publish ACK
 - JetStream stream message get by sequence - both the regular `STREAM.MSG.GET` request and the Direct Get API (`directGetStreamMessage()` / `directGetLastMessageForSubject()`) - and by subject over `STREAM.MSG.GET` (`getLastMessageForSubject()`, and `getNextMessageForSubject()` to walk a subject by sequence)
 - JetStream atomic (all-or-nothing) batch publish (`batch()` -> `BatchPublisher`, ADR-50; requires `allow_atomic`, NATS 2.12+)
+- JetStream fast-ingest batch publish (`fastPublisher()` -> `FastPublisher`, ADR-50; opt-in, flow-controlled and non-atomic; requires `allow_batched`, NATS 2.14+)
 - Scheduled publish (`@at` support)
 - Distributed counter CRDT (atomic `incrementCounter()` / `counterValue()`, arbitrary-precision values)
 - KeyValue API (bucket lifecycle with history/TTL/storage options, put/get/update/delete/purge, watch, getAll/status)
-- ObjectStore API (bucket lifecycle, put/get/delete/list/watch, chunked uploads, streaming upload via `putStream()`, SHA-256 digest verification)
+- ObjectStore API (bucket lifecycle, put/get/delete/list/watch, chunked uploads, streaming upload via `putStream()`, opt-in fast-ingest uploads via `putFast()` / `putStreamFast()` on NATS 2.14+, SHA-256 digest verification)
 - Connection `flush()` (PING/PONG round-trip) to confirm the server has processed prior writes
 - Request-many scatter-gather (`requestMany()`: collect multiple replies bounded by max-count / stall / timeout)
 - Connection traffic statistics (`statistics()` -> `ConnectionStats`) and round-trip-time measurement (`rtt()`)
@@ -128,71 +132,75 @@ Current functionality includes:
 - Republish and subject transform configuration helpers (`Republish`, `SubjectTransform`)
 - JetStream domains and API prefixes (`jetStream(domain: 'hub')`, `jetStream(apiPrefix: '...')`): the JetStream of a hub through a leaf node, or of another account through an import - see [JetStream Domains and API Prefixes](#jetstream-domains-and-api-prefixes-leaf-nodes-account-imports)
 
-Scheduling note: scheduled messages use the NATS scheduler headers (ADR-51) and accept `@at`, `@every`, 6-field cron, and the predefined aliases (`@daily`, `@hourly`, ...). Build expressions with `IDCT\NATS\JetStream\Schedule::at(...)`, `Schedule::atTimestamp(...)`, `Schedule::every(...)`, `Schedule::cron(...)`, or `Schedule::predefined(...)`. The target stream must be created with `allow_msg_schedules` (NATS 2.12+). NATS 2.12 runs only one-off `@at` schedules (with an optional TTL); `@every`, cron, the aliases and the `source`, `timeZone` and `rollup` arguments of `publishScheduled()` need NATS 2.14+, and on an older server `publishScheduled()` throws an `UnsupportedFeatureException` before anything is published (see [NATS Server Version Requirements](#nats-server-version-requirements)).
+Scheduling note: scheduled messages use the NATS scheduler headers (ADR-51) and accept `@at`, `@every`, 6-field cron, and the predefined aliases (`@daily`, `@hourly`, ...). Build expressions with `IDCT\NATS\JetStream\Schedule::at(...)`, `Schedule::atTimestamp(...)`, `Schedule::every(...)`, `Schedule::cron(...)`, or `Schedule::predefined(...)`. The target stream must be created with `allow_msg_schedules` (NATS 2.12+). NATS 2.12 runs only one-off `@at` schedules (with an optional TTL); `@every`, cron, the aliases and the `source`, `timeZone` and `rollup` arguments of `publishScheduled()` need NATS 2.14+ on the servers that hold the stream. `publishScheduled()` sends every schedule whatever version the connected server reports, and the server that stores it decides (see [NATS Server Version Requirements](#nats-server-version-requirements)).
 
 ## NATS Server Version Requirements
 
 Core NATS (publish/subscribe, request/reply, headers, services) works against any server. JetStream
 consumer management requires NATS 2.9+: all consumer helpers use the named `CONSUMER.CREATE` API
 introduced in 2.9, with no fallback to the legacy `DURABLE.CREATE` form. Some features depend on
-even newer NATS server versions; the table below lists the minimum version per feature. The client
-reads the version the server advertises in its INFO handshake (no extra request), and detection
-depends on the feature:
+even newer NATS server versions; the table below lists the minimum version per feature, as guidance.
+
+The client does not decide what a request may do from the server version ([ADR-44](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-44.md),
+revision 4). The `version` in the INFO handshake is the release of the server the client is
+connected to, while a JetStream request is answered by the meta leader or by the server that hosts
+the stream, which may run another release: in a cluster during a rolling upgrade, or behind a
+leafnode. So no call is refused, changed or sent elsewhere because of that version: every request
+goes out, and the server's answer decides. (Up to 2.36.7 the client refused some calls before sending
+them when INFO reported an older version; the CHANGELOG lists what an older server answers now.) How
+a server without a feature shows up depends on the feature:
 
 - **Version-gated stream/consumer config fields** (the `Server config` column below, for example
   creating a stream with `allow_msg_ttl` or `allow_msg_counter`): a server older than the field does
   not reject it by default. nats-server rejects unknown fields only in strict mode, which 2.10 does
   not have, 2.11 has only with `jetstream { strict: true }`, and 2.12 turns on by default. A default
   2.10 or 2.11 server drops the field and creates the stream without the feature, so the data path
-  then misbehaves silently (a `publish(..., ttl:)` message that never expires, a counter subject full
-  of plain messages, a schedule that never fires). The stream calls (`createStream()`, `addStream()`,
-  `updateStream()`, `createOrUpdateStream()`) and the consumer create calls therefore check twice,
-  for every such field set to anything but its default (`false`, `0`, `'none'`, `[]` and a missing
-  field ask for nothing; a negative `subject_delete_marker_ttl` is invalid, not off, and does ask):
-  - when the advertised version parses as older than the field's minimum, the call throws an
-    `IDCT\NATS\Exception\UnsupportedFeatureException` (a subclass of `JetStreamException`) before
-    anything is sent (`... nothing was sent ...`). The version is the one of the connection when the
-    call is made: a call made while the client fails over is checked against the server being
-    replaced, so a failover to a newer server can refuse it (make it again once connected), and a
-    failover to an older server is caught by the reply check below;
-  - when the server's reply does not confirm a requested field (a version the client cannot parse,
-    such as a proxy or a custom build, or a mixed-version cluster where an older server answers the
-    JetStream API), the call throws an `UnsupportedFeatureException` naming the field. The request
-    was sent by then, and the message says only what the reply shows. A returned config without the
-    field means the stream or consumer exists without it (`... stream "X" exists without it ...`).
-    That does not make it new: a create returns an existing stream or consumer whose config matches
-    the request, and the dropped field can make it match, so it may hold messages from before the
-    call. A reply without a config confirms nothing (`... the state of stream "X" is unknown ...`).
-    Either way, inspect it (`getStream()`, `getConsumer()`) before you change or delete it, and do
-    not delete it as a rollback.
+  would then misbehave silently (a `publish(..., ttl:)` message that never expires, a counter subject
+  full of plain messages, a schedule that never fires). The stream calls (`createStream()`,
+  `addStream()`, `updateStream()`, `createOrUpdateStream()`) and the consumer create calls therefore
+  check the server's reply, for every such field set to anything but its default (`false`, `0`,
+  `'none'`, `[]` and a missing field ask for nothing; a negative `subject_delete_marker_ttl` is
+  invalid, not off, and does ask). When the reply does not confirm a requested field, the call throws
+  an `IDCT\NATS\Exception\UnsupportedFeatureException` (a subclass of `JetStreamException`) naming the
+  field. The request was sent by then, and the message says only what the reply shows. A returned
+  config without the field means the stream or consumer exists without it (`... stream "X" exists
+  without it ...`). That does not make it new: a create returns an existing stream or consumer whose
+  config matches the request, and the dropped field can make it match, so it may hold messages from
+  before the call. A reply without a config confirms nothing (`... the state of stream "X" is unknown
+  ...`). Either way, inspect it (`getStream()`, `getConsumer()`) before you change or delete it, and do
+  not delete it as a rollback.
 
-  A strict server's own `unknown field "X"` rejection is mapped to the same exception. Each carries
-  the feature name, the required version, and the version the server reported.
-- **Atomic batch publish**: when the server's advertised version parses as older than 2.12,
-  `commit()` fails fast before anything reaches the wire (`... nothing was published`). When the
-  version cannot be parsed (a proxy, a custom build, or a mixed-version cluster), the old server
-  acknowledges the batch start as a plain publish; `commit()` detects that reply shape and throws
-  an `UnsupportedFeatureException` (`... treated the batch as plain publishes`) instead of silently
-  storing the batch message-by-message.
-- **Recurring schedules and the newer scheduler headers**: when the server's advertised version
-  parses as older than 2.14, `publishScheduled()` with an `@every`, cron or alias schedule, or with
-  `source` or `rollup`, fails fast before anything reaches the wire (`... nothing was published`), with
-  the feature `schedule_every`, `schedule_cron`, `schedule_source` or `schedule_rollup`. A 2.12 server
-  would answer the recurring schedules with an opaque 400 (`message schedules pattern is invalid`) and
-  store an `@at` schedule without its source or rollup. (A `timeZone` is only accepted with a cron
-  schedule, so the cron check covers it.) When the version cannot be parsed, the call is published as
-  is and the server decides. The version checked is the one of the server that takes the frame: a
-  call made while the client reconnects waits for the new connection and is checked against its
-  server's INFO, and the retry after a failed write is checked again.
-- **Consumer reset**: a server before 2.14 does not answer `$JS.API.CONSUMER.RESET` at all, so when
-  the advertised version parses as older than 2.14, `resetConsumer()` fails fast with the feature
-  `consumer_reset` before anything is sent (`... nothing was sent`) instead of waiting out the
-  request timeout. When the version cannot be parsed, the request is sent and an older server lets it
-  time out (a `TimeoutException`).
-- **Other data-path calls** (for example `publish(..., ttl:)` or `directGetBatch()`) against a server
-  or stream without the feature surface a plain `JetStreamException` built from the server's error
-  response - or the server may silently ignore an unknown header - so consult the table before
-  relying on them against older servers.
+  A strict server's own `unknown field "X"` rejection is mapped to the same exception (nothing was set
+  up then). Each carries the feature name, the required version, and the version the connected server
+  reported in INFO, for information only: it may not be the server that answered.
+- **Atomic batch publish**: a server without atomic batches (before 2.12) acknowledges the batch start
+  as a plain publish; `commit()` detects that reply shape and throws an `UnsupportedFeatureException`
+  (`... treated the batch as plain publishes ...`) instead of storing the rest of the batch
+  message-by-message. The start message is stored by then.
+- **Recurring schedules and the newer scheduler headers**: a 2.12 server answers an `@every`, cron or
+  alias schedule with its own 400 (`message schedules pattern is invalid`, err_code 10189), raised as
+  a `JetStreamException`, and stores an `@at` schedule while ignoring `source` and `rollup` without an
+  error: use those two only once the servers that hold the stream run 2.14+. (A `timeZone` is only
+  accepted with a cron schedule.)
+- **Batched Direct Get** (`directGetBatch()`, `directGetLastForSubjects()`): a server without it
+  (before 2.11) answers a `multi_last` request with `408 Empty Request`, and any other batch request
+  with a single message without the `Nats-Num-Pending` header (ADR-31). Either fails the call at once
+  with an `UnsupportedFeatureException` for the feature `direct_get_batch`. KV `getAll()` and Object
+  Store `list()` always try the batched request first, and fall back to one Direct Get per key or
+  object on that exception, as they do on a stream without `allow_direct`.
+- **Consumer reset** (`resetConsumer()`): a server before 2.14 does not answer
+  `$JS.API.CONSUMER.RESET` at all. The request is sent whatever version INFO reports, so on such a
+  server the call waits out the request timeout and fails with a `TimeoutException`, as it does on 2.14
+  for a consumer that does not exist. (2.33.0 to 2.36.7 refused the reset before sending when INFO
+  reported a version before 2.14.)
+- **Other data-path calls** (for example `publish(..., ttl:)`) against a server or stream without the
+  feature surface a plain `JetStreamException` built from the server's error response - or the server
+  may silently ignore an unknown header - so consult the table before relying on them against older
+  servers.
+- **Checking a level**: where an ADR asks a client to check that the servers support a feature
+  (ADR-8 and ADR-48 for limit markers), the check uses the JetStream API level that `$JS.API.INFO`
+  reports, which the meta leader answers: `$js->accountInfo()->await()->apiLevel` (`null` before
+  2.11; for example 1 on 2.11.17, 3 on 2.12.15 and 4 on 2.14.10).
 
 | Feature | API | Min NATS | Server config / header |
 | --- | --- | --- | --- |
@@ -205,6 +213,8 @@ depends on the feature:
 | Scheduled publishing, one-off `@at` | `publishScheduled()` (with `scheduleTtl`), `Schedule::at/atTimestamp` | 2.12 | `allow_msg_schedules`, `Nats-Schedule`, `Nats-Schedule-Target`, `Nats-Schedule-TTL` |
 | Scheduled publishing, recurring (`@every`/cron/aliases), `timeZone`, `source`, `rollup` | `publishScheduled()`, `Schedule::every/cron/predefined` | 2.14 | `allow_msg_schedules`, `Nats-Schedule-Time-Zone`, `Nats-Schedule-Source`, `Nats-Schedule-Rollup` |
 | Atomic batch publish | `batch()` -> `BatchPublisher` | 2.12 | `allow_atomic`, `Nats-Batch-*` |
+| Fast-ingest batch publish | `fastPublisher()` -> `FastPublisher` | 2.14 | `allow_batched`, reply subject `<inbox>.<flow>.<gap>.<seq>.<op>.$FI` |
+| Object Store fast-ingest uploads | `putFast()`, `putStreamFast()`, `enableFastIngest()`, `ObjectStoreConfig::$allowBatched` | 2.14 | `allow_batched` on the bucket's stream; see [Object Store Fast-ingest Uploads](#object-store-fast-ingest-uploads) |
 | Consumer delivery state reset (ADR-60) | `resetConsumer()` | 2.14 | `$JS.API.CONSUMER.RESET` |
 | Durable stream sourcing/mirroring through a named consumer (ADR-60) | `AckPolicy::FlowControl`, `StreamSource::consumer()` | 2.14 | `ack_policy: flow_control`, `consumer` of a source or mirror; sent as is, see [Durable sourcing](#durable-sourcing-nats-214) |
 | Distributed counter CRDT | `incrementCounter()`, `counterValue()` | 2.12 | `allow_msg_counter`, `Nats-Incr` |
@@ -214,21 +224,23 @@ depends on the feature:
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 
 try {
-    $js->batch()->add('orders.created', $payload)->commit()->await();
+    $js->batch()->add('orders.created', $payload)->add('orders.created', $payload2)->commit()->await();
 } catch (UnsupportedFeatureException $e) {
-    // e.g. "Atomic batch publish requires NATS server 2.12+ (connected server 2.10.5; nothing was published)"
-    echo "{$e->feature} needs NATS {$e->requiredVersion}; server is {$e->serverVersion}\n";
+    // e.g. "Atomic batch publish requires NATS server 2.12+, and the server treated the batch as plain
+    // publishes (connected server reports 2.11.17)"
+    echo "{$e->feature} needs NATS {$e->requiredVersion}; connected server reports {$e->serverVersion}\n";
 }
 
 try {
     $js->createStream('EVENTS', ['events.>'], ['allow_msg_ttl' => true])->await();
 } catch (UnsupportedFeatureException $e) {
-    // e.g. 'The "allow_msg_ttl" feature requires NATS server 2.11+, but the connected server reports 2.10.29
-    // (nothing was sent: an older server ignores the field and would set up the stream without it)'
+    // e.g. 'The "allow_msg_ttl" feature requires NATS server 2.11+, and the server (connected server reports
+    // 2.10.29) ignored the field: stream "EVENTS" exists without it (it may have existed before this request:
+    // inspect it before changing or deleting it)'
 }
 ```
 
-You can also query the requirement programmatically: `IDCT\NATS\JetStream\FeatureSupport::requiredVersion('allow_atomic')` returns `"2.12"`, and `requiredVersion('schedule_every')` returns `"2.14"` (likewise `schedule_cron`, `schedule_source`, `schedule_time_zone` and `schedule_rollup`). `FeatureSupport::serverIsOlderThan($client->serverInfo()?->version, '2.14')` tells whether the connected server advertises an older version (an unparseable version is never older). `FeatureSupport::requestedFields($config)` lists the version-gated fields a stream or consumer config asks for (config fields only: the `schedule_*` scheduler features are never among them).
+You can also query the requirement programmatically: `IDCT\NATS\JetStream\FeatureSupport::requiredVersion('allow_atomic')` returns `"2.12"`, and `requiredVersion('schedule_every')` returns `"2.14"` (likewise `schedule_cron`, `schedule_source`, `schedule_time_zone` and `schedule_rollup`), and the API features answer too: `requiredVersion('direct_get_batch')` is `"2.11"` (the version its `UnsupportedFeatureException` names) and `requiredVersion('consumer_reset')` is `"2.14"`. `FeatureSupport::requestedFields($config)` lists the version-gated fields a stream or consumer config asks for (config fields only: the `schedule_*` scheduler features and the API features are never among them). `FeatureSupport::serverIsOlderThan()` and `JetStreamContext::supportsBatchedDirectGet()` compare the connected server's INFO version and are deprecated by ADR-44: the library no longer calls them, and they will be removed in the next major release. To check what the servers support, read `accountInfo()->apiLevel` (above).
 
 ## PHP Support Policy
 
@@ -399,7 +411,9 @@ $client->disconnect()->await();
 
 A reconnect whose replay of the inbox is rejected is handled the same way, and an inbox the server has taken stays in place when another subscription is rejected. Another subscription's `-ERR` that arrives while the inbox's SUB is still on its way, or before its PONG, drops an inbox the server takes after all; the next request's write unsubscribes it, so the slot is not lost. A `drain()` keeps the inbox subscribed while it delivers, for the requests your handlers make then, and unsubscribes it once its delivery phase is over (#213, see [Graceful Drain](#graceful-drain)): a request whose set-up the drain overtakes, while the inbox's SUB is on its way or while the request waits for the server to take it, is sent once its set-up is over and gets its reply, and one whose set-up is still under way when that phase ends fails with `Connection is not open`, without being sent.
 
-A request whose publish the server refuses for lack of permission fails at once too. The server answers a PUB to a subject the connection's user may not publish to with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open; no responder gets the request. Every request in flight to that subject then fails with a `PermissionViolationException` whose `getSubject()` names it, as soon as the `-ERR` is read, whichever fiber's read meets it, and the error listener still hears of the `-ERR`; a `requestMany()` that has collected no reply throws it too, where it returned an empty list. Before, such a request waited out its timeout and failed with a `TimeoutException`: a JetStream call made by a user who may not use that API, such as `getConsumer()` without the right to publish to `$JS.API.CONSUMER.INFO.>`, took the whole `requestTimeoutMs`, and a refused JetStream `publish()` looked like one whose acknowledgement was late and might still be stored, where it was never stored. The exception is not a `ConnectionException`: the connection stays open and requests to other subjects go on. Permissions belong to the user, so a request to the same subject is refused again until they change. A pull is refused the same way (#260): `fetchBatch()` and `fetchNext()`, which publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with an inbox of their own, fail with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, whichever fiber's read meets it, instead of ending at their expiry plus a second with the `JetStreamException` (408) of an empty pull. A pull that has received a message is not refused: the message is proof its own publish got through, and the fetch publishes no more once it holds one, so an `-ERR` for its subject, before or after that message, answered another publish, another fetch of the same consumer or a plain publish, and the pull goes on to its usual end (its batch, its expiry, a terminal status, a lost connection) rather than stopping early; the error listener still hears the `-ERR`. A pull that has received no message (a heartbeat does not count) is still refused, whichever publish the `-ERR` answers. The exception is not a `JetStreamException`, so code that reads a 408 as "nothing to fetch" does not take the refusal for one. The pull consumer and `directGetBatch()` are not covered yet: a refused pull of theirs still ends at its expiry. The `-ERR` names the subject and not the publish, so one left unread from an earlier refused publish refuses a later request, or a pull that has received no message, to the same subject too. The subject is matched as the `-ERR` gives it, so one the client cannot match to the subject it published to still waits (#259): a request then fails with a `TimeoutException` at its timeout, and a pull ends as one nothing answers: at its expiry as an empty one (408) by default, or, with an `idle_heartbeat`, with the missed-heartbeat `JetStreamException` (code 0) once two heartbeat intervals pass with nothing, before its expiry. That is so for a subject the account maps to another one, since the server names the mapped subject, and for one with a character Go writes as a `\u` escape, such as a no-break space in a consumer's name.
+The inbox is `<inboxPrefix>.<inbox>.*`, where `<inboxPrefix>` is `NatsOptions::inboxPrefix` (default `_INBOX`), and every inbox JetStream subscribes to starts with the same prefix (#283): `<inboxPrefix>.JS.FETCH.<id>` for `fetchBatch()` and `fetchNext()`, `<inboxPrefix>.JS.PULL.<id>.*` for `pullConsumer()->handle()`, `<inboxPrefix>.JS.DGET.<id>` for `directGetBatch()` and `directGetLastForSubjects()`, `<inboxPrefix>.JS.PUSH.<id>` for a push subscription without a `deliverSubject`, `<inboxPrefix>.JS.ORD.<id>` for an ordered consumer and the `watch()` of KeyValue and Object Store, `<inboxPrefix>.KV.KEYS.<id>` for `keys()` and `<inboxPrefix>.KV.HIST.<id>` for `history()`. The fast-ingest publisher's control inbox, `<inboxPrefix>.<batch id>.>` ([Fast-ingest Batch Publish](#fast-ingest-batch-publish)), followed the prefix already. A user who may subscribe only under its own prefix therefore needs subscribe permission on `<inboxPrefix>.>`: `permissions: { subscribe: { allow: ["acc.>"] } }` for a client with `inboxPrefix: 'acc'`. `<inboxPrefix>.*.*` is not enough: it covers the request inbox, three tokens, but not the JetStream inboxes, which have four (`acc.JS.FETCH.<id>`) or five (`acc.JS.PULL.<id>.*`), and the server refuses their subscriptions (measured for #283 on nats-server 2.12.15 and 2.15.3). Under such a grant `request()` works, `fetchBatch()`, `directGetBatch()` and `pullConsumer()->handle()` throw at once, naming the subject, `keys()` and `history()` throw once their progress timeout is over, and a `watch()` or a push subscription receives nothing, the violation reaching the error listener only. _Verified by: [JetStreamInboxPrefixTest](tests/Unit/JetStreamInboxPrefixTest.php), [InboxPrefixIntegrationTest](tests/Integration/InboxPrefixIntegrationTest.php) (the user `prefixed-user` of `build/nats/userpass.conf`, who may subscribe under `acc.>` only)._
+
+A request whose publish the server refuses for lack of permission fails at once too. The server answers a PUB to a subject the connection's user may not publish to with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open; no responder gets the request. Every request in flight to that subject then fails with a `PermissionViolationException` whose `getSubject()` names it, as soon as the `-ERR` is read, whichever fiber's read meets it, and the error listener still hears of the `-ERR`; a `requestMany()` that has collected no reply throws it too, where it returned an empty list. One that has already collected a reply is not refused by a later `-ERR` for its subject: the reply is proof its own publish got through, so the `-ERR` answered another, and the collection goes on to its usual end (`maxResponses`, the stall interval, the total timeout, a 503, or a close) rather than stopping early; the error listener still hears the `-ERR`. A `requestMany()` that has collected nothing yet is still refused by it, as above. Before, such a request waited out its timeout and failed with a `TimeoutException`: a JetStream call made by a user who may not use that API, such as `getConsumer()` without the right to publish to `$JS.API.CONSUMER.INFO.>`, took the whole `requestTimeoutMs`, and a refused JetStream `publish()` looked like one whose acknowledgement was late and might still be stored, where it was never stored. The exception is not a `ConnectionException`: the connection stays open and requests to other subjects go on. Permissions belong to the user, so a request to the same subject is refused again until they change. A pull is refused the same way (#260): `fetchBatch()` and `fetchNext()`, which publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with an inbox of their own, fail with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, whichever fiber's read meets it, instead of ending at their expiry plus a second with the `JetStreamException` (408) of an empty pull. A pull that has received a message is not refused: the message is proof its own publish got through, and the fetch publishes no more once it holds one, so an `-ERR` for its subject, before or after that message, answered another publish, another fetch of the same consumer or a plain publish, and the pull goes on to its usual end (its batch, its expiry, a terminal status, a lost connection) rather than stopping early; the error listener still hears the `-ERR`. A pull that has received no message (a heartbeat does not count) is still refused, whichever publish the `-ERR` answers. The exception is not a `JetStreamException`, so code that reads a 408 as "nothing to fetch" does not take the refusal for one. The pull consumer is refused too (#260): once the `-ERR` refusing its pull subject is read, whichever fiber's read meets it, the run hands its handler what its pulls hold, writes no further pull, does not call `onError`, and `handle()` throws a `PermissionViolationException` naming the subject, in a finite run and an infinite one alike. A finite run used to end at its pull's expiry as if the stream were empty, `handle()` returning 0, and an infinite one, a worker's loop, pulled for ever with nothing delivered, sending a refused pull per depth slot every expiry plus a second, only the error listener hearing of each `-ERR`. Unlike a fetch, a run is refused also when its pulls have received messages, since its next pull goes to the same subject from the same connection. `directGetBatch()`, which publishes to `$JS.API.DIRECT.GET.<stream>` with an inbox of its own, fails with a `PermissionViolationException` naming that subject as soon as the `-ERR` is read, instead of stalling out its expiry plus a second and failing with the stall `JetStreamException`; so do `KeyValueBucket::getAll()` and `ObjectStoreBucket::list()`, which read through it on every server since 2.37.0 (#272) and took 6 s, as their `get()` and `info()` have failed at once since 2.30.0. Neither falls back to one Direct Get per key or object then: their fallbacks take the `UnsupportedFeatureException` of a server without batched Direct Get and the 503 of a stream without Direct Get, and the refusal is neither. A Direct Get batch that has received a reply is not refused, as a pull that has received a message is not. For a subject the account maps to another one (below), the run goes on pulling and the batch stalls, as before. The `-ERR` names the subject and not the publish, so one left unread from an earlier refused publish refuses a later request, a pull that has received no message, a pull consumer run, or a Direct Get batch that has received no reply, to the same subject too. The subject is matched as the `-ERR` gives it, so one the client cannot match to the subject it published to still waits (#259): a request then fails with a `TimeoutException` at its timeout, and a pull ends as one nothing answers: at its expiry as an empty one (408) by default, or, with an `idle_heartbeat`, with the missed-heartbeat `JetStreamException` (code 0) once two heartbeat intervals pass with nothing, before its expiry. That is so for a subject the account maps to another one: the server checks the permission on the mapped subject and names that one.
 
 The request that subscribes the inbox does so within its own budget - its timeout and its caller's cancellation - like the rest of the request: a SUB held up by backpressure on the socket, or the reconnect its failed write starts, no longer keeps it waiting past either (#194, #213). Requests that join its set-up wait within their own budgets too, and when the request that writes the SUB stops waiting for it, its SUB, if already out, is followed by an UNSUB, and a request that joined it subscribes the inbox itself rather than fail with the other request's timeout; a rejection or a closed connection still fails them all. _Verified by: [MuxInboxRejectionTest](tests/Unit/MuxInboxRejectionTest.php), [MuxReleaseAcrossReconnectTest](tests/Unit/MuxReleaseAcrossReconnectTest.php), [MuxInboxSetUpBudgetTest](tests/Unit/MuxInboxSetUpBudgetTest.php), [MuxInboxDropWakeupTest](tests/Unit/MuxInboxDropWakeupTest.php), [NatsConnectionTest::testRequestSurfacesMuxInboxPermissionRejection](tests/Unit/NatsConnectionTest.php)._
 
@@ -613,6 +627,38 @@ echo $consumer->name . PHP_EOL;
 $client->disconnect()->await();
 ```
 
+To read back what a stream or a consumer holds, `StreamInfo` and `ConsumerInfo` have readers that compute a typed answer from `raw` at each call, so an object built by hand with `raw` only answers as one hydrated from the server's reply. `StreamInfo` has `retention()` (`Limits` when the field is missing, the server's default; null for a policy this client does not know), `replicas()` (1 when missing), `clusterName()` (null on a single server, which reports no cluster name) and `messages()`. `ConsumerInfo` has `maxDeliver()` (null for no limit, which the server reports as -1), `filterSubjects()` (`filter_subject` and `filter_subjects` in one list, empty for a consumer without a filter), `ackPolicy()`, `deliverPolicy()`, `replayPolicy()`, `description()`, `numPending()` and `numAckPending()`. A missing field, or one of another type, gives the reader's default (null, an empty list, 0 or 1). `IDCT\NATS\Core\Subject::matches($filter, $subject)` tells whether a filter takes a subject, or every subject another filter takes (`foo.>` takes `foo.*`), by the rules of nats-server's `isSubsetMatchTokenized()` at v2.14.10 (`server/sublist.go`): `*` takes one token, `>` one token or more, a wildcard inside a longer token (`foo.*bar`) is a literal, and an empty token gives false, except one that a `>` of the filter takes (the server does not look at those: `foo.>` takes `foo.`). It validates nothing and never throws.
+
+_Verified by: [ConsumerInfoTest](tests/Unit/ConsumerInfoTest.php), [StreamInfoTest](tests/Unit/StreamInfoTest.php), [SubjectTest](tests/Unit/SubjectTest.php) (the 18 rows of nats-server's `TestIsSubsetMatch` and more); [ModelReadersIntegrationTest::testTheReadersAnswerWhatTheServerReports](tests/Integration/ModelReadersIntegrationTest.php)._
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Core\Subject;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+$js = $client->jetStream();
+$stream = $js->getStream('ORDERS')->await();
+echo $stream->retention()?->value . ', ' . $stream->replicas() . ' replica(s), ' . $stream->messages() . ' message(s)' . PHP_EOL;
+
+$consumer = $js->getConsumer('ORDERS', 'PROC')->await();
+echo 'max deliveries: ' . ($consumer->maxDeliver() ?? 'no limit') . PHP_EOL;
+foreach ($consumer->filterSubjects() as $filter) {
+	if (Subject::matches($filter, 'orders.created')) {
+		echo "PROC takes orders.created through {$filter}" . PHP_EOL;
+	}
+}
+echo $consumer->numPending() . ' pending, ' . $consumer->numAckPending() . ' waiting for an ack' . PHP_EOL;
+
+$client->disconnect()->await();
+```
+
 ### JetStream Pull Consumer (Fetch + ACK)
 
 > 📄 **Runnable example:** [`examples/pull-consumer-fetch-ack.php`](examples/pull-consumer-fetch-ack.php)
@@ -670,6 +716,50 @@ $js->ackSync($message, 250)->await();
 
 $client->disconnect()->await();
 ```
+
+### JetStream Message Metadata
+
+_Verified by: [JsMessageMetadataTest](tests/Unit/JsMessageMetadataTest.php); [ClientParityIntegrationTest](tests/Integration/ClientParityIntegrationTest.php) (`testMessageMetadataAndStreamSequenceOfReadTheV2AckSubject`, `testAckSyncAndMessageMetadataOnPulledMessage`)._
+
+A message delivered by a JetStream consumer (pull or push) carries its delivery metadata in its `$JS.ACK` reply subject. `messageMetadata()` parses it into a `JsMessageMetadata` and throws `JetStreamException` for a message that was not a JetStream delivery (no parseable `$JS.ACK` reply subject). `streamSequenceOf()` returns only the stream sequence, or null for such a message.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+$js = $client->jetStream();
+$message = $js->fetchNext('ORDERS', 'PULL', 3000)->await();
+
+$meta = $js->messageMetadata($message);
+echo $meta->stream . '/' . $meta->consumer . ' #' . $meta->streamSequence . PHP_EOL;
+if ($meta->numDelivered > 1) {
+    echo 'Redelivery ' . $meta->numDelivered . ', stored at ' . $meta->timestamp()->format(DATE_RFC3339_EXTENDED) . PHP_EOL;
+}
+
+$sequence = $js->streamSequenceOf($message); // the same as $meta->streamSequence
+
+$js->ack($message)->await();
+$client->disconnect()->await();
+```
+
+The fields of `JsMessageMetadata`:
+
+- `stream`, `consumer`: the stream the message was stored in and the consumer that delivered it.
+- `numDelivered`: the delivery count, 1 on the first delivery and more after a redelivery.
+- `streamSequence`: the message's sequence in the stream (a Key/Value revision, for a bucket's stream).
+- `consumerSequence`: this delivery's sequence in the consumer.
+- `numPending`: how many messages the consumer still has to deliver after this one.
+- `timestampNanos`: the server's store time in nanoseconds since the Unix epoch; `timestamp()` returns it as a UTC `DateTimeImmutable`.
+- `domain`: the JetStream domain, or null.
+
+`domain` is null for a server without a JetStream domain (its reply subject carries `_`), and for every delivery in the v1 form, whatever the server's domain. The v1 form (`$JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<ts>.<pending>`) has no domain token. Every server before 2.14 sends it, and so do 2.14 and 2.15 unless the `js_ack_fc_v2` feature flag is on (`feature_flags { js_ack_fc_v2: true }`); per [ADR-53](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-53.md), servers send the v2 form (`$JS.ACK.<domain>.<account hash>.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<ts>.<pending>`) by default from 2.16. The client reads both forms, and ignores tokens a server appends to the v2 form.
 
 ### JetStream Pull Consumer (NAK, Delayed NAK, TERM, In-Progress)
 
@@ -913,7 +1003,7 @@ _Verified by: [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`test
 
 Distributed counters are an atomic, conflict-free (CRDT) increment subject backed by a JetStream stream. `incrementCounter()` applies a signed delta and returns the new total; `counterValue()` reads the current total via Direct Get (returning `"0"` when nothing is stored yet).
 
-Requires NATS server 2.12+, and the backing stream must be created with `allow_msg_counter: true` (and `allow_direct: true`, since `counterValue()` reads via Direct Get). On a pre-2.12 server, `createStream()` with the counter flag fails fast with an `UnsupportedFeatureException`: before the request when the server advertises its version, otherwise when the returned config shows the server dropped the flag (a default 2.10 or 2.11 server ignores the unknown field instead of rejecting it). A stream created without the flag causes the increment request to be rejected, surfaced as a `JetStreamException`.
+Requires NATS server 2.12+, and the backing stream must be created with `allow_msg_counter: true` (and `allow_direct: true`, since `counterValue()` reads via Direct Get). On a pre-2.12 server, `createStream()` with the counter flag is sent and then fails with an `UnsupportedFeatureException`: a default 2.10 or 2.11 server ignores the unknown field instead of rejecting it, so the reply check finds the flag missing from the returned config (the stream exists then, without it), and a strict 2.11 server's own `unknown field` rejection is mapped to the same exception. A stream created without the flag causes the increment request to be rejected, surfaced as a `JetStreamException`.
 
 The delta is passed as an integer **string** (e.g. `"+5"`, `"-3"`, `"10"`); a malformed delta is rejected before dispatch. Counter totals are likewise returned as **strings** so values beyond `PHP_INT_MAX` are preserved exactly rather than truncated to a float.
 
@@ -1012,6 +1102,10 @@ $kv->deleteBucket()->await();
 $client->disconnect()->await();
 ```
 
+`get()` returns `null` for a key with no record. A bucket whose stream does not exist, never created or deleted since the handle was made, is not a missing key: `get()`, `getRevision()`, `getAll()`, `keys()`, `history()`, `watch()`, `getStatus()` and `bind()` fail with a `JetStreamException` with code 404 and err_code 10059 (`ApiErrCode::STREAM_NOT_FOUND`, "stream not found"). `keyValue()` asks the server nothing, so a mistyped bucket name fails at its first read; `bind()` checks the bucket without reading a key.
+
+_Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testGetFallbackFailsWhenTheBucketDoesNotExist`, `testGetRevisionFailsWhenTheBucketDoesNotExist`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueReadsOfABucketThatDoesNotExistFail`)._
+
 #### Mirrored and sourced KV buckets
 
 A bucket can be created with `sources` (copy entries in from other buckets, re-subjected into this
@@ -1097,6 +1191,14 @@ $store->delete('logo.txt')->await();
 $store->deleteBucket()->await();
 $client->disconnect()->await();
 ```
+
+`info()` and `get()` return `null` for an object with no record, and `get()` also for a deleted one. A store whose stream does not exist, never created or deleted since the handle was made, fails `info()`, `get()`, `getToCallback()`, `list()`, `watch()`, `getStatus()`, `updateMeta()` and `addLink()` with a `JetStreamException` with code 404 and err_code 10059 (`ApiErrCode::STREAM_NOT_FOUND`, "stream not found").
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testInfoFallbackFailsWhenTheStoreDoesNotExist`, `testGetFailsWhenTheStoreDoesNotExist`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreReadsOfAStoreThatDoesNotExistFail`)._
+
+A `TimeoutException` or a `ConnectionException` from `put()` or `putStream()` means that the outcome is unknown: the server may have stored the object's meta record, or not. `info()` says which revision the name holds, and chunks that no meta names may be left behind, the new upload's when the meta was not stored, the previous revision's when it was. The upload purges its own chunks only when the meta certainly was not stored: the server refused it (an error answer, a no-responders 503, a permission refusal) or it could not be encoded. Up to 2.40.0 a timeout or a lost connection purged them too, and a meta the server had stored then named chunks that no longer existed, so `get()` of the name failed (#325). Overwrites and `delete()` purge the previous revision's chunks as a best effort: a purge or a lookup of the previous revision that fails, times out or loses its connection no longer fails a write that was stored, and the lookup has its answer before the new meta is written, so `delete()` and an overwrite with an empty object purge those chunks too (they used to read the new record and leave them).
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testAnUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testAnUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks`, `testAPutWhosePurgeOfThePreviousRevisionGetsNoAnswerReturnsTheObject`, `testAPutWhoseLookupGetsNoAnswerReturnsTheObjectAndPurgesNothing`, `testThePreviousRevisionIsReadBeforeTheNewMetaIsWritten`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreDeleteAndEmptyOverwritePurgeThePreviousChunks`)._
 
 Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID).
 
@@ -1242,6 +1344,151 @@ fclose($handle);
 echo $info->size . ' bytes in ' . $info->chunks . ' chunks' . PHP_EOL;
 
 $store->deleteBucket()->await();
+$client->disconnect()->await();
+```
+
+#### Upload window
+
+`put()` and `putStream()` publish an object's chunks in windows: up to the bucket handle's upload window of chunks
+are published, then all their acknowledgements are awaited before the next ones are published. The window is 16
+chunks by default (`ObjectStoreBucket::DEFAULT_UPLOAD_WINDOW`). Set it per handle, from 1 to 64
+(`ObjectStoreBucket::MAX_UPLOAD_WINDOW`), with the second argument of `objectStore()`, for example
+`objectStore('assets', 64)`, or with the `uploadWindow` argument of the `ObjectStoreBucket` constructor. Any other
+value is refused with a `JetStreamException` before anything is sent. A handle is cheap, so a caller who wants a
+deep window for one large upload can take a second handle for it.
+
+A deeper window pays when the round trip to the server is long: with 16 chunks in flight, the wait for each window's
+acknowledgements, not the server, sets the speed. Servers before 2.14 cannot take a [fast-ingest
+upload](#object-store-fast-ingest-uploads), so there it is the only way to speed an upload up. On loopback the gain is
+small (see the table).
+
+The cost is memory: each chunk in flight takes about 4.5 times the chunk size of PHP memory, about 0.56 MiB with the
+default 128 KiB chunk. For `put()` this comes on top of the object itself, which `put()` holds whole.
+
+| | window 16 (default) | window 64 |
+| --- | --- | --- |
+| `putStream()` 64 MiB, loopback | 0.194 s | 0.161 s |
+| `putStream()` 64 MiB, +2 ms round trip | 0.279 s | 0.171 s |
+| `putStream()` 64 MiB, +20 ms round trip | 0.950 s | 0.348 s |
+| `putStream()` 8 MiB, +20 ms round trip | 0.141 s | 0.072 s |
+| `put()` 64 MiB, +20 ms round trip | 0.945 s | 0.361 s |
+| `put()` 8 MiB, +20 ms round trip | 0.134 s | 0.066 s |
+| PHP memory peak above the upload's start | +9.0 MiB (`put()` and `putStream()`) | +36.1 MiB (`put()`), +36.2 MiB (`putStream()`) |
+| whole process peak, `put()` of a 64 MiB object | 78.2 MiB | 105.3 MiB |
+
+Measured on one machine over loopback, with a delay proxy for the longer round trips, against nats-server 2.14.10 on
+PHP 8.5 with 128 KiB chunks; the timings are medians of 3 runs. Every 64 MiB upload completed under the default
+`memory_limit` of 128M, at windows 16, 32, 48 and 64. Not measured: a real network, TLS, a replicated stream, CPU.
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testASetUploadWindowStopsPublishingChunksWhenItsFlushFails`, `testObjectStoreHandsItsUploadWindowToTheHandle`, `testTheConstructorRefusesAnUploadWindowOutOfRange`, `testObjectStoreRefusesAnUploadWindowOutOfRange`, `testAnUploadWindowAtEitherEndOfTheRangeIsAccepted`, `testTheOrderCheckSpansWindowsAtWindowOne`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreUploadsAtTheMaximumWindowRoundTrip`)._
+
+### Object Store Fast-ingest Uploads
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (against a scripted server: `testAFastUploadAddsEveryChunkButTheLastAndCommitsTheLastInGapModeFail`, `testAStreamedFastUploadHoldsTheLastChunkBackForTheCommit`, `testAFastUploadWhoseCommitGetsNoAnswerSettlesThenPurgesOnce`, `testAProducerThatThrowsMidBatchEndsTheBatchAndPurgesItsChunks`, `testAFastUploadToABucketWithoutAllowBatchedNamesTheBucketAndTheWaysToAllowIt`, `testAFastUploadToAServerBefore214PurgesTheChunkItStoredAsAPlainPublish`, `testAFastUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testEnableFastIngest`, and more), [ObjectStoreConfigTest](tests/Unit/ObjectStoreConfigTest.php) (`testAllowBatchedIsSentOnlyWhenTrue`); live: [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (against nats-server 2.14 in the second `composer test:e2e` stage: `testAFastUploadIsReadBack`, `testAFastOverwriteLeavesOnlyTheNewChunks`, `testAStreamedFastUploadWhoseProducerThrowsLeavesNothing`, `testAFastUploadToABucketWithoutTheFlagIsRefusedAndStoresNothing`, `testEnableFastIngestOnAnExistingBucketAllowsAFastUpload`; against the 2.12 fixture in the first: `testAFastUploadOnAServerBefore214LeavesNoChunkAndEnableFastIngestIsRefused`)._
+
+`putFast()` and `putStreamFast()` store an object as `put()` and `putStream()` do, but upload its chunks as one
+[fast-ingest batch](#fast-ingest-batch-publish) (ADR-50, NATS server 2.14+): every chunk but the last is added to the
+batch and the last one commits it, so the chunks are not acknowledged one by one. They are opt-in: `put()` and
+`putStream()` are unchanged. Each takes its twin's parameters, then the three settings of `fastPublisher()` with the
+same names, defaults and ranges: `flow` (1 to 65535, default 100), `maxOutstandingAcks` (1 to 3, default 2) and
+`ackTimeoutMs` (default: the request timeout). A setting out of range fails the upload with a `JetStreamException`
+before anything is sent. The gap mode is always `fail`, so the first lost or refused chunk ends the batch and fails the
+upload: an object with a chunk missing is of no use. The rest is `put()`'s: the chunk size, the digest, the meta record,
+and the previous revision's lookup and purge. An empty object sends no batch, only its meta record. The notices of the
+batch that do not end it (a control reply that is not JSON, one of an unknown type) go to the client's `errorListener`.
+
+**The upload window does not apply.** The batch's flow control sets the pace, not the handle's [upload
+window](#upload-window). `putFast()` holds the object, as `put()` does, plus about one chunk; `putStreamFast()` holds the
+producer's block plus about one chunk, since it holds one chunk back so that the last chunk is the commit.
+
+**When it pays off.** For large objects, and more so at longer round trips. A small upload pays fixed round trips: the
+first chunk waits for the batch to start, and the commit for its PubAck. At +20 ms round trip the two modes break even
+near 4 MiB, and an object of 2 MiB or less takes one round trip longer than with `put()`. Measured on
+[#321](https://github.com/ideaconnect/php-nats-jetstream-client/issues/321) against nats-server 2.14.10, medians of 3
+runs in seconds, with a stand-in that sent the same 128 KiB chunks through `fastPublisher()` at its defaults:
+
+| object | round trip | `put()` (window 16) | fast-ingest batch |
+| --- | --- | --- | --- |
+| 1 MiB | loopback | 0.004 | 0.002 |
+| 8 MiB | loopback | 0.025 | 0.014 |
+| 64 MiB | loopback | 0.169 | 0.113 |
+| 1 MiB | +2 ms | 0.010 | 0.012 |
+| 8 MiB | +2 ms | 0.036 | 0.023 |
+| 64 MiB | +2 ms | 0.266 | 0.118 |
+| 1 MiB | +20 ms | 0.049 | 0.069 |
+| 2 MiB | +20 ms | 0.051 | 0.070 |
+| 4 MiB | +20 ms | 0.077 | 0.071 |
+| 8 MiB | +20 ms | 0.134 | 0.081 |
+| 64 MiB | +20 ms | 0.945 | 0.209 |
+
+With these methods over loopback (nats-server 2.14.10, PHP 8.5, 64 MiB, medians of 3): `put()` 0.187 s and `putFast()`
+0.104 s, `putStream()` 0.200 s and `putStreamFast()` 0.103 s. The PHP memory peak above the upload's start was +9.0 MiB
+for `put()` and `putStream()`, +0.5 MiB for `putFast()` and +0.7 MiB for `putStreamFast()`. Not measured: a real
+network, TLS, a replicated stream, objects over 64 MiB, many uploads at once.
+
+**The flag.** The bucket's stream must allow fast-ingest batches (`allow_batched`):
+
+- a new bucket: `create(new ObjectStoreConfig(allowBatched: true))`, or the array option `create(['allow_batched' =>
+  true])`. The typed field sends `allow_batched` only when it is true, because a 2.12 server refuses the field whatever
+  its value;
+- an existing bucket: `enableFastIngest()`, a read-modify-write of the stream config as `seal()` does, returning the
+  updated `StreamInfo`. `create()` with the flag on an existing bucket is refused (err_code 10058, the stream exists
+  with a different configuration).
+
+On 2.14 and later, a fast upload into a bucket without the flag fails with a `JetStreamException` (code 400, err_code
+10205) that names the bucket and these ways to set the flag; the server's error is its previous exception, and nothing
+is stored.
+
+**Older servers.** `create()` with the flag on 2.10 and 2.11 creates the stream without it, then throws an
+`UnsupportedFeatureException`; 2.12 refuses the flag (err_code 10025) and creates no stream. `enableFastIngest()` throws
+an `UnsupportedFeatureException` on 2.10 to 2.12 and leaves the stream as it was. A fast upload there throws an
+`UnsupportedFeatureException` and leaves nothing behind: the server stored the first chunk as a plain publish, and the
+upload purges it.
+
+**The idle limit.** The server abandons a batch that has had no message for its batch timeout (`jetstream { limits {
+batch { timeout } } }`, 10 seconds by default). A `putStreamFast()` producer that takes longer than that for one block
+fails the upload with err_code 10208. There is no keep-alive ping.
+
+**A failed upload** ends its batch with `settle()`, then purges the chunks stored under the new object's NUID, and
+throws its own error, whatever `settle()` returned or threw. A producer's own exception is among them: it ends the
+batch and its chunks are purged. When `settle()` returns, the server has handled every chunk sent, so the purge does
+not race a chunk still on its way. When the server does not answer, the commit's wait and `settle()`'s each take up to
+the ack timeout, so the upload throws after up to twice the ack timeout (about 0.4 s at `ackTimeoutMs: 200`), and the
+purge goes out all the same. When the server cannot be reached at all, that purge fails too, and the chunks the server
+stored stay under a NUID that no meta record names, as after a failed `put()`. The meta step is `put()`'s: a meta
+record whose outcome is unknown (a `TimeoutException`, a `ConnectionException`) purges nothing and is rethrown, and
+any other failure of it purges the new chunks.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\JetStream\ObjectStore\ObjectStoreConfig;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+$store = $client->jetStream()->objectStore('videos');
+$store->create(new ObjectStoreConfig(allowBatched: true))->await();   // or enableFastIngest() on an existing bucket
+
+$bytes = file_get_contents('/path/to/intro.mp4');
+if ($bytes !== false) {
+	$info = $store->putFast('intro.mp4', $bytes)->await();
+}
+
+$handle = fopen('/path/to/large.bin', 'rb');
+$info = $store->putStreamFast('large.bin', static function () use ($handle): ?string {
+	$block = fread($handle, 1 << 16);
+
+	return ($block === '' || $block === false) ? null : $block;
+}, ackTimeoutMs: 5_000)->await();
+fclose($handle);
+
+echo $info->size . ' bytes in ' . $info->chunks . ' chunks' . PHP_EOL;
+
 $client->disconnect()->await();
 ```
 
@@ -1604,7 +1851,7 @@ $client->disconnect()->await();
 consumer configuration into the created instance, for example a deliver policy; a recreate before the
 first delivery re-applies that same initial policy, so a `new` or `last_per_subject` consumer never
 replays the whole stream. `onConsumerCreated` is invoked once with the INITIAL instance's
-`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (via the raw payload)
+`ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (with `numPending()`)
 to tell that it started with nothing pending:
 
 ```php
@@ -1615,7 +1862,7 @@ $sid = $js->subscribeOrderedConsumer(
 	idleHeartbeatNs: 5_000_000_000,
 	consumerOverrides: ['deliver_policy' => 'last_per_subject'],
 	onConsumerCreated: static function (ConsumerInfo $info): void {
-		echo 'initial instance ' . $info->name . ', pending: ' . ($info->raw['num_pending'] ?? 0) . PHP_EOL;
+		echo 'initial instance ' . $info->name . ', pending: ' . $info->numPending() . PHP_EOL;
 	},
 )->await();
 ```
@@ -1660,14 +1907,14 @@ $client->disconnect()->await();
 
 ### Consumer Reset
 
-_Verified by: [ConsumerResetTest](tests/Unit/ConsumerResetTest.php); [ConsumerResetIntegrationTest](tests/Integration/ConsumerResetIntegrationTest.php) (the second `composer test:e2e` integration stage, against the `nats-214` fixture, a 2.14+ server; against the default `nats` fixture (2.12) only the pre-flight refusal runs)._
+_Verified by: [ConsumerResetTest](tests/Unit/ConsumerResetTest.php); [ConsumerResetIntegrationTest](tests/Integration/ConsumerResetIntegrationTest.php) (the second `composer test:e2e` integration stage, against the `nats-214` fixture, a 2.14+ server; against the default `nats` fixture (2.12) only the timeout of a server without the reset API runs)._
 
 `resetConsumer($stream, $consumer, $sequence)` resets a consumer's delivery state through `$JS.API.CONSUMER.RESET` (ADR-60, NATS 2.14+), to replay messages or to move past a range that cannot be processed without deleting and recreating the consumer: it keeps its name, its config and the clients bound to it. The pending and redelivery state is dropped and the consumer sequence starts again at 1.
 
 - Without a sequence (or with `0`) delivery goes on just above the consumer's ack floor: messages delivered but not acknowledged are delivered again.
 - With a sequence above 0 the next message delivered is the first one at or after that stream sequence, backward or forward. The server allows it only for a `deliver_policy` of `all`, `by_start_sequence` (not below `opt_start_seq`) or `by_start_time` (not before `opt_start_time`); anything else fails with a `JetStreamException` carrying code 400 and err_code 10204 (`ApiErrCode::CONSUMER_INVALID_RESET`).
 
-The call resolves to the `ConsumerInfo` the server answers with (config, `delivered`, `ack_floor` and `num_pending` in `raw`) and `resetSequence`, the stream sequence the next delivery starts from. A negative sequence or an invalid name is refused before anything is sent, and a server before 2.14 gets nothing either (see [NATS Server Version Requirements](#nats-server-version-requirements)). The consumer itself answers its reset, so a consumer or stream that does not exist gets no answer: the call fails with the request timeout, not with a "consumer not found" error.
+The call resolves to the `ConsumerInfo` the server answers with (config, `delivered`, `ack_floor` and `num_pending` in `raw`) and `resetSequence`, the stream sequence the next delivery starts from. A negative sequence or an invalid name is refused before anything is sent. Any other reset is sent whatever version the connected server reports in INFO, since the consumer's own server answers it and may run a newer release (ADR-44); a server before 2.14 does not answer it, so the call fails with the request timeout (see [NATS Server Version Requirements](#nats-server-version-requirements)). The consumer itself answers its reset, so a consumer or stream that does not exist gets no answer either: the call fails with the request timeout, not with a "consumer not found" error.
 
 ```php
 <?php
@@ -1755,7 +2002,7 @@ Notes:
    is omitted and its local miss check disabled. No new attempt starts after the operation ends;
    an already-started write can complete later. Inbox cleanup cannot overrun this budget (#188).
 4. At the connection's subscription limit the fetch fails at once instead of reporting an empty batch after its expiry: with a `SubscriptionLimitException` naming its inbox when another read meets the server's `-ERR`, with the server's error when its own read does - see [JetStream Pull Consumer (Fetch + ACK)](#jetstream-pull-consumer-fetch--ack) (#175).
-5. A fetch that ends with `JetStreamException` code 503 (`JetStream pull request ended with status 503`) met no responder for the consumer's pull subject. That happens when the consumer or its stream does not exist, and also in the last moments of a server that is going away - a graceful stop, or lame duck mode - which stops its consumers before it closes the connections (NATS 2.15 takes about 10 ms for each durable consumer on a file stream). The 503 alone cannot tell them apart; `diagnoseNoResponders()` asks the server for the consumer while it watches the connection, and tells which it was, so that a consumer loop does not end, or create the consumer again, on a server that is going away:
+5. A fetch that ends with `JetStreamException` code 503 (`JetStream pull request ended with status 503`) met no responder for the consumer's pull subject. That happens when the consumer or its stream does not exist, and also in the last moments of a server that is going away - a graceful stop, or lame duck mode - which stops its consumers before it closes the connections (NATS 2.15 takes about 10 ms for each durable consumer on a file stream; nats-server 2.14.10 and 2.15.3 close the client connections first, see below). The 503 alone cannot tell them apart; `diagnoseNoResponders()` asks the server for the consumer while it watches the connection, and tells which it was, so that a consumer loop does not end, or create the consumer again, on a server that is going away:
 
 ```php
 use IDCT\NATS\Exception\JetStreamException;
@@ -1793,7 +2040,7 @@ while (true) {
 }
 ```
 
-   A server that stays answers the question at once, with the consumer or with a 404 (`ConsumerNotFound` for err_code 10014, `StreamNotFound` for 10059), or with another error (`JetStreamError`, which a missing responder for the question is too). A server that is going away answers nothing: a graceful stop drops every JetStream API reply before it stops the first consumer, and lame duck mode stops JetStream before it tells the clients it is going away. So the cause is `ServerGoingAway` once the connection is gone, without waiting for the question's timeout: closed (with reconnect off the client closes it as the server does), being recovered or replaced by a reconnect, closed or drained by the application, or its server announced lame duck mode (`serverInfo()->lameDuckMode`). An answer read once the connection has been replaced is not about the 503 of the server before, and is `ServerGoingAway` too. Once the server has closed the connection, the next pull goes out on the connection that follows; until then - lame duck mode keeps it open for its grace period, 10 s by default, when the client has no other server to fail over to - a pull gets the 503 again at once, and the diagnosis answers `ServerGoingAway` at once without asking, so a loop has to pause between pulls, as above. Nothing answering on a connection that stays is `NoAnswer`, at the timeout (`$timeoutMs`, the request timeout by default): a user allowed to pull but not to ask for consumer info, a server too busy to answer, or a server whose graceful stop takes longer than the timeout, as it closes the connections only once it has stopped every consumer. The server refuses the question of a user who may not ask for consumer info at once, with a permissions violation, from a server going away as from one that stays, so the connection is watched for the rest of the timeout all the same: `ServerGoingAway` as soon as the server closes it or announces lame duck mode, with reconnect on while the client is still reconnecting, and `NoAnswer` at the timeout when it stays. Call it right after the pull's 503: it watches the connection that is current when it is called. It costs one round trip on a server that stays; call it only after a 503. The going-away behaviour was measured on nats-server 2.15.2, and the answers of a server that stays on 2.15.2 and 2.10.29.
+   A server that stays answers the question at once, with the consumer or with a 404 (`ConsumerNotFound` for err_code 10014, `StreamNotFound` for 10059), or with another error (`JetStreamError`, which a missing responder for the question is too). A server that is going away answers nothing: a graceful stop drops every JetStream API reply before it stops the first consumer, and lame duck mode stops JetStream before it tells the clients it is going away. So the cause is `ServerGoingAway` once the connection is gone, without waiting for the question's timeout: closed (with reconnect off the client closes it as the server does), being recovered or replaced by a reconnect, closed or drained by the application, or its server announced lame duck mode (`serverInfo()->lameDuckMode`). An answer read once the connection has been replaced is not about the 503 of the server before, and is `ServerGoingAway` too. Once the server has closed the connection, the next pull goes out on the connection that follows; until then - lame duck mode keeps it open for its grace period, 10 s by default, and the client stays on it (item 9 of [Reconnect Behavior](#reconnect-behavior)) - a pull gets the 503 again at once, and the diagnosis answers `ServerGoingAway` at once without asking, so a loop has to pause between pulls, as above. Nothing answering on a connection that stays is `NoAnswer`, at the timeout (`$timeoutMs`, the request timeout by default): a user allowed to pull but not to ask for consumer info, a server too busy to answer, or a server whose graceful stop takes longer than the timeout, as one released before 2.14.10 and 2.15.3 closes the connections only once it has stopped every consumer. The server refuses the question of a user who may not ask for consumer info at once, with a permissions violation, from a server going away as from one that stays, so the connection is watched for the rest of the timeout all the same: `ServerGoingAway` as soon as the server closes it or announces lame duck mode, with reconnect on while the client is still reconnecting, and `NoAnswer` at the timeout when it stays. Call it right after the pull's 503: it watches the connection that is current when it is called. It costs one round trip on a server that stays; call it only after a 503. The going-away behaviour was measured on nats-server 2.15.2, and the answers of a server that stays on 2.15.2 and 2.10.29. nats-server 2.14.10 and 2.15.3 changed the going-away behaviour: a graceful stop closes the client connections before it stops JetStream, and lame duck mode keeps JetStream running until it has closed them, so a client of such a server sees its connection close and its pulls get no 503 from the stop (measured on both).
 
 _Verified by: [DiagnoseNoRespondersTest](tests/Unit/DiagnoseNoRespondersTest.php) (`testTheAnswerOfAServerThatStaysTellsTheCause`, `testAQuestionTheServerClosesTheConnectionOnIsServerGoingAway`, `testAQuestionWhoseConnectionTheClientRecoversIsServerGoingAway`, `testAQuestionLeftUnansweredByAServerThatAnnouncesLameDuckModeIsServerGoingAway`, `testAnApplicationCloseWhileTheQuestionWaitsIsServerGoingAway`, `testAQuestionLeftUnansweredOnAConnectionThatStaysIsNoAnswerAtItsTimeout`, `testAQuestionTheServerRefusesOnAConnectionThatStaysIsNoAnswerAtItsTimeout`, `testAQuestionTheServerRefusesBeforeItGoesAwayIsServerGoingAway`, `testARefusedQuestionIsServerGoingAwayWhileTheReconnectItsWatchStartedIsStillDialling`, `testARefusedQuestionOnAConnectionThatStaysIsNoAnswerAtItsTimeoutWhateverAnIdleReadDoes`); [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamDiagnoseNoRespondersOnAServerThatStays`)._
 
@@ -1891,8 +2138,10 @@ needed):
   `StoredMessage` with `subject`, `sequence`, `time` (the server's RFC 3339 store time, as sent),
   `payload` and `rawHeaders` (the stored headers), so a subject is walked by asking again from
   `sequence + 1`. When nothing is stored there at or after the start, the call fails with a
-  `JetStreamException` with code 404 (err_code 10037, "no message found"). An empty subject and a negative
-  start sequence are refused before anything is sent.
+  `JetStreamException` with code 404 (err_code 10037, "no message found"). A stream that does not exist
+  fails with code 404 too, with err_code 10059 ("stream not found"), so the walk below ends on err_code
+  10037 only and rethrows everything else. An empty subject and a negative start sequence are refused
+  before anything is sent.
 
 ```php
 <?php
@@ -1920,7 +2169,7 @@ echo $message->payload . PHP_EOL;
 $last = $js->getLastMessageForSubject('EVENTS', 'events.order')->await();
 echo $last->payload . PHP_EOL; // {"id":3}
 
-// Walk a subject: every answer carries its stream sequence, and a 404 ends the walk.
+// Walk a subject: every answer carries its stream sequence, and "no message found" ends the walk.
 $next = 0;
 try {
     while (true) {
@@ -1929,7 +2178,7 @@ try {
         $next = $stored->sequence + 1;
     }
 } catch (JetStreamException $e) {
-    if ($e->getCode() !== 404) {
+    if ($e->getErrCode() !== 10037) { // 10037 is "no message found": the end of the walk
         throw $e;
     }
 }
@@ -2028,6 +2277,22 @@ server's error when its own read does. The inbox is confirmed by a `PING` behind
 fetch's is, under the same rules - several inboxes unconfirmed at once are all treated as rejected
 (see [JetStream Pull Consumer (Fetch + ACK)](#jetstream-pull-consumer-fetch--ack), #175).
 
+A batch whose request the server refuses for lack of permission fails at once too (#260): nats-server answers a
+Direct Get by a user who may not publish to `$JS.API.DIRECT.GET.<stream>` with
+`-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open, and the call then throws a
+`PermissionViolationException` naming that subject, whichever fiber's read meets the `-ERR`, where it used to stall
+out its interval and fail with the stall error. `KeyValueBucket::getAll()` and `ObjectStoreBucket::list()`, which read
+through `directGetLastForSubjects()` on every server since 2.37.0 (#272), fail the same way, where they used to take
+6 s, and take neither of their fallbacks to one Direct Get per key or object: those take the
+`UnsupportedFeatureException` of a server without batched Direct Get and the 503 of a stream without Direct Get. A
+batch that has received a reply is not refused: the reply shows that its own request got through, so the `-ERR`
+answered another publish, and the batch goes on to its end-of-batch marker or its stall (see
+[Request/Reply](#requestreply) for how the `-ERR` is matched, #258, #259).
+
+_Verified by: [RefusedDirectGetBatchTest](tests/Unit/RefusedDirectGetBatchTest.php);
+[MuxInboxDropWakeupTest::testADirectGetBatchParkedOnTheSocketFailsAsSoonAsAnotherFibersReadBringsTheRefusalOfItsPublish](tests/Unit/MuxInboxDropWakeupTest.php);
+[features/auth/userpass_auth.feature](features/auth/userpass_auth.feature)._
+
 - `directGetLastForSubjects(string $stream, array $subjects, int $expiresMs = 5000)` fetches the
   latest message for each named subject in one round trip (`multi_last`). It expects **exact**
   subjects: a subject containing `*` or `>` is rejected with a `JetStreamException`. An empty
@@ -2070,8 +2335,10 @@ whose `batchId` echoes the batch id. If any consistency check fails the entire b
 nothing is stored - the failure surfaces as a `JetStreamException`.
 
 This is a NATS 2.12+ feature: the target stream must be created with `allow_atomic` enabled. On a
-pre-2.12 server `createStream(..., ['allow_atomic' => true])` fails fast with an
-`UnsupportedFeatureException` (see [NATS Server Version Requirements](#nats-server-version-requirements));
+pre-2.12 server `createStream(..., ['allow_atomic' => true])` is sent and then fails with an
+`UnsupportedFeatureException`: a default 2.10 or 2.11 server creates the stream without the field, and
+the reply check finds it missing (the stream exists then: inspect it before you change or delete it),
+while a strict 2.11 server rejects the field itself (see [NATS Server Version Requirements](#nats-server-version-requirements));
 if the stream exists without `allow_atomic`, `commit()` surfaces a `JetStreamException` (e.g. "atomic
 publish not enabled"). Pass your own batch id (1..64 characters) to `batch()`, or omit it to have one
 generated. A single batch is capped at `BatchPublisher::MAX_MESSAGES` (1000) messages.
@@ -2105,6 +2372,179 @@ $ack = $batch->commit()->await();
 echo "Committed {$ack->batchCount} messages (batch {$ack->batchId})" . PHP_EOL;
 
 $js->deleteStream('ORDERS')->await();
+$client->disconnect()->await();
+```
+
+### Fast-ingest Batch Publish
+
+_Verified by: [FastPublisherTest](tests/Unit/FastPublisherTest.php) (the protocol against a scripted server whose replies are those of nats-server 2.14.10 and 2.15.3: `testABatchOf26AtFlow10UsesItsOwnInboxAndTheReplySubjectsOfTheProtocol`, `testNothingAfterTheFirstMessageIsWrittenBeforeTheFirstAck`, `testMessage200WaitsUntilTheAckFor100Arrives`, `testAStalledMessagePingsAtTheHighestSequenceWhichThePingDoesNotAdvance`, `testAFirstReplyThatDoesNotStartTheBatchFailsTheFirstAdd`, `testAGapInFailModeEndsTheBatchWithItsPubAck`, `testARefusedMessageInOkModeReachesOnErrorAndTheCommitCountsTheSequence`, `testCloseSendsAnEobCommitToTheBatchSubject`, `testTheInfoVersionIsNeverChecked`, `testSettleAfterAStallThatTimedOutSendsAnEobOnANewSubscriptionAndReturnsThePubAck`, `testARefusalAndAGapReadWhileSettleWaitsDoNotEndItsWait`, and more); [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (against nats-server 2.14 in the second `composer test:e2e` stage, `testSettleEndsAnOpenBatchAndASecondSettleReturnsTheSame` among them, and `testAServerBefore214StoresTheFirstMessageAsAPlainPublish` against the 2.12 fixture in the first)._
+
+`$js->fastPublisher()` starts a fast-ingest batch (ADR-50, NATS server 2.14+): a flow-controlled, non-atomic batch
+publisher for callers who need throughput and accept the gap mode they pick. It is opt-in: `publish()`, `batch()` and
+the Object Store's `put()` and `putStream()` are unchanged (Object Store has fast uploads of its own, see [Object Store
+Fast-ingest Uploads](#object-store-fast-ingest-uploads)). One publisher is one batch; the target stream must be created
+with `allow_batched`.
+
+`add($subject, $payload, $headers = [])` publishes a message at once and returns a `Future<FastPubAck>`
+(`batchSequence`, and `ackSequence`, the highest batch sequence the server had acknowledged). The first `add()` waits
+for the server's first reply, which starts the batch. After that the server sends a flow ack every `msgs` messages
+(never less often than the `flow` asked for, often more), and `add()` waits only when `maxOutstandingAcks` acks are
+outstanding (1 to 3, default 2), pinging the batch every third of the ack timeout to recover a lost ack. Nothing travels
+in headers: the batch's state is in each message's reply subject, `<inbox>.<flow>.<gap>.<seq>.<op>.$FI`, on a control
+inbox of the batch's own (`<inboxPrefix>.<batch id>.>`), which is released when the batch ends.
+
+The gap mode decides what a lost message or a refused one does. The server refuses a message that fails its own
+check (`Nats-Expected-*` headers), and one that fails a check it makes before the message reaches the batch: a sealed
+stream, a server or account limit, a message over the stream's `max_msg_size`, or batch publishing disabled on the
+stream.
+
+- `fail` (the default): it ends the batch. Every message up to the end was stored, in order. The call that reads the
+  end waits for the PubAck the server ends the batch with: it comes with the next message or the commit, or else with
+  the call's first ping, a third of the ack timeout later. That call throws a `FastBatchException` whose `pubAck` is
+  that PubAck (`batchCount`: the last batch sequence stored) and whose previous exception is the gap or error notice
+  (with the refused message's `batchSequence` and `getErrCode()`, for instance 10054 for a message over
+  `max_msg_size`); every later call throws the same way without sending anything.
+- `ok` (`continueOnGap: true`): the batch goes on, and `onError` receives each gap and each refused message as a
+  `FastBatchException` (`batchSequence`, `getErrCode()`, for instance 10071 for a wrong last sequence). Some messages
+  may be missing.
+
+Two errors end the batch in both modes, because the server has dropped it: 10208 (`batch publish ID unknown`) and
+10185 (a `Nats-Required-Api-Level` the server does not meet). The call that reads one throws a `JetStreamException`
+with that `err_code`, and so does a call whose first message, commit, `close()` or ping is answered with an error.
+
+In both modes `onError` also receives the notices that never end a batch: a 503 status answering an appended message
+(no stream captures its subject, so that message is lost; in gap mode `fail` the gap at the next message then ends the
+batch), a control reply that is not JSON, and one of a `type` the client does not know. `onError` runs in the fiber of
+the next `add()`, `commit()`, `close()` or `settle()`, also of the one that throws the end of the batch; what it throws
+goes to the client's `errorListener`. Without an `onError` the notices are dropped.
+
+`commit($subject, $payload)` stores a last message and returns the batch's `PubAck`: `batchId` is the batch id, and
+`batchCount` is the batch sequence of the commit, not the number of messages stored (in gap mode `ok`, a batch of four
+whose second message was refused commits with count 4 and stores 3). `close()` ends the batch without storing a
+message (an EOB commit to the subject of the first message), with `batchCount` the sequence of the last message.
+
+`settle()` ends the batch and returns the server's word on it as a `FastBatchEnd`, also after a call that closed the
+publisher without that word: an ack timeout, or a read that failed while the first `add()` or the commit waited. It is
+the one call that works on a closed publisher, and it tells three outcomes apart:
+
+- **The server's answer**, in `pubAck` and `failure`. `pubAck` is the PubAck the server ended the batch with, whatever
+  its count, and null when the end was an error or a status. `failure` is null when that PubAck counts every message
+  sent (the commit's batch sequence, or the EOB commit's minus one); otherwise it is the exception `add()` and
+  `commit()` throw for that end: a `FastBatchException` carrying the PubAck after a gap or a refused message, a
+  `JetStreamException` with err_code 10208 for a batch the server no longer knows.
+- **Nothing sent**, `nothingSent()`: the publisher never sent a message (a fresh one, or a first `add()` or a lone
+  `commit()` whose control inbox could not be subscribed), so there is no batch on the server.
+- **No answer**: `settle()` throws, a `TimeoutException` after the ack timeout, the subscribe's `ConnectionException` on
+  a client that is not connected, the error of a read that failed while it waited, or the server's rejection of the
+  control inbox it subscribed again (a `SubscriptionLimitException` or a `ConnectionException`, as `add()` throws it;
+  a rejection of an earlier subscription does not count). It may be called again.
+
+An end the publisher knows already (the commit's PubAck, the error or the PubAck a failed call threw) is returned at
+once, without sending anything. Otherwise `settle()` subscribes the control inbox again when it was released, sends an
+EOB commit at the next batch sequence and waits up to the ack timeout, without pings, for the reply that ends the
+batch; a flow ack, a gap or a refused message does not end that wait. When it returns, the server has handled every
+message the publisher sent and the publisher sends nothing more, so a caller can clean up what the batch stored
+without waiting for the server to abandon the batch. It does not promise that the server's batch has ended: a check
+the server makes before a message reaches the batch (a sealed stream, a server or account limit) can answer the EOB
+commit with an error and leave the batch open until the server abandons it.
+
+- **One fiber per publisher.** Await each `add()`, `commit()`, `close()` and `settle()` before the next one; a call
+  made while another is still running fails without sending anything.
+- **End every batch.** A publisher releases its control inbox when the batch ends: `commit()`, `close()`, `settle()`,
+  a failure that ends it, or an ack timeout. One left without any of them keeps its inbox subscribed until the
+  connection closes.
+- **A call that fails.** It closes the publisher (every later `add()`, `commit()` and `close()` then fails without
+  sending anything) when the first message or the commit could not be sent, when the connection failed while the
+  first `add()` or the commit waited for the server (a fatal `-ERR`, a lost connection, a ping of the commit that
+  could not be sent: the reply may have been lost with it), when the client closed for good (reconnect off or given
+  up, `disconnect()`) while a stalled `add()` waited, when the server rejected the control inbox, and on an ack
+  timeout. It leaves the batch open in two cases, and in neither is the call's message in the batch: an appended
+  message that could not be sent (an over-`max_payload` payload, a closed connection: its batch sequence is not used,
+  so the server sees no gap), and a control inbox that could not be subscribed for another reason (nothing was sent;
+  the next `add()` or `commit()` subscribes again). One exception, with `slowConsumerErrorsFailOperations` or
+  `handlerErrorsFailOperations` on: another subscription's overflow or failing handler, read in a stall, fails that
+  `add()` with its own error and leaves the batch open with the call's message in it. Either way, `settle()` then
+  ends the batch and says where it ended, as the example below does before it cleans up.
+- **A stall across a reconnect.** A stalled `add()` has sent its message, which keeps its batch sequence, so it waits
+  across a reconnect, as Orbit's does: a fatal `-ERR` or a lost connection does not end it. While the client
+  reconnects it skips the pings it cannot send (a reconnect buffer that is full or off), and once the client is back a
+  ping recovers the ack the old connection lost. A nonfatal `-ERR` (a permissions violation) goes to the client's
+  `errorListener`. The ack timeout still bounds the whole wait: a reconnect that takes longer ends the `add()` with a
+  `TimeoutException` and closes the batch.
+- **Idle batches.** The server abandons a batch that has had no message for the time its
+  `jetstream { limits { batch { timeout } } }` setting gives, 10 seconds by default ([stream.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L501-L511),
+  [v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L526-L536); the setting is read in
+  [opts.go v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2604-L2606),
+  [v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/server/opts.go#L2623-L2625)), without a word; what it
+  stored stays in the stream. The next message, commit or ping then fails with err_code 10208 (`batch publish ID
+  unknown`), which surfaces as a `JetStreamException` at the next read: a stall, the commit, or the `add()` after it.
+- **Limits.** By default 1,000 fast-ingest batches in flight per stream and 50,000 per server ([stream.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L501-L511),
+  [v2.15.3](https://github.com/nats-io/nats-server/blob/v2.15.3/server/stream.go#L526-L536)): the server settings
+  `max_inflight_per_stream` and `max_inflight_total` in the same `batch {}` block (read in [opts.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/opts.go#L2598-L2601), applied in [stream.go
+  v2.14.10](https://github.com/nats-io/nats-server/blob/v2.14.10/server/stream.go#L7979-L7989)). The first message of a
+  batch past either fails with 10211. A batch has no size limit.
+- **Errors at the start.** A stream without `allow_batched` refuses the batch with 10205; a subject no stream captures
+  gets the `JetStreamException` (503) of a JetStream publish without responders. Nothing more is sent.
+- **Older servers.** `createStream(..., ['allow_batched' => true])` fails with an `UnsupportedFeatureException` on a
+  server older than 2.14, like every version-gated field, and a default 2.10 or a non-strict 2.11 server has created
+  the stream without the field by then: inspect it before you change or delete it (see [NATS Server Version
+  Requirements](#nats-server-version-requirements)). A 2.10 to 2.12 server stores a fast-ingest message as a plain
+  publish: the first `add()` (or a `commit()` without one) then throws an `UnsupportedFeatureException` (feature
+  `allow_batched`, 2.14) naming the stream and sequence the message was stored at, and sends nothing more. The
+  publisher never checks the INFO version.
+- **Not covered.** Keep-alive pings while the application is idle, and recovering a batch the server ended while the
+  client was away (beyond what the gap mode gives).
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Exception\FastBatchException;
+use IDCT\NATS\Exception\NatsThrowable;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+$js = $client->jetStream();
+
+// The stream must allow fast-ingest batches (NATS 2.14+).
+$js->createStream('METRICS', ['metrics.>'], ['allow_batched' => true])->await();
+
+$fast = $js->fastPublisher(flow: 100, maxOutstandingAcks: 2);
+try {
+	for ($i = 1; $i < 10_000; $i++) {
+		$fast->add('metrics.cpu', (string) $i)->await();
+	}
+	$ack = $fast->commit('metrics.cpu', 'last')->await();
+	echo "Batch {$ack->batchId} committed at batch sequence {$ack->batchCount}" . PHP_EOL;
+} catch (FastBatchException $e) {
+	// Gap mode `fail`: the batch ended early; messages up to this batch sequence were stored, in order.
+	echo 'Stored up to ' . $e->pubAck?->batchCount . ': ' . $e->getMessage() . PHP_EOL;
+}
+
+// A batch that must be all or nothing: after a failure, settle() before the cleanup. Once it returns, the server
+// stores nothing more of the batch, so the purge does not race a message still on its way. The batch writes to a
+// subject nothing else writes to, so that the purge removes this batch's messages and no others.
+$fast = $js->fastPublisher();
+$subject = 'metrics.upload.' . $fast->batchId();
+try {
+	foreach (['part-1', 'part-2', 'part-3'] as $part) {
+		$fast->add($subject, $part)->await();
+	}
+	$fast->commit($subject, 'last')->await();
+} catch (NatsThrowable $e) {   // an ack timeout and a failed read included, not only a JetStreamException
+	$end = $fast->settle()->await();   // throws only when the server does not answer; it may be called again
+	if (!$end->nothingSent()) {
+		$js->purgeStream('METRICS', ['filter' => $subject])->await();
+	}
+}
+
 $client->disconnect()->await();
 ```
 
@@ -2278,7 +2718,9 @@ Closing the connection while a run goes on follows the rule of the connection's 
 
 The run's reply inbox (`_INBOX.JS.PULL.<nuid>.*`) is confirmed by a `PING` behind its `SUB`, as a pull fetch's is (see [JetStream Pull Consumer (Fetch + ACK)](#jetstream-pull-consumer-fetch--ack)). At the connection's subscription limit a limit `-ERR` read before that confirmation, whichever fiber's read meets it, fails `handle()` fast with a `JetStreamException` (`Pull consumer reply inbox "_INBOX.JS.PULL.<nuid>.*" may have been rejected by the server because the connection is at its subscription limit ('maximum subscriptions exceeded'). ...`), the inbox released, where the engine used to retire pull after pull at their deadlines (#175); a permissions violation naming the inbox fails it the same way (#167), also one that comes mid-run, as nats-server sends when a configuration reload withdraws the permission. Either way the handler first gets what the pulls received before the rejection, as above (#197), on a connection that is still open. A mid-run rejection that another read meets while the engine is not reading for it (your handler's own `processIncoming()`, an application's read loop while the handler or `onError` waits, or a reconnect's replay of the inbox) ends the run the same way, once the handler or `onError` returns, or at once while the run waits for its pulls or in its idle backoff, and no further pull goes out on the rejected inbox, nor the retry of a pull whose write failed (#206). A pull already handed to the socket, or already in the reconnect buffer, still goes out. A finite run that has delivered its last batch throws the rejection too, rather than return its count, and so does a run that a later pull's terminal status, such as `409 Consumer Deleted`, would have ended. A `stop()` keeps its precedence, and `handle()` then returns its count; a handler or `onError` that throws ends the run with its own exception. Such a rejection used to be seen only once the run's next pulls, which no reply could reach, had waited out their deadline, up to `setExpiresMs()` plus a second later, and a finite run with no pull left to issue returned as usual, without the error; on a server with leaf nodes or gateways, nats-server can serve such a pull although nobody receives its reply, so it could take a batch that, on a consumer with `ack_policy: none` or `max_deliver: 1`, was lost. Start the consumer again once the permission is back or a subscription slot is free.
 
-_Verified by: [JetStreamInboxRejectionTest](tests/Unit/JetStreamInboxRejectionTest.php) (`testAPullConsumerWhoseInboxSubIsRejectedWhileAnotherReadBringsTheErrFailsFast`, `testAPullConsumerWhoseReplayedInboxIsRejectedByTheNewServerFailsWithTheLimitError`); [PullPipelineTest::testPermissionRejectedPullInboxFailsFastInsteadOfSpinning](tests/Unit/PullPipelineTest.php); [PullConsumerConnectionLossTest::testARunWhoseInboxIsRejectedHandsTheHandlerWhatItsPullReceivedFirst](tests/Unit/PullConsumerConnectionLossTest.php); [PullConsumerInboxRejectionTest](tests/Unit/PullConsumerInboxRejectionTest.php); [GuardedPublishTest](tests/Unit/GuardedPublishTest.php)._
+A run whose pulls the server refuses for lack of permission ends the same way (#260). nats-server answers a pull by a user who may not publish to `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with `-ERR 'Permissions Violation for Publish to "<subject>"'` and keeps the connection open, so no message and no status ever come for it. Whichever fiber's read meets that `-ERR`, the run's own, your handler's `processIncoming()` or an application's read loop, the handler first gets what the pulls hold, no further pull goes out, `onError` is not called, and `handle()` throws a `PermissionViolationException` whose `getSubject()` is the pull subject (with the domain or API prefix of `jetStream()`), which is not a `JetStreamException`. That holds for a finite run and an infinite one alike, and also for a run whose pulls have received messages: its next pull would go to the same subject from the same connection, and the permissions are the user's. A `stop()` keeps its precedence, and a handler that throws still ends the run with its own exception, as for a rejected inbox. A finite run used to end at its pull's expiry as if the stream were empty, `handle()` returning 0, and an infinite run kept sending a refused pull per depth slot every `setExpiresMs()` plus a second, for ever, with nothing delivered and only the `errorListener` hearing of each `-ERR`. The `-ERR` is matched by subject: a refused plain publish to the pull subject ends the run too, and one whose subject the client cannot match, such as a subject the account maps to another one, ends nothing (see [Request/Reply](#requestreply), #258, #259). Grant the user permission to publish to the pull subject and start the consumer again.
+
+_Verified by: [JetStreamInboxRejectionTest](tests/Unit/JetStreamInboxRejectionTest.php) (`testAPullConsumerWhoseInboxSubIsRejectedWhileAnotherReadBringsTheErrFailsFast`, `testAPullConsumerWhoseReplayedInboxIsRejectedByTheNewServerFailsWithTheLimitError`); [PullPipelineTest::testPermissionRejectedPullInboxFailsFastInsteadOfSpinning](tests/Unit/PullPipelineTest.php); [PullConsumerConnectionLossTest::testARunWhoseInboxIsRejectedHandsTheHandlerWhatItsPullReceivedFirst](tests/Unit/PullConsumerConnectionLossTest.php); [PullConsumerInboxRejectionTest](tests/Unit/PullConsumerInboxRejectionTest.php); [GuardedPublishTest](tests/Unit/GuardedPublishTest.php); [PullConsumerRefusedPullTest](tests/Unit/PullConsumerRefusedPullTest.php); [features/auth/userpass_auth.feature](features/auth/userpass_auth.feature)._
 
 ### Pull Consumer Priority Groups
 
@@ -2286,7 +2728,7 @@ _Verified by: [JetStreamInboxRejectionTest](tests/Unit/JetStreamInboxRejectionTe
 
 _Verified by: [PullConsumerIteratorTest::testHandleRePinsOnStalePin](tests/Unit/PullConsumerIteratorTest.php); [PullConsumerIteratorTest::testBuildPullIncludesAllOptionalFields](tests/Unit/PullConsumerIteratorTest.php); [JetStreamContextTest::testCreateConsumerWithPriorityGroups](tests/Unit/JetStreamContextTest.php); [JetStreamContextTest::testUnpinConsumer](tests/Unit/JetStreamContextTest.php); [JetStreamContextTest::testPinIdOf](tests/Unit/JetStreamContextTest.php); [PullConsumerPinRetentionTest](tests/Unit/PullConsumerPinRetentionTest.php); [JetStreamIntegrationTest::testJetStreamPinnedGroupKeepsItsPinWhenARunEndsBeforeItsFirstPullRetires](tests/Integration/JetStreamIntegrationTest.php)._
 
-ADR-42 priority groups let several pull clients share one consumer while the server steers delivery. Create the consumer with `priority_groups` (a non-empty array of 1..16-character group names) and a `priority_policy` - one of `overflow`, `pinned_client`, or `prioritized`. The priority-group fields require **NATS server 2.11+**; the `prioritized` policy requires **2.12+** (an older server rejects them). See [NATS Server Version Requirements](#nats-server-version-requirements).
+ADR-42 priority groups let several pull clients share one consumer while the server steers delivery. Create the consumer with `priority_groups` (a non-empty array of 1..16-character group names) and a `priority_policy` - one of `overflow`, `pinned_client`, or `prioritized`. The priority-group fields require **NATS server 2.11+**; the `prioritized` policy requires **2.12+**. A default 2.10 server drops the priority-group fields, and the consumer create call then fails with the reply check's `UnsupportedFeatureException`; a 2.11 server rejects a `prioritized` policy itself. See [NATS Server Version Requirements](#nats-server-version-requirements).
 
 Then pull under a group with the `PullConsumerIterator` setters: `setGroup()` (required for any priority policy), and as the policy needs them `setPriority()` (0-9, for `prioritized`), `setMinPending()` / `setMinAckPending()` (for `overflow`), plus the general `setMaxBytes()` and `setNoWait()`. Under the `pinned_client` policy the server pins one client at a time: the iterator automatically captures the `Nats-Pin-Id` from the messages it receives and resends it on subsequent pulls, and transparently re-pins if the pin goes stale (the server returns a 423 status). Call `JetStreamContext::pinIdOf($msg)` to read a message's pin id, and `JetStreamContext::unpinConsumer($stream, $consumer, $group)` to release the active pin so another client can take over.
 
@@ -2516,7 +2958,7 @@ $client->disconnect()->await();
 - Every JetStream API request of the context uses its prefix: streams, consumers, account info, message get and delete, Direct Get, pulls (`CONSUMER.MSG.NEXT`, from `fetchBatch()` and `pullConsumer()->handle()`), pause, unpin, reset (`resetConsumer()`), and the requests of its KV and Object Store buckets. A JetStream publish and the Object Store's chunk and meta publishes go to their own subjects, and acks and flow-control replies to the reply subject the server gave; through an account import those reply subjects need imports of their own, see [Account imports](#account-imports) below.
 - KV writes (`put()`, `create()`, `update()`, `delete()`, `purge()`) go through the prefix, as nats.go's do: `$JS.hub.API.$KV.<bucket>.<key>`. nats-server maps `$JS.<domain>.API.$KV.>` back to `$KV.>` in the domain's account, while a plain `$KV.` publish from a leaf node gets no responders. For an account import, import the other account's `$KV.>` under the same prefix (`to: "JS.from-a.API.$KV.>"`), and the subjects of the streams and Object Stores you publish to under their own names. The stored subjects stay `$KV.<bucket>.<key>`, so reads and watches are unchanged for a JetStream domain; through an account import they need the further entries in [Account imports](#account-imports) below.
 - The `domain` shorthand of a KV mirror or source, and `StreamSource::external()`, are independent of the context's prefix: they name where the ORIGIN stream lives. A KV mirror of a bucket in another domain writes through that origin's API, not through the context's prefix.
-- The server version checks (the version-gated stream and consumer fields, `batch()`, `publishScheduled()`, `resetConsumer()`) read the INFO of the server the client is connected to. Through a leaf node that is the leaf node's version, not the version of the hub that answers the JetStream requests: through a 2.12 leaf node `resetConsumer()` is refused with an `UnsupportedFeatureException` before anything is sent, although a 2.14 hub would answer it.
+- No call is decided from the version in the INFO of the server the client is connected to (ADR-44, see [NATS Server Version Requirements](#nats-server-version-requirements)). Through a leaf node that is the leaf node's version, not the version of the hub that answers the JetStream requests, and the requests go out whatever it says: through a 2.12 leaf node a 2.14 hub answers `resetConsumer()`, and the hub's reply, not the leaf node's version, decides a version-gated stream or consumer field, a `batch()` commit and a `publishScheduled()` call too. (2.34.0 to 2.36.7 read the leaf node's version and refused the reset before sending it.)
 
 #### Account imports
 
@@ -2568,10 +3010,14 @@ The calls in this table need one of the four further entries in the config above
 | --- | --- | --- |
 | `response: stream` on the export of `$JS.API.>` | every call with several replies to one request: `fetchBatch()` above 1, `pullConsumer()->handle()`, `directGetBatch()`; on nats-server 2.11 and later also `getAll()` and Object Store `list()`; the `get()` of an object of several chunks | Only the first reply arrives. `fetchBatch()` of 5 returned 1 after 3.0 s (its expiry was 2 s), although the server had delivered all 5 and left 4 pending for nobody. `handle()` handled 1 of 3. `directGetBatch()`, `getAll()` (3 keys) and `list()` (3 objects) threw `JetStreamException` "Direct Get batch for stream "..." stalled: no progress for 6000 ms (received 1 message(s), no end-of-batch marker)" (3000 ms for `directGetBatch()`, whose expiry was 2 s). `get()` of 3 chunks threw `JetStreamException` (503) "JetStream pull request ended with status 503" after 11 s. |
 | import of `$JS.ACK.>` | `ack()`, `nak()`, `term()`, `inProgress()`, `ackSync()`; `nakWithDelay()` by reading (it publishes the same way, `src/JetStream/JetStreamContext.php:4668`) | `ack()`, `nak()`, `term()` and `inProgress()` returned without an error and reached nobody: ORIGIN read 1, 2, 3 and 4 pending acks after the four calls and an ack floor of 0 (with the import: 0, 1, 0, 1 and an ack floor of 3), and a message acked with `ack()` came again after its 1 s ack wait. `ackSync()` failed at once with `NatsException` "No responders for subject $JS.ACK....". |
-| a stream export that covers the delivery subject | `subscribeOrderedConsumer()` and the `watch()` of KeyValue and Object Store (`_INBOX.JS.ORD.`), `keys()` (`_INBOX.KV.KEYS.`), `history()` (`_INBOX.KV.HIST.`), `subscribePushConsumer()` and `subscribeEphemeralPushConsumer()` (`_INBOX.JS.PUSH.`, or the caller's own `deliverSubject`) | Subscriptions and watches received nothing, and nothing reached the error listener in the 12 s watched. `keys()` and `history()` threw `JetStreamException` "Key enumeration stalled: no progress for 2.000 s (collected 0 key(s), replay not caught up)" and "Key history for "theme" stalled: ..." once their progress timeout was over (2 s in the measurement, 5 s by default). |
+| a stream export that covers the delivery subject | `subscribeOrderedConsumer()` and the `watch()` of KeyValue and Object Store (`_INBOX.JS.ORD.`), `keys()` (`_INBOX.KV.KEYS.`), `history()` (`_INBOX.KV.HIST.`), `subscribePushConsumer()` and `subscribeEphemeralPushConsumer()` (`_INBOX.JS.PUSH.`, or the caller's own `deliverSubject`); these are the subjects of the default `inboxPrefix`, another prefix takes the place of `_INBOX` in each (see below) | Subscriptions and watches received nothing, and nothing reached the error listener in the 12 s watched. `keys()` and `history()` threw `JetStreamException` "Key enumeration stalled: no progress for 2.000 s (collected 0 key(s), replay not caught up)" and "Key history for "theme" stalled: ..." once their progress timeout was over (2 s in the measurement, 5 s by default). |
 | import of `$JS.FC.>` | everything on an ordered consumer: `subscribeOrderedConsumer()`, both `watch()`; a push consumer created with `flow_control`, by reading | Delivery stopped after 2.0 MB with no error: 128 of 300 16 KB messages on a replay, and 128 of 200 when they were published one by one while the consumer read. With the import: 300 of 300 and 200 of 200. |
 
-The push side of this client always delivers on one of four fixed literals: `_INBOX.JS.ORD.` for an ordered consumer, ridden by `subscribeOrderedConsumer()` and the `watch()` of KeyValue and Object Store; `_INBOX.KV.KEYS.` for `keys()`; `_INBOX.KV.HIST.` for `history()`; and `_INBOX.JS.PUSH.` for a push subscription without its own delivery subject (`subscribePushConsumer()`, `subscribeEphemeralPushConsumer()`). `NatsOptions::inboxPrefix` (default `_INBOX`, see [Configuration Option Mapping](#configuration-option-mapping)) is only the prefix of the request inbox and does not change any of these. A stream export covering one of them hands the importing account everything published on it, not only what one import's own calls deliver: while a client of ORIGIN watched a bucket of its own, a client of TARGET subscribed directly to `_INBOX.JS.ORD.>` received the same two values as that watch, and none of them without the export. `accounts: [...]` on an export only limits which account may import it, not what that account receives once it does. A push subscription is kept to itself with a `deliverSubject:` of its own, exported to that account alone instead of the whole `_INBOX.JS.PUSH.>`: `subscribePushConsumer(deliverSubject: 'DELIVER.READER.one')` worked with a stream export of `DELIVER.READER.>` alone, and `subscribeEphemeralPushConsumer()` takes the same argument (by reading). `watch()`, `keys()`, `history()` and `subscribeOrderedConsumer()` have no such argument.
+The push side of this client delivers on one of four subjects, here with the default inbox prefix: `_INBOX.JS.ORD.` for an ordered consumer, ridden by `subscribeOrderedConsumer()` and the `watch()` of KeyValue and Object Store; `_INBOX.KV.KEYS.` for `keys()`; `_INBOX.KV.HIST.` for `history()`; and `_INBOX.JS.PUSH.` for a push subscription without its own delivery subject (`subscribePushConsumer()`, `subscribeEphemeralPushConsumer()`). They start with `NatsOptions::inboxPrefix` (default `_INBOX`, see [Configuration Option Mapping](#configuration-option-mapping)), as every inbox of the client does since #283: another prefix gives `<inboxPrefix>.JS.ORD.`, `<inboxPrefix>.KV.KEYS.`, `<inboxPrefix>.KV.HIST.` and `<inboxPrefix>.JS.PUSH.`. A stream export covering one of them hands the importing account everything published on it, not only what one import's own calls deliver: while a client of ORIGIN watched a bucket of its own, a client of TARGET subscribed directly to `_INBOX.JS.ORD.>` received the same two values as that watch, and none of them without the export. `accounts: [...]` on an export only limits which account may import it, not what that account receives once it does. A push subscription is kept to itself with a `deliverSubject:` of its own, exported to that account alone instead of the whole `_INBOX.JS.PUSH.>`: `subscribePushConsumer(deliverSubject: 'DELIVER.READER.one')` worked with a stream export of `DELIVER.READER.>` alone, and `subscribeEphemeralPushConsumer()` takes the same argument (by reading). `watch()`, `keys()`, `history()` and `subscribeOrderedConsumer()` have no such argument.
+
+_Measured for #283 against nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.3 with a stand-in of the change that made the JetStream inboxes follow `inboxPrefix`; not covered by a test of this repository._
+
+An `inboxPrefix` of the importing account's own takes the place of the four `_INBOX.*` stream exports. TARGET's clients connect with `inboxPrefix: 'accI'`, ORIGIN exports one stream, `{ stream: "accI.>", accounts: [TARGET] }`, and TARGET imports it, `{ stream: { account: ORIGIN, subject: "accI.>" } }`, in place of the exports and imports of `_INBOX.JS.ORD.>`, `_INBOX.JS.PUSH.>`, `_INBOX.KV.KEYS.>` and `_INBOX.KV.HIST.>`; the other entries of the config above stay. The 34 calls of that measurement passed on 2.11.17 to 2.15.3, and 33 on 2.10.29, which has no batched Direct Get. The four `_INBOX.*` exports are what a client of TARGET on the default prefix needs, and they hand the deliveries of ORIGIN's own clients to TARGET as well, as above. The prefix export does not: while a client of ORIGIN on the default prefix watched a bucket of its own, a client of TARGET subscribed to `accI.>` received none of the 2 values that watch got (on 2.12.15 and 2.15.3). A client of ORIGIN that sets `inboxPrefix: 'accI'` itself hands them over, 2 of 2, so the prefix of an importing account must be that account's alone.
 
 The export's response threshold (`threshold` on a service export, default 2 minutes, [`server/const.go:237` at nats-server v2.12.15](https://github.com/nats-io/nats-server/blob/v2.12.15/server/const.go#L237)) is how long after a request a reply still reaches the importing account. With `threshold: "2s"`, a `fetchBatch()` of one message with an expiry of 6 s, whose message was published after 4 s, ended with `JetStreamException` (408) "No messages received within timeout" although the message was there. This client's default waits are shorter than the default threshold (a pull waits 3 s, an Object Store download 10 s); a pull given an `expiresMs` above 2 minutes needs a longer threshold (by reading: the 2-minute default was not run).
 
@@ -2616,9 +3062,7 @@ while (hrtime(true) / 1e9 < $deadlineSeconds) {
 
 The connection reads its socket from one fiber at a time. When another fiber is already reading - a `request()` waiting for its reply, a `flush()`, the heartbeat reading the answer to its `PING` - `processIncoming()` and `readIncoming()` wait for that read to finish, bounded by the `Cancellation` you pass, and then return without reading (`0` frames): that read delivered what it read. Before they wait, they still continue the subscriptions a handler failure stopped (see [Handler Failures](#handler-failures)); what they deliver there is not counted. A loop of these calls therefore always lets the event loop run its timers and socket reads, the other fiber's read included. A flush - `flush()`, `rtt()`, `drain()`, `drainSubscription()` - ends as soon as the server answers its `PING`, whichever fiber's read takes the answer, also when that read's dispatch waited before it reached the answer; a flush whose `PING` went out before the connection dropped fails as soon as the reconnect begins, since its answer died with the old socket.
 
-The library's operations that read while they wait for a result of their own - `request()` and `requestMany()`, a `SubscriptionQueue` poll, `fetchBatch()` and `fetchNext()`, `directGetBatch()`, a pull consumer, Key/Value `keys()` and `history()` - end their read, without reading, as soon as their reply comes or anything is delivered to their subscription by whichever fiber's read, and look again: a delivery still under way when their read started (held up in another subscription's handler that awaits, or in the write of a `PONG`), one made in the event-loop hops before their read began, or the one a reconnect they waited for makes. Such an operation also takes what is already queued for its own subscription before it reads or waits for another fiber's read, so it gets its result even while a handler ahead of it - in another fiber, or the very handler the operation runs in when a handler polls a `SubscriptionQueue` of its own - is still running (#179); the reorder is only ever of the operation's own subscription ahead of another subscription's message queued with it, and order within a subscription and between the other subscriptions is unchanged. The take is only of what is already queued when the operation looks: an operation whose own read brings the chunk runs any handler ahead of its message in that read's pass and returns once that handler does, and one started while a reconnect is under way waits for the reconnect first, within its own timeout, then takes a message already queued for it once the connection is back. So does one whose own read started the reconnect, or brought the lame-duck `INFO` that started a failover: it is let go once the reconnect is over, as the operations that joined it are, and takes what the reconnect read for its subscription even while a `Reconnected` listener, or the handler of a lower sid in the delivery after the reconnect, still runs (#202). `request()` and `requestMany()`, whose replies share one inbox, read with no own subscription and are unchanged. Your own reads have no such wake-up: `processIncoming()` and `readIncoming()` read until the server sends something or their cancellation fires. A custom transport's `readLine()` must keep every byte it has not returned when its cancellation ends it, a partial frame included, since the connection cancels reads to wake operations and then reads on; the built-in transports do. A read belongs to the connection it started on: end a pending read when `close()` ends that connection, never return one connection's bytes from a read started on another, and start each `connect()` with fresh buffers, as the built-in transports do. A read that still completes after its connection was replaced or closed is parsed with that connection's parser and handled as the old server's, as the rest of a lame-duck chunk is (item 9): its messages go to the subscriptions still registered, while its `PING`, `PONG`, `INFO` and `-ERR` are not applied to the new connection, and corrupt bytes in it start no recovery of the new one (#205). _Verified by: [OperationReadWakeupTest](tests/Unit/OperationReadWakeupTest.php), [ReadWakeupTest](tests/Unit/ReadWakeupTest.php), [ReadWakeupLifecycleTest](tests/Unit/ReadWakeupLifecycleTest.php), [LateTransportReadTest](tests/Unit/LateTransportReadTest.php)._
-
-A `processIncoming()` or `readIncoming()` made while a lame-duck failover running in a fiber of its own is leaving the connection - one started from a `LameDuck` or `DiscoveredServers` listener, say - waits for that failover within your cancellation and returns 0 without reading (#203). A read of yours that itself brings the lame-duck `INFO` still runs the failover inline and waits for all of it.
+The library's operations that read while they wait for a result of their own - `request()` and `requestMany()`, a `SubscriptionQueue` poll, `fetchBatch()` and `fetchNext()`, `directGetBatch()`, a pull consumer, Key/Value `keys()` and `history()` - end their read, without reading, as soon as their reply comes or anything is delivered to their subscription by whichever fiber's read, and look again: a delivery still under way when their read started (held up in another subscription's handler that awaits, or in the write of a `PONG`), one made in the event-loop hops before their read began, or the one a reconnect they waited for makes. Such an operation also takes what is already queued for its own subscription before it reads or waits for another fiber's read, so it gets its result even while a handler ahead of it - in another fiber, or the very handler the operation runs in when a handler polls a `SubscriptionQueue` of its own - is still running (#179); the reorder is only ever of the operation's own subscription ahead of another subscription's message queued with it, and order within a subscription and between the other subscriptions is unchanged. The take is only of what is already queued when the operation looks: an operation whose own read brings the chunk runs any handler ahead of its message in that read's pass and returns once that handler does, and one started while a reconnect is under way waits for the reconnect first, within its own timeout, then takes a message already queued for it once the connection is back. So does one whose own read started the reconnect: it is let go once the reconnect is over, as the operations that joined it are, and takes what the reconnect read for its subscription even while a `Reconnected` listener, or the handler of a lower sid in the delivery after the reconnect, still runs (#202). `request()` and `requestMany()`, whose replies share one inbox, read with no own subscription and are unchanged. Your own reads have no such wake-up: `processIncoming()` and `readIncoming()` read until the server sends something or their cancellation fires. A custom transport's `readLine()` must keep every byte it has not returned when its cancellation ends it, a partial frame included, since the connection cancels reads to wake operations and then reads on; the built-in transports do. A read belongs to the connection it started on: end a pending read when `close()` ends that connection, never return one connection's bytes from a read started on another, and start each `connect()` with fresh buffers, as the built-in transports do. A read that still completes after its connection was replaced or closed is parsed with that connection's parser and handled as the old server's, as the rest of a chunk is whose connection was replaced or closed while the chunk was handled (item 9): its messages go to the subscriptions still registered, while its `PING`, `PONG`, `INFO` and `-ERR` are not applied to the new connection, and corrupt bytes in it start no recovery of the new one (#205). _Verified by: [OperationReadWakeupTest](tests/Unit/OperationReadWakeupTest.php), [ReadWakeupTest](tests/Unit/ReadWakeupTest.php), [ReadWakeupLifecycleTest](tests/Unit/ReadWakeupLifecycleTest.php), [LateTransportReadTest](tests/Unit/LateTransportReadTest.php)._
 
 The client also applies asynchronous `INFO` updates received after connect, so `serverInfo()` can change during the lifetime of an open connection when the server advertises updated capabilities such as `max_payload` or cluster topology details. An `INFO` whose payload is not a JSON object, broken JSON included, is reported to the `errorListener` and the last server info is kept; the `INFO` the server greets a new connection with fails the connect, or the reconnect attempt, instead. _Verified by: [NatsConnectionTest::testMalformedAsyncInfoDoesNotTearDownTheReadLoop](tests/Unit/NatsConnectionTest.php), [ServerErrorKeepingConnectionTest](tests/Unit/ServerErrorKeepingConnectionTest.php) (`testAnInfoThatIsNotAJsonObjectIsReportedWithoutFailingTheRead`, `testAnInitialInfoThatIsNotAJsonObjectFailsTheConnectAsBrokenJsonDoes`)._
 
@@ -2634,21 +3078,21 @@ Request and pull-fetch timeouts cancel the underlying socket read rather than le
 
 _Verified by: [NatsConnectionTest](tests/Unit/NatsConnectionTest.php) (`testBackoffDelayIsExponential`, `testConnectRotatesServersOnReconnectAttempts`, `testReconnectRetriesWhenResubscribeGetsFatalServerError`, `testReconnectBackoffDelayProgression`, `testReconnectAttemptsExhaustedReturnsClosed`); live: [NatsClientIntegrationTest](tests/Integration/NatsClientIntegrationTest.php) (`testSeveredLiveConnectionMidIdleReconnectsAndResumesDelivery`, `testConnectWithServerRotationFallback`)._
 
-`maxReconnectAttempts: 0` allows no reconnect: a lost connection ends as it does with `reconnectEnabled: false` - Closed, the `Closed` event carrying the error that ended it, and the operation that noticed the loss failing the same way (`Reconnect is disabled` with that error as its previous, or the server's own error for a fatal `-ERR`) - and a lame-duck notice starts no failover (#268). The count is for the whole server pool, not per server: at `0` no other server of the pool is dialled either. Up to 2.31.0 the recovery after a lost connection made one attempt all the same; set `maxReconnectAttempts: 1` to keep that single retry. _Verified by: [ZeroReconnectAttemptsTest](tests/Unit/ZeroReconnectAttemptsTest.php)._
+`maxReconnectAttempts: 0` allows no reconnect: a lost connection ends as it does with `reconnectEnabled: false` - Closed, the `Closed` event carrying the error that ended it, and the operation that noticed the loss failing the same way (`Reconnect is disabled` with that error as its previous, or the server's own error for a fatal `-ERR`). The count is for the whole server pool, not per server: at `0` no other server of the pool is dialled either. Up to 2.31.0 the recovery after a lost connection made one attempt all the same; set `maxReconnectAttempts: 1` to keep that single retry. _Verified by: [ZeroReconnectAttemptsTest](tests/Unit/ZeroReconnectAttemptsTest.php)._
 
 When a connection drops, `reconnectEnabled` is `true` and `maxReconnectAttempts` is above `0`:
 
 1. **Exponential backoff**: delay is computed as `reconnectDelayMs * 2^(attempt - 1)`, capped at `reconnectMaxDelayMs`, with random jitter up to `reconnectJitterMs`.
-2. **Server rotation**: the client cycles through configured servers in order.
+2. **Server rotation**: the client cycles through configured servers in order, then through the servers the cluster advertised (INFO `connect_urls`, listed by `discoveredServers()`). On a connection that starts TLS after the server's INFO (a `tls://` URL, `tlsRequired`, `tlsContext`, or a server whose INFO requires TLS, without `tlsHandshakeFirst`), the client takes discovered servers only from an INFO received inside TLS. The INFO read before the handshake is not authenticated and adds no servers (#307, as in nats.go v1.56.0). nats-server 2.12 and later sends its server list inside TLS right after the first PONG. Against an older server, a client with a single configured URL has no discovered servers until that server sends a later INFO, so configure more than one URL to keep failover. `wss://` and `tlsHandshakeFirst` connections read their INFO inside TLS and keep using it. A server discovered through INFO `connect_urls` is dialled at the entry's address (host and port) only. Its scheme and its credentials are those of the server whose INFO listed it, and an address that is also a configured server's is dialled as that configured entry (#306, as nats.go v1.56.0 does). So the userinfo of an entry (`planted@host:4222`) is never used, a client that keeps its credentials in the server URL (`nats://alice:secret@n1:4222`) sends them to the servers `n1` advertises as well, and behind a `tls://` URL a discovered server is dialled `tls://`. Addresses compare by the host in lower case and the port (4222 when none is given), so a server that lists itself adds no second entry. `discoveredServers()` returns the entries as advertised, without their userinfo. `connectedUrl()` returns the URL dialled: after a failover to a discovered server it shows the credentials that server inherited, as it shows a configured URL's own. _Verified by: [TlsAfterInfoDiscoveryTest](tests/Unit/TlsAfterInfoDiscoveryTest.php), [DiscoveredServerCredentialsTest](tests/Unit/DiscoveredServerCredentialsTest.php)._
 3. **Subscription replay**: all active subscriptions are replayed (SUB commands resent) after reconnect. A subscription removed while the reconnect is between replaying and going live - `unsubscribe()` can then only remove it locally - is unsubscribed on the new connection before it goes live, so the server does not keep delivering to it; an auto-unsubscribe max armed in that window (`unsubscribe($sid, $max)`) is sent there too, counting only what was received before the outage. A `drainSubscription()` issued in that window waits for the reconnect and drains on the new connection, so the messages the server still sends on the re-subscribed sid are delivered. _Verified by: [DrainLifecycleTest](tests/Unit/DrainLifecycleTest.php) (`testSubscriptionRemovedWhileAReconnectReplaysIsUnsubscribedBeforeTheConnectionOpens`, `testAutoUnsubscribeArmedWhileAReconnectReplaysReachesTheServer`, `testAutoUnsubscribeArmedWhileAReconnectReplaysCountsWhatWasReceivedBefore`, `testDrainSubscriptionWhileAReconnectReplaysDeliversWhatTheServerSendsBeforeItsUnsubscribe`)._
 4. **Replay validation**: reconnect does not treat replayed subscriptions as successful if the server immediately answers with a fatal `-ERR` during replay. In that case reconnect keeps retrying until a healthy server accepts the replay or attempts are exhausted. A rejection the server keeps the connection open for, such as a replayed SUB beyond the maximum subscriptions, is reported to the `errorListener` instead, and the reconnect completes (see the `-ERR` kinds below).
 5. **Published messages during reconnect are buffered and replayed**: while a reconnect is in flight, publishes are held in an outbound buffer (up to `reconnectBufferSize`, default 8 MiB, matching nats.go) and flushed in order on a successful reconnect. A plain `publish()` or `publishWithHeaders()` issued on an Open connection writes directly; if that write discovers a dead socket, the frame goes to the same buffer and the publish resolves once it is accepted there, while the reconnect it starts runs on its own: the publish does not wait for the reconnect, with either `waitForReconnect` (#244). A write into a socket the server has already closed is handled the same way, before it is made (#252): the connection reads the socket only while an operation waits for a reply, so the close of a server that stopped while nothing read the connection (a restart, a rolling upgrade, a failover, `docker stop`) stays unread, and a frame written then used to be taken by the socket and reach no server - a publish resolved with its message lost, an `ack()` was lost and its message handled again after `ack_wait`, a request waited for a reply to a frame no server received until its timeout. Before writing a publish, or a request (item 6), the connection now asks the transport whether the server has closed the socket (`Transport\PeerCloseAwareTransportInterface::peerClosed()`, which both built-in transports answer with a peek that reads nothing and does not wait, about half a microsecond), and a yes counts as a write that failed: the publish's frame goes to the reconnect buffer, the request recovers and writes again within its budget, and with reconnect off both fail with `Reconnect is disabled`. The peek sees a close with nothing unread before it; a close behind bytes not read yet - a frame the server sent just before it stopped, over TLS the `close_notify` alert a server sends ahead of its close, over WebSocket its Close frame - is still found by the next read, as before, and a custom transport without the interface is written to as before. _Verified by: [PeerClosedBeforeWriteTest](tests/Unit/PeerClosedBeforeWriteTest.php)._ The same holds for what is built on them: a JetStream `ack()`, `nak()`, `term()` and `inProgress()`, `respond()`, a service's replies, and the intermediate messages of an atomic batch, whose commit, a request, waits for the reconnect and goes out behind them. Before 2.27.1 such a publish ran the whole reconnect inline and wrote again afterwards: with the default policy a caller waited about 100 s for a server that did not come back, and the publish failed with `Reconnect attempts exhausted`. The frame is now subject to what happens to every buffered publish: it is sent after the subscription replay, before the connection is Open again, in the order the frames were accepted - so it may land ahead of frames other fibers buffered during the outage before it noticed the loss, but never ahead of one accepted before it; it is discarded and reported out of band (`Reconnect exhausted: N bytes of buffered publishes were discarded`, then the `Closed` event) when the reconnect gives up or fails authentication; it is discarded without a report by a `disconnect()`, the deliberately lossy close; and after a flush write that failed it is sent again on the next attempt, so it may arrive twice. A frame that fails every write fails every flush, and uses up the reconnect's attempts. A frame the buffer has no room for fails the publish at once with `Connection is not open`, the write's error as its previous one, and the reconnect goes on; a failed write that finds the connection closed, being closed, or closed and reopened since it began fails the publish with its own error, and the frame is not sent on a later connection. Only two waits are left: the original write, and, under sustained publishing while the reconnect flushes, the flush itself - once it has drained the buffer eight times it takes no more frames, and a publish that comes then, this one included, waits for the reconnect to end and is then written to the new connection, or fails if the reconnect closed it (#165). To wait until the frame has gone out, call `flush()`, which waits for the reconnect within `requestTimeoutMs` when `waitForReconnect` is on; for the server's confirmation use a JetStream publish or `ackSync()` - a resolved `ack()` does not mean the server recorded it. These APIs have no timeout or caller cancellation. Requests use the bounded send path described in item 6. _Verified by: [FailedPublishWriteTest](tests/Unit/FailedPublishWriteTest.php); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testAPlainAckWhoseWriteMeetsTheDeadSocketReachesTheRestoredServer`)._ A publish is rejected (throws) only when the buffer is full, when `reconnectBufferSize` is `0` (buffering disabled), when the connection is closed / not reconnecting, or while `disconnect()` or `drain()` is closing it (the reconnect is stopping, so nothing would ever send the buffered bytes). _Verified by: [NatsConnectionTest](tests/Unit/NatsConnectionTest.php) (`testPublishBuffersDuringReconnectAndFlushesOnReconnect`, `testPublishWithHeadersBuffersDuringReconnectAndRecordsOutbound`, `testPublishBufferOverflowThrowsDuringReconnect`)._
-6. **Operations issued during a reconnect wait for it**: `request()`, `requestWithHeaders()`, `requestMany()`, `subscribe()`, `flush()`, `rtt()`, `processIncoming()`/`readIncoming()`, `SubscriptionQueue` polling, `drain()` and `drainSubscription()` wait for an in-flight reconnect within their own timeout instead of failing at once with `Connection is not open`, then run on the new connection. The timeout is one budget: a request's covers the wait, the set-up of the reply inbox, the publish and the reply; `subscribe()`, `flush()`, `rtt()`, `drain()` and `drainSubscription()` use `requestTimeoutMs`; `processIncoming()` is bounded by the cancellation you pass, and without one waits for the whole reconnect; a `SubscriptionQueue` waits within its timeout, so `fetch()`, and `next()` or `fetchAll()` without a timeout, return nothing during a reconnect instead of throwing. An operation whose wait runs out throws a `TimeoutException`. A `drain()` whose budget runs out still closes the connection, and a `drain()` that cannot wait closes it and throws - see [Graceful Drain](#graceful-drain). A reconnect that gives up surfaces its own error (for example `Reconnect attempts exhausted`), though not to the operation whose read brought a lame-duck `INFO` (item 9): that failover reports its failure through the `errorListener` and a `Closed` event, and the operation finds the connection closed when it next looks, failing with `Connection is not open`. A publish buffered during a reconnect yields one event-loop tick. One of the library's operations whose read waited for the reconnect looks again before it reads the new socket, so a pull consumer ends its pulls in flight and pulls again right after the reconnect, not at their deadline, and what those pulls received, or what the server still sends for them, reaches its handler (#187, see [Pull Consumer Batching/Iteration](#pull-consumer-batchingiteration)). A pull consumer run's subscribe of its inbox, before its first pull, waits for a reconnect in flight within one `requestTimeoutMs` for the whole set-up, its `SUB` write and the recovery of a failed write included, and the iterator's `stop()` or `drain()` ends that wait at once, the run returning 0 with no pull issued (#198); draining the client has its own contract (see [Graceful Drain](#graceful-drain)). The waiting is what lets a synchronous application - a queue worker or daemon that only ever awaits one operation at a time - drive a reconnect the heartbeat started in the background: a reconnect advances only while something waits on the event loop, so operations that failed on the spot used to leave it stalled until the process restarted. Operations still fail at once when no reconnect is in flight (a closed connection) and when issued inside the reconnect - called from a connection/error listener while it is in flight, a `Disconnected` listener, say - since the reconnect waits for that listener. Whether an operation is issued inside the reconnect is decided when it is called (#203): one issued before the reconnect began waits for it within its own timeout, even when the fiber that called it goes on to run that reconnect, as a `LameDuck` or `DiscoveredServers` listener's fiber does for an inline failover (item 9); `waitForReconnect: false` and a close still end it at once. A `Reconnected` listener runs once the reconnect is over, and its operations run as usual: one that finds the new connection gone already reconnects it again (see item 8). A connection/error listener must not await a future kept from before the reconnect whose operation now waits for that reconnect: the reconnect waits for the listener, so the two wait for each other, a `request()` until its own timeout, `connect()` and a read without a cancellation for good. Only an operation issued inside the reconnect is refused; where an existing future is awaited later cannot be told. Your own `processIncoming()` or `readIncoming()` whose read is the first to notice a dead connection runs the reconnect itself and waits for all of it. One of the library's operations whose own read is the first to notice - a `request()` or `requestMany()`, a `SubscriptionQueue` poll, `fetchBatch()`, `fetchNext()` or `directGetBatch()`, a pull consumer, Key/Value `keys()` or `history()`: every operation that reads for a result of its own - or whose read brings a lame-duck `INFO` (item 9), or a chunk that fails to parse (an unknown control line, a malformed `MSG`, a frame over the server's bound: a server or proxy bug; the frames ahead of the bad bytes are delivered first, #195), starts the reconnect and waits for it only within its own timeout, like a failed write does: it times out while the reconnect carries on, or returns the result that a delivery still under way brings during the outage, and with `waitForReconnect: false` it fails at once with `Connection is not open`, the read's error as its previous (none for a lame-duck `INFO`). Such a read also waits only until the reconnect is over, as an operation that joined it does: not for the `Reconnected` listener, nor for the delivery of what the reconnect read, which go on in the reconnect's fiber (#202, item 8); its operation then looks again, takes what is queued for its own subscription, or reads its reply on the new socket. A failed write still waits for all of the reconnect within its timeout. A `requestMany()` or `fetchBatch()` (and so `fetchNext()`) whose read fails that way, or because the reconnect gave up or reconnect is off, or because it brought a fatal `-ERR` (see the `-ERR` kinds below), returns the replies or the partial batch it has received, and throws the read's error only when it has received nothing. A pull consumer run whose read fails that way, or because the reconnect gave up or reconnect is off, or whose pull's write fails because the reconnect it ran gave up or reconnect is off, hands its handler what its pulls have received, in order, and `handle()` then throws that error (#197, see [Pull Consumer Batching/Iteration](#pull-consumer-batchingiteration)), and so does a finite run whose read meets a fatal `-ERR` or a `PONG` the socket would not take. An infinite run whose read meets one with waiting enabled goes on instead, as it goes on after a lost connection: the error goes to the `errorListener` and the logger, the handler gets what the pulls held as part of the run, and the run pulls again on the new connection once the reconnect is done; a reconnect that gives up ends the run, with the frame's error when it gave up while that read was still waiting for it, and with `Reconnect attempts exhausted` when it gave up later, as after a lost connection (#210). A `flush()`, `rtt()` or `drainSubscription()` flush whose own read is the first to notice fails with `Connection lost before the server answered the PING` as soon as the reconnect's first attempt ends the dead connection's `PONG`s, as one waiting for a reconnect another fiber runs does, or at once with `Connection is not open` when waiting is disabled; `drainSubscription()` reports that and removes the subscription while the reconnect runs on. An operation that times out before such a reconnect gives up does not see `Reconnect attempts exhausted`: the `Closed` event carries it. A `request()`, `requestWithHeaders()` or `requestMany()` whose own PUB/HPUB write is the first to notice also waits within its original budget, or fails at once with `Connection is not open` when waiting is disabled. It retries at most once after recovery, rechecking the deadline and shared reply inbox before writing; it never enters the reconnect publish buffer and is never retried after timeout or cancellation. Inline socket write backpressure is included in this budget. A transport write already started can finish after the caller times out or cancels, so either outcome can still have server-side effects. `requestMany()` throws `TimeoutException` if the send cannot complete within its budget; after a successful send, its collection timeout returns the replies collected, possibly none. A `subscribe()`, `flush()` or `rtt()` whose own write is the first to notice starts the reconnect and waits for it the same way, within its timeout, and a `subscribe()` then runs on the new connection; so does the request whose write of the reply inbox's SUB is the first to notice, within the request's own timeout and cancellation (#194), never sent once that budget has run out; a `flush()` or `rtt()` fails anyway, with `Connection lost before the server answered the PING`, since what it was to confirm went to the dead connection. `unsubscribe()` does not throw on a dead socket - the server dropped the subscription with the connection - and leaves the reconnect to the next operation that needs the socket. Set `waitForReconnect: false` to fail fast instead. _Verified by: [WaitForReconnectTest](tests/Unit/WaitForReconnectTest.php), [FailedControlWriteTest](tests/Unit/FailedControlWriteTest.php), [FailedRequestWriteTest](tests/Unit/FailedRequestWriteTest.php), [OperationReadReconnectTest](tests/Unit/OperationReadReconnectTest.php), [OperationReadReconnectLifecycleTest](tests/Unit/OperationReadReconnectLifecycleTest.php), [OperationReadLameDuckFailoverTest](tests/Unit/OperationReadLameDuckFailoverTest.php), [PullConsumerConnectionLossTest](tests/Unit/PullConsumerConnectionLossTest.php), [PullConsumerConnectionEndingFrameTest](tests/Unit/PullConsumerConnectionEndingFrameTest.php); live: [NatsClientIntegrationTest](tests/Integration/NatsClientIntegrationTest.php) (`testRequestIssuedDuringReconnectWaitsForItAgainstALiveServer`, `testSubscribeIssuedDuringReconnectDeliversAfterItAgainstALiveServer`, `testRequestDuringReconnectFailsFastAgainstALiveServerWhenWaitingIsDisabled`, `testDrainDuringReconnectDeliversBufferedPublishesAgainstALiveServer`), [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamPublishDuringReconnectWaitsForTheAckAgainstALiveServer`, `testJetStreamFetchDuringReconnectWaitsForItAgainstALiveServer`); [features/resilience/client_resilience.feature](features/resilience/client_resilience.feature)._ `fetchBatch()` / `fetchNext()` share their expiry plus a second across setup, recovery and collection, while batched Direct Get uses that interval as a renewable no-progress budget; these batch setup waits are not capped by `requestTimeoutMs`. Their own failed PUB writes obey `waitForReconnect` too (#188).
+6. **Operations issued during a reconnect wait for it**: `request()`, `requestWithHeaders()`, `requestMany()`, `subscribe()`, `flush()`, `rtt()`, `processIncoming()`/`readIncoming()`, `SubscriptionQueue` polling, `drain()` and `drainSubscription()` wait for an in-flight reconnect within their own timeout instead of failing at once with `Connection is not open`, then run on the new connection. The timeout is one budget: a request's covers the wait, the set-up of the reply inbox, the publish and the reply; `subscribe()`, `flush()`, `rtt()`, `drain()` and `drainSubscription()` use `requestTimeoutMs`; `processIncoming()` is bounded by the cancellation you pass, and without one waits for the whole reconnect; a `SubscriptionQueue` waits within its timeout, so `fetch()`, and `next()` or `fetchAll()` without a timeout, return nothing during a reconnect instead of throwing. An operation whose wait runs out throws a `TimeoutException`. A `drain()` whose budget runs out still closes the connection, and a `drain()` that cannot wait closes it and throws - see [Graceful Drain](#graceful-drain). A reconnect that gives up surfaces its own error (for example `Reconnect attempts exhausted`). A publish buffered during a reconnect yields one event-loop tick. One of the library's operations whose read waited for the reconnect looks again before it reads the new socket, so a pull consumer ends its pulls in flight and pulls again right after the reconnect, not at their deadline, and what those pulls received, or what the server still sends for them, reaches its handler (#187, see [Pull Consumer Batching/Iteration](#pull-consumer-batchingiteration)). A pull consumer run's subscribe of its inbox, before its first pull, waits for a reconnect in flight within one `requestTimeoutMs` for the whole set-up, its `SUB` write and the recovery of a failed write included, and the iterator's `stop()` or `drain()` ends that wait at once, the run returning 0 with no pull issued (#198); draining the client has its own contract (see [Graceful Drain](#graceful-drain)). The waiting is what lets a synchronous application - a queue worker or daemon that only ever awaits one operation at a time - drive a reconnect the heartbeat started in the background: a reconnect advances only while something waits on the event loop, so operations that failed on the spot used to leave it stalled until the process restarted. Operations still fail at once when no reconnect is in flight (a closed connection) and when issued inside the reconnect - called from a connection/error listener while it is in flight, a `Disconnected` listener, say - since the reconnect waits for that listener. Whether an operation is issued inside the reconnect is decided when it is called (#203): one issued before the reconnect began waits for it within its own timeout, even when the fiber that called it goes on to run that reconnect; `waitForReconnect: false` and a close still end it at once. A `Reconnected` listener runs once the reconnect is over, and its operations run as usual: one that finds the new connection gone already reconnects it again (see item 8). A connection/error listener must not await a future kept from before the reconnect whose operation now waits for that reconnect: the reconnect waits for the listener, so the two wait for each other, a `request()` until its own timeout, `connect()` and a read without a cancellation for good. Only an operation issued inside the reconnect is refused; where an existing future is awaited later cannot be told. Your own `processIncoming()` or `readIncoming()` whose read is the first to notice a dead connection runs the reconnect itself and waits for all of it. One of the library's operations whose own read is the first to notice - a `request()` or `requestMany()`, a `SubscriptionQueue` poll, `fetchBatch()`, `fetchNext()` or `directGetBatch()`, a pull consumer, Key/Value `keys()` or `history()`: every operation that reads for a result of its own - or whose read brings a chunk that fails to parse (an unknown control line, a malformed `MSG`, a frame over the server's bound: a server or proxy bug; the frames ahead of the bad bytes are delivered first, #195), starts the reconnect and waits for it only within its own timeout, like a failed write does: it times out while the reconnect carries on, or returns the result that a delivery still under way brings during the outage, and with `waitForReconnect: false` it fails at once with `Connection is not open`, the read's error as its previous. Such a read also waits only until the reconnect is over, as an operation that joined it does: not for the `Reconnected` listener, nor for the delivery of what the reconnect read, which go on in the reconnect's fiber (#202, item 8); its operation then looks again, takes what is queued for its own subscription, or reads its reply on the new socket. A failed write still waits for all of the reconnect within its timeout. A `requestMany()` or `fetchBatch()` (and so `fetchNext()`) whose read fails that way, or because the reconnect gave up or reconnect is off, or because it brought a fatal `-ERR` (see the `-ERR` kinds below), returns the replies or the partial batch it has received, and throws the read's error only when it has received nothing. A pull consumer run whose read fails that way, or because the reconnect gave up or reconnect is off, or whose pull's write fails because the reconnect it ran gave up or reconnect is off, hands its handler what its pulls have received, in order, and `handle()` then throws that error (#197, see [Pull Consumer Batching/Iteration](#pull-consumer-batchingiteration)), and so does a finite run whose read meets a fatal `-ERR` or a `PONG` the socket would not take. An infinite run whose read meets one with waiting enabled goes on instead, as it goes on after a lost connection: the error goes to the `errorListener` and the logger, the handler gets what the pulls held as part of the run, and the run pulls again on the new connection once the reconnect is done; a reconnect that gives up ends the run, with the frame's error when it gave up while that read was still waiting for it, and with `Reconnect attempts exhausted` when it gave up later, as after a lost connection (#210). A `flush()`, `rtt()` or `drainSubscription()` flush whose own read is the first to notice fails with `Connection lost before the server answered the PING` as soon as the reconnect's first attempt ends the dead connection's `PONG`s, as one waiting for a reconnect another fiber runs does, or at once with `Connection is not open` when waiting is disabled; `drainSubscription()` reports that and removes the subscription while the reconnect runs on. An operation that times out before such a reconnect gives up does not see `Reconnect attempts exhausted`: the `Closed` event carries it. A `request()`, `requestWithHeaders()` or `requestMany()` whose own PUB/HPUB write is the first to notice also waits within its original budget, or fails at once with `Connection is not open` when waiting is disabled. It retries at most once after recovery, rechecking the deadline and shared reply inbox before writing; it never enters the reconnect publish buffer and is never retried after timeout or cancellation. Inline socket write backpressure is included in this budget. A transport write already started can finish after the caller times out or cancels, so either outcome can still have server-side effects. `requestMany()` throws `TimeoutException` if the send cannot complete within its budget; after a successful send, its collection timeout returns the replies collected, possibly none. A `subscribe()`, `flush()` or `rtt()` whose own write is the first to notice starts the reconnect and waits for it the same way, within its timeout, and a `subscribe()` then runs on the new connection; so does the request whose write of the reply inbox's SUB is the first to notice, within the request's own timeout and cancellation (#194), never sent once that budget has run out; a `flush()` or `rtt()` fails anyway, with `Connection lost before the server answered the PING`, since what it was to confirm went to the dead connection. `unsubscribe()` does not throw on a dead socket - the server dropped the subscription with the connection - and leaves the reconnect to the next operation that needs the socket. Set `waitForReconnect: false` to fail fast instead. _Verified by: [WaitForReconnectTest](tests/Unit/WaitForReconnectTest.php), [FailedControlWriteTest](tests/Unit/FailedControlWriteTest.php), [FailedRequestWriteTest](tests/Unit/FailedRequestWriteTest.php), [OperationReadReconnectTest](tests/Unit/OperationReadReconnectTest.php), [OperationReadReconnectLifecycleTest](tests/Unit/OperationReadReconnectLifecycleTest.php), [PullConsumerConnectionLossTest](tests/Unit/PullConsumerConnectionLossTest.php), [PullConsumerConnectionEndingFrameTest](tests/Unit/PullConsumerConnectionEndingFrameTest.php); live: [NatsClientIntegrationTest](tests/Integration/NatsClientIntegrationTest.php) (`testRequestIssuedDuringReconnectWaitsForItAgainstALiveServer`, `testSubscribeIssuedDuringReconnectDeliversAfterItAgainstALiveServer`, `testRequestDuringReconnectFailsFastAgainstALiveServerWhenWaitingIsDisabled`, `testDrainDuringReconnectDeliversBufferedPublishesAgainstALiveServer`), [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamPublishDuringReconnectWaitsForTheAckAgainstALiveServer`, `testJetStreamFetchDuringReconnectWaitsForItAgainstALiveServer`); [features/resilience/client_resilience.feature](features/resilience/client_resilience.feature)._ `fetchBatch()` / `fetchNext()` share their expiry plus a second across setup, recovery and collection, while batched Direct Get uses that interval as a renewable no-progress budget; these batch setup waits are not capped by `requestTimeoutMs`. Their own failed PUB writes obey `waitForReconnect` too (#188).
 7. **Closing stops a reconnect promptly**: `disconnect()` and `drain()` stop an in-flight reconnect at once. They cut its backoff delay short and stop its dial - Amp's retry pauses between refused attempts included - and a step of its handshake fails as soon as they close the socket. Both then wait for that reconnect, or a `connect()` still dialling, to end before they return, so a `connect()` issued after the close dials afresh. A `Reconnected` listener is not part of the reconnect: it runs once the reconnect is over, and they do not wait for one still running. A custom transport that cannot stop its dial - one that does not implement `CancellableDialTransportInterface` - is waited for, up to `connectTimeoutMs`. A `connect()` issued while the close is still winding the reconnect down fails at once, because the close wins, and a close called from a connection/error listener inside the reconnect does not wait for it. A reconnect stopped this way reports no exhaustion - the close is the caller's - and delivers nothing: what is queued is the close's to deliver (`drain()`) or discard (`disconnect()`). A `disconnect()` also wins over a `connect()` that is still dialling or retrying its first dial, the last retry included. And a read, write or heartbeat that fails on a connection you have since closed and reopened leaves the new connection alone. A reconnect the server refuses to authenticate reports the buffered publishes it discards, as one that runs out of attempts does. Every close is announced with one `Closed` event, also when a `disconnect()` - or a `drain()` running out of time - comes while a connect or reconnect that gave up is still closing the socket: that path announces it. So is a close the heartbeat makes when it gives up with reconnect off or `maxReconnectAttempts: 0` while its previous PONG read, or a PING write, is still pending: that read or write then fails on the closed connection and leaves it alone, where up to 2.31.0 it closed it again and the listener heard a second `Closed`, carrying `Socket closed by peer (EOF)` (#268). _Verified by: [DrainLifecycleTest](tests/Unit/DrainLifecycleTest.php) (`testConnectRightAfterADrainThatRanOutOfTimeSucceeds`, `testDisconnectDuringTheLastReconnectBackoffDoesNotReportExhaustion`, `testDrainWaitingForAReconnectThatFailsAuthenticationEndsClosedAndReportsTheDiscardedPublishes`), [CloseIntentTest](tests/Unit/CloseIntentTest.php), [ZeroReconnectAttemptsTest](tests/Unit/ZeroReconnectAttemptsTest.php) (`testMissedPingsMakeNoDialAndCloseOnceWithTheCause`, `testAHeartbeatTimerThatGivesUpMakesNoDialAndClosesOnceWithTheCause`, `testAPingWriteThatFailsAfterTheConnectionEndedMakesNoSecondClose`), [AmpSocketTransportTest](tests/Unit/AmpSocketTransportTest.php) and [WebSocketTransportTest](tests/Unit/WebSocketTransportTest.php) (`testDialStoppedDuringTheRetryPause...`)._
-8. **Connection listeners hear of a reconnect once it is over**: a reconnect announces the new connection - `Reconnected`, or `Connected` when it completed a failed initial `connect()` - once it is over, after letting go of the operations that waited for it. Those operations, a `connect()` that joined the reconnect and publishes parked on its flush may then run while the listener is still busy; an operation whose own read or write was the first to notice the dead connection, or whose read brings a lame-duck `INFO` (item 9), and which so started the reconnect, returns after the listener when it waits for the reconnect to its end - your own `processIncoming()` or `readIncoming()` always does, and so does one of the library's operations whose write started it, while its timeout lasts and nothing else ends its wait (see item 6) - unless the announcement is delivered from the event loop, see below. One of the library's operations whose read started the reconnect, or brought the `INFO` that started the failover, is let go when the reconnect is over, with the operations that joined it, and no longer waits for the listener or for the delivery of what the reconnect read (#202): a slow listener, or the handler of a lower sid in that delivery, used to make such an operation time out with its message queued, or its reply on the new socket, and a `request()`'s reply was then lost. The listener and that delivery go on in the reconnect's fiber. A request's reply already queued on the shared request inbox behind such a handler still waits for that handler. A `drain()` that waited for the reconnect may therefore drain and close the connection while the listener still runs; a `publish()` whose failed write started the reconnect is not caught out by that, since its frame went to the reconnect buffer and was flushed before the connection opened (#244) - see [Graceful Drain](#graceful-drain). A close the listener makes takes over what the reconnect read, even one still under way when the listener returns: `drain()` delivers it, `disconnect()` discards it, though a read that receives anything during the close still delivers it with what it received, as any read does. What the listener calls runs as it would anywhere else: an operation that finds the new connection gone already reconnects it again, and the listener hears `Disconnected` and `Reconnected` - or one `Closed`, if that reconnect gives up - while its call is still running. An open announced while another `Connected` or `Reconnected` call is under way - typically the call whose operation had to reconnect - is delivered from the event loop rather than from that operation, so that listener calls do not nest one level deeper with every connection a flapping server drops; that operation then goes on at once, and the messages the reconnect read can reach their subscription handlers before the listener hears of the connection. The listener hears of a connection only while it is still the open one: one closed, being closed, replaced or lost before the listener could be told is not announced, and when it was lost, neither is its loss, so a `Reconnected` listener always finds the connection Open and never hears of it after the `Closed` that ended it. The logger records every transition all the same. Do not hold a lock across an await on the same connection in such a listener: a call nested in it may need that lock. When a `Connected` listener lets the new connection die and returns with the next reconnect in flight, the `connect()` that dialled fails with `Connect was aborted before the connection opened`, while a `connect()` that joined it has already succeeded; the connection comes back once that reconnect is done. _Verified by: [ReconnectedListenerTest](tests/Unit/ReconnectedListenerTest.php), [OperationRecoveryCompletionTest](tests/Unit/OperationRecoveryCompletionTest.php), [DrainLifecycleTest](tests/Unit/DrainLifecycleTest.php) (`testDrainDoesNotWaitForASlowReconnectedListener`, `testSupervisorReconnectingAfterADrainFromAReconnectedListenerOpensANewConnection`)._
-9. **Lame-duck failover**: a server about to shut down says so with an async `INFO` carrying `"ldm":true` (lame duck mode), usually naming the servers still available in `connect_urls`. The connection emits `LameDuck` (after `DiscoveredServers`, when the `INFO`'s `connect_urls` differ from the last ones seen) and, when reconnect is enabled and the pool holds more than one server, fails over to another one at once instead of waiting for the server to close the connection. The failover is a reconnect like any other (`Disconnected`, then `Reconnected`, the subscriptions replayed, buffered publishes flushed), and where it runs depends on the read that brought the `INFO`. The rest of the chunk the `INFO` came in is handled for the connection it was read on: its messages are delivered to their subscriptions, a late reply on the request inbox included, which does not count as the new server's confirmation of the replayed inbox, while its `PING`, `PONG`, `INFO` and `-ERR` frames are the old server's and are not applied to the new connection - the `PING` gets no `PONG` on it, the `PONG` confirms nothing on it, the `INFO` neither replaces the new server's info nor starts a second failover, and an `-ERR` among them is reported through the `errorListener` (`The server the connection left sent an error frame: ...`) without failing the read. A `LameDuck` listener that closes the connection itself (`disconnect()`, say) leaves no failover to run, and the rest of the chunk is the closed connection's: its `PING` gets no `PONG` on the closed socket, and its messages go with the connection, as what a `disconnect()` discards does. Your own `processIncoming()` or `readIncoming()`, a serving loop's read and the heartbeat's run it inline and return once it is over, the connection on the other server or ended because no server could be reached, which the `errorListener` and a `Closed` event report. The read of one of the library's operations (a `request()` waiting for its reply, a `SubscriptionQueue` poll, a fetch, a `flush()` waiting for its `PONG`) starts it in a fiber of its own and waits for it only within the operation's timeout, and only until the failover is over, not for the `Reconnected` listener or the delivery after it (#202), as for a reconnect its read starts (item 6): the operation times out at its deadline, or returns what is delivered meanwhile, and with `waitForReconnect: false` fails at once with `Connection is not open`, unless what it waits for came in the same read (a flush's `PONG`, ahead of the `INFO` or behind it; a request's reply), a `requestMany()` or `fetchBatch()` returning what it has received instead, and a pull consumer run handing its handler what its pulls received before `handle()` throws (#197); the failover carries on and is announced once it is over, or reports its failure through the `errorListener` and a `Closed` event. That report is made once on either path: a refused authentication is reported by the reconnect itself, as for any reconnect, and the failover does not report it again, while `Reconnect attempts exhausted` is the failover's own report (#201). The same holds when bytes behind the `INFO` in the same chunk fail to parse: the failover still runs in a fiber of its own, and the recovery of the corrupt stream joins it within the operation's wait (#195); up to 2.26.0 that read ran the failover inline. A `PONG` behind the `INFO` still answers the leaving connection's `PING` until the failover dials. With reconnect disabled, `maxReconnectAttempts: 0`, or a pool of one, there is no failover, and the chunk is handled as any other. An operation that a `DiscoveredServers` or `LameDuck` listener starts and does not await waits for the failover within its own timeout and runs on the new server, whichever read brought the `INFO` (#203): it is no longer refused with `Connection is not open` because the listener's fiber then runs the failover inline, and a `processIncoming()` or `readIncoming()` it starts no longer reads the leaving socket ahead of a failover in a fiber of its own, the client's own close of that socket reported as `Socket closed by peer (EOF)`. Such a read, made while that failover is leaving the connection, waits for it within its cancellation (or its operation's wake-up) and returns 0 without reading either socket, also while the `Reconnected` listener still runs; with `waitForReconnect: false` it fails at once with `Connection is not open`. A mark left for an older connection does not hold up reads of the new one, and a drain's flush still reads the connection it drains. The failover starts once these listeners return, so an operation a listener awaits still runs on the leaving server, and so can one it started if the listener suspends before it returns. _Verified by: [ListenerOperationFailoverTest](tests/Unit/ListenerOperationFailoverTest.php), [LameDuckAuthenticationReportingTest](tests/Unit/LameDuckAuthenticationReportingTest.php), [LameDuckChunkRemainderTest](tests/Unit/LameDuckChunkRemainderTest.php), [OperationReadLameDuckFailoverTest](tests/Unit/OperationReadLameDuckFailoverTest.php), [PullConsumerConnectionLossTest](tests/Unit/PullConsumerConnectionLossTest.php) (`testARunWhoseReadFailsWithTheConnectionGoingHandsTheHandlerWhatItsPullReceivedFirst`), [ReconnectedListenerTest](tests/Unit/ReconnectedListenerTest.php) (`testLameDuckInfoReadInAReconnectedListenerFailsOver`, `testPingBehindALameDuckInfoReadInAReconnectedListenerIsNotAnsweredOnTheNewConnection`), [NatsConnectionTest](tests/Unit/NatsConnectionTest.php) (`testConnectionListenerReceivesLameDuckAndDiscoveredServers`, `testLameDuckWithFailoverEmitsErrorWhenRecoveryFails`)._
+8. **Connection listeners hear of a reconnect once it is over**: a reconnect announces the new connection - `Reconnected`, or `Connected` when it completed a failed initial `connect()` - once it is over, after letting go of the operations that waited for it. Those operations, a `connect()` that joined the reconnect and publishes parked on its flush may then run while the listener is still busy; an operation whose own read or write was the first to notice the dead connection, and which so started the reconnect, returns after the listener when it waits for the reconnect to its end - your own `processIncoming()` or `readIncoming()` always does, and so does one of the library's operations whose write started it, while its timeout lasts and nothing else ends its wait (see item 6) - unless the announcement is delivered from the event loop, see below. One of the library's operations whose read started the reconnect is let go when the reconnect is over, with the operations that joined it, and no longer waits for the listener or for the delivery of what the reconnect read (#202): a slow listener, or the handler of a lower sid in that delivery, used to make such an operation time out with its message queued, or its reply on the new socket, and a `request()`'s reply was then lost. The listener and that delivery go on in the reconnect's fiber. A request's reply already queued on the shared request inbox behind such a handler still waits for that handler. A `drain()` that waited for the reconnect may therefore drain and close the connection while the listener still runs; a `publish()` whose failed write started the reconnect is not caught out by that, since its frame went to the reconnect buffer and was flushed before the connection opened (#244) - see [Graceful Drain](#graceful-drain). A close the listener makes takes over what the reconnect read, even one still under way when the listener returns: `drain()` delivers it, `disconnect()` discards it, though a read that receives anything during the close still delivers it with what it received, as any read does. What the listener calls runs as it would anywhere else: an operation that finds the new connection gone already reconnects it again, and the listener hears `Disconnected` and `Reconnected` - or one `Closed`, if that reconnect gives up - while its call is still running. An open announced while another `Connected` or `Reconnected` call is under way - typically the call whose operation had to reconnect - is delivered from the event loop rather than from that operation, so that listener calls do not nest one level deeper with every connection a flapping server drops; that operation then goes on at once, and the messages the reconnect read can reach their subscription handlers before the listener hears of the connection. The listener hears of a connection only while it is still the open one: one closed, being closed, replaced or lost before the listener could be told is not announced, and when it was lost, neither is its loss, so a `Reconnected` listener always finds the connection Open and never hears of it after the `Closed` that ended it. The logger records every transition all the same. Do not hold a lock across an await on the same connection in such a listener: a call nested in it may need that lock. When a `Connected` listener lets the new connection die and returns with the next reconnect in flight, the `connect()` that dialled fails with `Connect was aborted before the connection opened`, while a `connect()` that joined it has already succeeded; the connection comes back once that reconnect is done. _Verified by: [ReconnectedListenerTest](tests/Unit/ReconnectedListenerTest.php), [OperationRecoveryCompletionTest](tests/Unit/OperationRecoveryCompletionTest.php), [DrainLifecycleTest](tests/Unit/DrainLifecycleTest.php) (`testDrainDoesNotWaitForASlowReconnectedListener`, `testSupervisorReconnectingAfterADrainFromAReconnectedListenerOpensANewConnection`)._
+9. **Lame duck mode**: a server about to shut down says so with an async `INFO` carrying `"ldm":true` (lame duck mode), usually naming the servers still available in `connect_urls`. The connection emits `LameDuck`, once per connection (after `DiscoveredServers`, when the `INFO`'s `connect_urls`, compared without their entries' userinfo, differ from the last ones seen), keeps `serverInfo()->lameDuckMode` set, and does nothing else: it stays on that server until the server closes it (#265). nats-server keeps its clients' connections for a grace period after the notice (`lame_duck_grace_period`, 10 s by default) and then closes them one at a time over its `lame_duck_duration` (2 minutes by default), so the replies already on their way when the client reads the notice still come. The close is then a lost connection like any other: the reconnect runs (`Disconnected`, then `Reconnected`, the subscriptions replayed, buffered publishes flushed) and dials the other servers of the pool, those the `INFO` named included. nats.go, nats.java, nats.js and nats.py do not reconnect on the notice either; they only report it. Up to 2.37.0 the client failed over at the notice when reconnect was on and the pool held more than one server (#47): that closed the socket a reply was coming on, and the operation whose read brought the notice lost its reply whenever the reply came in a later read than the `INFO` - a `request()`, or a JetStream `publish()` whose message the server had stored, timed out at its deadline, and a fetch ended with a 408 and its message came again only after `ack_wait`. A frame that a read brings is handled for the connection it was read on: when a listener of the `INFO`'s events (`DiscoveredServers`, `LameDuck`) suspends and the connection is replaced meanwhile, or the `LameDuck` listener closes the connection itself (`disconnect()`, say), the rest of the chunk is the old connection's - its messages are delivered to the subscriptions still registered, a late reply on the request inbox included, which does not count as the new server's confirmation of the replayed inbox, while its `PING` gets no `PONG`, its `PONG` confirms nothing, its `INFO` does not replace the new server's info, and an `-ERR` among them is reported through the `errorListener` (`The server the connection left sent an error frame: ...`) without failing the read; after a close, its messages go with the connection, as what a `disconnect()` discards does. _Verified by: [LameDuckNoticeKeepsTheConnectionTest](tests/Unit/LameDuckNoticeKeepsTheConnectionTest.php), [LameDuckChunkRemainderTest](tests/Unit/LameDuckChunkRemainderTest.php), [LateTransportReadTest](tests/Unit/LateTransportReadTest.php), [NatsConnectionTest](tests/Unit/NatsConnectionTest.php) (`testConnectionListenerReceivesLameDuckAndDiscoveredServers`)._
 
-**A JetStream publish lost with its connection.** A JetStream `publish()` is a request: its frame goes out once, and the request then waits for the PubAck. When the connection drops after the frame went out and before the ack came, the reconnect replays the reply inbox and the request reads on, on the new socket (item 6). If the server that took the frame was the stream's leader and went down with the connection, no ack can come any more, and by default the publish waits out the rest of `requestTimeoutMs` and throws a `TimeoutException`: the outcome is unknown, so publish again with the same `msgId` to settle it. With `resendJetStreamPublishOnReconnect: true`, a publish that carries a `msgId` does that itself, at once (#249): once the reconnect or lame-duck failover is over, it writes the same frame (subject, payload, headers, reply subject) on the new connection, within its own timeout, and whichever reply comes first resolves it. The `Nats-Msg-Id` makes the second copy harmless: a message the stream already stored is answered with a PubAck whose `duplicate` is `true`, which callers should treat as success. A `409 duplicate message id is in process` (err_code 10158, NATS 2.11+) answering the second frame means the first is still being stored: the publish keeps waiting for the first frame's ack, and ends with the `TimeoutException` if none comes. The frame goes out a second time at most once per publish attempt, only when the connection was replaced (never because the ack is slow), and the second write is logged at `info` (`NATS request sent again on the new connection`, with the subject and the connection generations, never the payload). A publish whose own read notices the lost connection with `waitForReconnect: false` still fails at once with `Connection is not open`. Publishes without a `msgId`, plain requests, other JetStream API calls, atomic batches and Key/Value or Object Store writes are never sent again. Two limits keep the option off by default: the stream's `duplicate_window` must be longer than the request timeout (the 2-minute default is), and on a NATS 2.10 cluster a new stream leader can take a publish before it has applied what the old leader replicated, so a copy may be stored twice there. _Verified by: [JetStreamPublishResendOnReconnectTest](tests/Unit/JetStreamPublishResendOnReconnectTest.php)._
+**A JetStream publish lost with its connection.** A JetStream `publish()` is a request: its frame goes out once, and the request then waits for the PubAck. When the connection drops after the frame went out and before the ack came, the reconnect replays the reply inbox and the request reads on, on the new socket (item 6). If the server that took the frame was the stream's leader and went down with the connection, no ack can come any more, and by default the publish waits out the rest of `requestTimeoutMs` and throws a `TimeoutException`: the outcome is unknown, so publish again with the same `msgId` to settle it. With `resendJetStreamPublishOnReconnect: true`, a publish that carries a `msgId` does that itself, at once (#249): once the reconnect is over, it writes the same frame (subject, payload, headers, reply subject) on the new connection, within its own timeout, and whichever reply comes first resolves it. The `Nats-Msg-Id` makes the second copy harmless: a message the stream already stored is answered with a PubAck whose `duplicate` is `true`, which callers should treat as success. A `409 duplicate message id is in process` (err_code 10158, NATS 2.11+) answering the second frame means the first is still being stored: the publish keeps waiting for the first frame's ack, and ends with the `TimeoutException` if none comes. The frame goes out a second time at most once per publish attempt, only when the connection was replaced (never because the ack is slow), and the second write is logged at `info` (`NATS request sent again on the new connection`, with the subject and the connection generations, never the payload). A publish whose own read notices the lost connection with `waitForReconnect: false` still fails at once with `Connection is not open`. Publishes without a `msgId`, plain requests, other JetStream API calls, atomic batches and Key/Value or Object Store writes are never sent again. Two limits keep the option off by default: the stream's `duplicate_window` must be longer than the request timeout (the 2-minute default is), and on a NATS 2.10 cluster a new stream leader can take a publish before it has applied what the old leader replicated, so a copy may be stored twice there. _Verified by: [JetStreamPublishResendOnReconnectTest](tests/Unit/JetStreamPublishResendOnReconnectTest.php)._
 
 Server `-ERR` frames come in three kinds:
 
@@ -2750,7 +3194,6 @@ The same watchdog protects KV **and Object Store** watches, which both ride orde
 - **Observability.** Pass a PSR-3 `LoggerInterface` via `new NatsOptions(logger: $logger)` to capture lifecycle events (connect, disconnect, reconnect, close, server discovery, lame-duck), per-attempt reconnect/backoff, and async errors. It defaults to a `NullLogger`. For structured, programmatic hooks (metrics, alerting, circuit breakers) without parsing log strings, pass typed closures instead: `connectionListener: Closure(ConnectionEvent $event, ?Throwable $error): void` is invoked on connection-lifecycle transitions, and `errorListener: Closure(Throwable $error): void` on async errors. The connection listener hears of a connection only while it is still the open one: a connection closed, being closed, replaced or lost before the listener was told it opened is not announced, and when it was lost, neither is its loss, though a `Closed` still is. Only the logger records every transition - see [Reconnect Behavior](#reconnect-behavior). Exceptions thrown by a listener are swallowed so a faulty hook cannot disrupt the connection; so are those a logger throws while it logs a lifecycle transition, a failed reconnect attempt, or any error it reports - and such an error still reaches the `errorListener`. _Verified by: [NatsConnectionTest::testLoggerCapturesLifecycleEvents](tests/Unit/NatsConnectionTest.php)._
 - **Server version requirements.** Newer features (per-message TTL, atomic batch publish, scheduled publish, priority groups, counters, batched Direct Get) require recent NATS servers - see [NATS Server Version Requirements](#nats-server-version-requirements).
 - **An `-ERR` can fail an unrelated operation.** An operation's read (a `request()`, a JetStream call, a polling queue) delivers messages for every subscription on the connection. Another subscription's handler that throws there is reported and the operation completes (see [Handler Failures](#handler-failures)), but an `-ERR` the server keeps the connection open for, such as its rejection of another subscription's SUB, fails the operation whose read meets it, even when its own result has arrived: the `-ERR` names no subscription. A service's `run()` and a pull consumer's run (`handle()`) report it instead and go on (#209); a request, a fetch, a batched Direct Get and a queue poll still fail on it. See [Reconnect Behavior](#reconnect-behavior).
-- **Not yet implemented.** A dedicated high-throughput fast-ingest batch publisher ([#12](https://github.com/ideaconnect/php-nats-jetstream-client/issues/12)) is tracked but blocked on an upstream reference; standard JetStream publish with in-flight pipelining is available today and is sufficient for most workloads.
 
 ## Configuration Option Mapping
 
@@ -2758,13 +3201,13 @@ The same watchdog protects KV **and Object Store** watches, which both ride orde
 
 | Option | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `servers` | `list<string>` | `['nats://127.0.0.1:4222']` | Supports `nats://` and `tls://` endpoints. |
+| `servers` | `list<string>` | `['nats://127.0.0.1:4222']` | Supports `nats://` and `tls://` endpoints. A server URL's `user:pass@` or `token@` is used as that server's credentials and passed on to the servers it advertises in INFO `connect_urls` (see [Reconnect Behavior](#reconnect-behavior), item 2). |
 | `name` | `string` | `idct-php-nats-client` | Sent in CONNECT payload. |
-| `inboxPrefix` | `string` | `_INBOX` | Prefix for generated request inbox subjects. |
+| `inboxPrefix` | `string` | `_INBOX` | Prefix of every inbox the client subscribes to: the request inbox and JetStream's reply and delivery inboxes (`<inboxPrefix>.JS.FETCH.<id>`, `<inboxPrefix>.KV.KEYS.<id>` and so on, see [Request/Reply](#requestreply) for the list and the permission they need). |
 | `connectTimeoutMs` | `int` | `5000` | Transport connect timeout in milliseconds. |
 | `requestTimeoutMs` | `int` | `10000` | Default request/reply timeout. |
 | `reconnectEnabled` | `bool` | `true` | Enables reconnect flow. |
-| `maxReconnectAttempts` | `int` | `10` | Max reconnect attempts before closing. `0` makes none: a lost connection closes at once, as with `reconnectEnabled` off, and lame duck mode starts no failover. |
+| `maxReconnectAttempts` | `int` | `10` | Max reconnect attempts before closing. `0` makes none: a lost connection closes at once, as with `reconnectEnabled` off. |
 | `reconnectDelayMs` | `int` | `100` | Base reconnect backoff delay. |
 | `reconnectMaxDelayMs` | `int` | `10000` | Maximum reconnect delay (caps exponential backoff). |
 | `reconnectJitterMs` | `int` | `50` | Random jitter added to reconnect delay. |
@@ -2774,7 +3217,7 @@ The same watchdog protects KV **and Object Store** watches, which both ride orde
 | `pedantic` | `bool` | `false` | NATS pedantic protocol mode. |
 | `noEcho` | `bool` | `false` | Suppresses server echo of own published messages. |
 | `tlsRequired` | `bool` | `false` | Forces TLS context in transport. |
-| `tlsHandshakeFirst` | `bool` | `false` | When `true`, performs the TLS handshake immediately after connecting (before server INFO). When `false` (default), the client uses the standard NATS flow: read the plaintext INFO, then upgrade to TLS when TLS is required (option, `tls://` scheme, or server `tls_required`). |
+| `tlsHandshakeFirst` | `bool` | `false` | When `true`, performs the TLS handshake immediately after connecting (before server INFO). When `false` (default), the client uses the standard NATS flow: read the plaintext INFO, then upgrade to TLS when TLS is required (option, `tls://` scheme, or server `tls_required`). That flow takes discovered servers (`connect_urls`) only from an INFO received inside TLS, never from the plaintext INFO (#307). |
 | `tlsCaFile` | `?string` | `null` | CA bundle path for peer verification. |
 | `tlsCertFile` | `?string` | `null` | Client certificate path. |
 | `tlsKeyFile` | `?string` | `null` | Client private key path. |
@@ -2804,7 +3247,7 @@ The same watchdog protects KV **and Object Store** watches, which both ride orde
 | `waitForReconnect` | `bool` | `true` | While a reconnect is in flight, `request()`/`requestWithHeaders()`/`requestMany()`, `subscribe()`, `flush()`, `rtt()`, `processIncoming()`/`readIncoming()`, `drain()` and `drainSubscription()` wait for it within their own timeout instead of failing with `Connection is not open`, and a publish buffered meanwhile yields one event-loop tick - which is what lets a synchronous application drive the reconnect. `false` fails fast, except that `drain()` then closes the connection and throws, and `drainSubscription()` delivers what already arrived and removes the subscription. See [Reconnect Behavior](#reconnect-behavior). |
 | `slowConsumerErrorsFailOperations` | `bool` | `false` | With `SlowConsumerPolicy::Error`: `true` lets an overflow of any subscription fail the operation whose read ran into it - even a `request()` whose reply had already arrived - as before this option existed. By default such an operation reports the overflow through the `errorListener` and completes. `Service::run()` reports it either way. See [Slow Consumers](#slow-consumers). |
 | `handlerErrorsFailOperations` | `bool` | `false` | `true` lets a subscription handler that throws fail the operation whose read ran it - even a `request()` whose reply had already arrived - as before this option existed, when a handler's `CancelledException` could also end an operation's wait early (unless the operation's own result arrived in the same read behind it, which is delivered first and completes it). By default such an operation reports the handler's exception through the `errorListener`, delivers the rest of its read and completes; a handler of the operation's own subscription still fails it. `processIncoming()` and `readIncoming()` throw it, and `Service::run()` reports it, either way. See [Handler Failures](#handler-failures). |
-| `resendJetStreamPublishOnReconnect` | `bool` | `false` | `true` lets a JetStream `publish()` that carries a `msgId` write its frame once more on the new connection when the connection it went out on is replaced (a reconnect or a lame-duck failover) before its PubAck came, within its own timeout, instead of waiting out that timeout for an ack the lost server can no longer send. Needs a stream `duplicate_window` longer than the request timeout; on a NATS 2.10 cluster a copy may be stored twice. See [Reconnect Behavior](#reconnect-behavior), "A JetStream publish lost with its connection". |
+| `resendJetStreamPublishOnReconnect` | `bool` | `false` | `true` lets a JetStream `publish()` that carries a `msgId` write its frame once more on the new connection when the connection it went out on is replaced (a reconnect) before its PubAck came, within its own timeout, instead of waiting out that timeout for an ack the lost server can no longer send. Needs a stream `duplicate_window` longer than the request timeout; on a NATS 2.10 cluster a copy may be stored twice. See [Reconnect Behavior](#reconnect-behavior), "A JetStream publish lost with its connection". |
 
 ## Performance Benchmark Recipe
 
@@ -2919,9 +3362,10 @@ composer fixture:jwt:check
 composer fixture:jwt
 composer fix
 composer infection
+INFECTION_DIFF_BASE=origin/main composer infection
 ```
 
-`composer infection` runs [Infection](https://infection.github.io/) mutation testing against the `unit` testsuite (no Docker; needs a coverage driver - Xdebug or PCOV). It is a quality gate on top of line coverage: it makes small changes ("mutants") to `src/` and fails if the tests don't catch them. The suite scores ~94% Covered MSI and CI enforces a strict 90% floor via the dedicated `mutation` job. The strictness is overridable for local exploration, e.g. `INFECTION_MIN_MSI=0 composer infection -- --show-mutations`, and `INFECTION_DIFF_BASE=origin/main composer infection` mutates only your changed lines.
+`composer infection` runs [Infection](https://infection.github.io/) mutation testing against the `unit` testsuite (no Docker; needs a coverage driver - Xdebug or PCOV). It is a quality gate on top of line coverage: it makes small changes ("mutants") to `src/` and fails if the tests don't catch them. The suite scores ~94% Covered MSI and CI enforces a strict 90% floor via the dedicated `mutation` job. That job runs on `main` after a merge (and on a manual `workflow_dispatch` run of the CI workflow), not on pull requests: the full run takes well over an hour. The nightly workflow re-scores the whole tree every day. So before you push a change to `src/`, run Infection on your changed lines: `INFECTION_DIFF_BASE=origin/main composer infection` mutates only the lines changed against `origin/main` (`--git-diff-lines`) and fails below the same 90% floor. The strictness is overridable for local exploration, e.g. `INFECTION_MIN_MSI=0 composer infection -- --show-mutations`.
 
 Infection requires **PHP 8.3+** and is intentionally **not** in `require-dev` (so the library stays installable on PHP 8.2). The CI `mutation` job installs it on the fly; to run mutation testing locally, add it first: `composer require --dev infection/infection:^0.33`.
 
@@ -3064,7 +3508,7 @@ Many thanks for all the contributions:
 - Integration tests also cover local token auth, username/password auth, TLS handshake-first auth including strict peer-validation, hostname mismatch, and missing-client-cert failures, resolver-backed JWT auth, and standalone NKey auth.
 - Static analysis runs with PHPStan level 8.
 - Combined unit + integration line coverage is ~99.4%, enforced at a 97% floor in CI (the build fails below it).
-- Mutation testing (Infection) scores ~94% Covered MSI, enforced at a 90% floor in CI.
+- Mutation testing (Infection) scores ~94% Covered MSI, enforced at a 90% floor in CI on `main` after each merge and nightly; a pull request's changed lines are checked locally before the push (`INFECTION_DIFF_BASE=origin/main composer infection`).
 - The suite is catalogued file by file, one line per test, in [TESTS.md](TESTS.md).
 
 ## License

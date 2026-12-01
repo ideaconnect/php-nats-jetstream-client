@@ -19,6 +19,9 @@ final class ObjectStoreConfig
      * @param string|null $compression  Stream compression: `s2` or `none` (`compression`).
      * @param string|null $description  Human-readable description.
      * @param array{cluster?:string,tags?:list<string>}|null $placement Cluster placement (`placement`).
+     * @param bool        $allowBatched Allow fast-ingest batches (`allow_batched`, NATS 2.14+), which
+     *                                  {@see ObjectStoreBucket::putFast()} and {@see ObjectStoreBucket::putStreamFast()}
+     *                                  need. Sent only when true: a 2.12 server refuses the field whatever its value.
      */
     public function __construct(
         public readonly ?int $ttlSeconds = null,
@@ -28,6 +31,7 @@ final class ObjectStoreConfig
         public readonly ?string $compression = null,
         public readonly ?string $description = null,
         public readonly ?array $placement = null,
+        public readonly bool $allowBatched = false,
     ) {}
 
     /**
@@ -59,6 +63,9 @@ final class ObjectStoreConfig
         }
         if ($this->placement !== null) {
             $config['placement'] = $this->placement;
+        }
+        if ($this->allowBatched) {
+            $config['allow_batched'] = true;
         }
 
         return $config;

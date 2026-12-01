@@ -26,15 +26,19 @@ services:
 
   # A 2.14 server for the second `composer test:e2e` integration stage (#279): the ten other fixtures
   # above and below stay on 2.12, so a live test that needs a newer server keeps skipping against them.
+  # Its config turns on `js_ack_fc_v2`, so it sends the v2 ack and flow-control subjects (what 2.16
+  # sends by default), while the 2.12 servers send v1: the two stages run both forms (#338).
   nats-214:
     image: nats:2.14-alpine
-    command: ["-js", "-m", "8222"]
+    command: ["--config", "/etc/nats-config/nats-214.conf", "-js", "-m", "8222"]
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8222/varz >/dev/null 2>&1 || exit 1"]
       interval: 30s
       timeout: 2s
       retries: 4
       start_period: 5s
+    volumes:
+      - ${NATS_PROJECT_ROOT:-.}/build/nats:/etc/nats-config:ro
     ports:
       - "14232:4222"
       - "18232:8222"

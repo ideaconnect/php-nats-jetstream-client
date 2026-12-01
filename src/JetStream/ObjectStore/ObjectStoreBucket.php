@@ -8,9 +8,15 @@ use Amp\Future;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
+use IDCT\NATS\Exception\ConnectionException;
+use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\NatsException;
+use IDCT\NATS\Exception\TimeoutException;
+use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\DecodesApiErrors;
+use IDCT\NATS\JetStream\FastPublisher;
 use IDCT\NATS\JetStream\JetStreamApi;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\JetStreamRequest;
@@ -40,10 +46,14 @@ final class ObjectStoreBucket
     private const DOWNLOAD_BATCH_EXPIRES_MS = 10000;
 
     /**
-     * Maximum number of chunk publishes kept in flight at once during an upload. Bounds outstanding
-     * PubAcks/memory while letting their round-trips overlap instead of running strictly serially.
+     * Default upload window: the number of chunk publishes put() and putStream() keep in flight at
+     * once. Bounds outstanding PubAcks/memory while letting their round-trips overlap instead of
+     * running strictly serially. Set per handle with the constructor's `$uploadWindow`.
      */
-    private const UPLOAD_PIPELINE_DEPTH = 16;
+    public const DEFAULT_UPLOAD_WINDOW = 16;
+
+    /** Largest accepted upload window (the constructor's `$uploadWindow`). */
+    public const MAX_UPLOAD_WINDOW = 64;
 
     /** Max link hops followed when resolving an object link, to bound link cycles (#59). */
     private const MAX_LINK_HOPS = 8;
@@ -63,16 +73,33 @@ final class ObjectStoreBucket
      * @param JetStreamContext $jetStream JetStream context used to manage backing object-store streams.
      * @param string $bucket Object Store bucket name used to build stream and metadata/chunk subject prefixes.
      * @param int $chunkSize Chunk size in bytes used when splitting object payloads before publishing chunk messages.
+     * @param int $uploadWindow Number of chunk publishes put() and putStream() keep in flight: up to that many
+     *                          chunks are published, then all their acknowledgements are awaited before the next
+     *                          ones are published. 1 to {@see MAX_UPLOAD_WINDOW} (64), default
+     *                          {@see DEFAULT_UPLOAD_WINDOW} (16); any other value is refused with a
+     *                          JetStreamException. A deeper window pays at longer round trips. Memory: each chunk
+     *                          in flight costs about 4.5 x chunkSize of PHP memory; with the default 128 KiB chunk
+     *                          that measured about 9 MiB at 16 and 36 MiB at 64. For put() this comes on top of the
+     *                          object itself, which put() holds whole.
      */
     public function __construct(
         private readonly NatsClient $client,
         private readonly JetStreamContext $jetStream,
         private readonly string $bucket,
         private readonly int $chunkSize = self::DEFAULT_CHUNK_SIZE,
+        private readonly int $uploadWindow = self::DEFAULT_UPLOAD_WINDOW,
     ) {
         // A non-positive chunk size would make put()/putStream() loop forever (no chunk is ever full).
         if ($this->chunkSize <= 0) {
             throw new JetStreamException('Object Store chunk size must be a positive number of bytes');
+        }
+
+        if ($this->uploadWindow < 1 || $this->uploadWindow > self::MAX_UPLOAD_WINDOW) {
+            throw new JetStreamException(sprintf(
+                'Object Store upload window must be between 1 and %d chunks, got %d',
+                self::MAX_UPLOAD_WINDOW,
+                $this->uploadWindow,
+            ));
         }
     }
 
@@ -130,6 +157,33 @@ final class ObjectStoreBucket
     }
 
     /**
+     * Allows fast-ingest batches (`allow_batched`, NATS 2.14+) on an existing bucket, which {@see putFast()} and
+     * {@see putStreamFast()} need: a read-modify-write of the stream config, as {@see seal()} does. For a new bucket,
+     * create() takes the flag ({@see ObjectStoreConfig::$allowBatched}, or the option `allow_batched`); on an existing
+     * one the server refuses create() with a different config (err_code 10058).
+     *
+     * A server before 2.14 does not know the field: this throws an {@see UnsupportedFeatureException} and the stream
+     * is left as it was.
+     *
+     * @return Future<StreamInfo>
+     */
+    public function enableFastIngest(): Future
+    {
+        return async(function (): StreamInfo {
+            $info = $this->jetStream->getStream($this->streamName())->await();
+            /** @var array<string,mixed> $config */
+            $config = is_array($info->raw['config'] ?? null) ? $info->raw['config'] : [];
+
+            // The same filter of empty values as seal(): an empty JSON object decodes to [] and would go back as a
+            // JSON array the server rejects.
+            $config = array_filter($config, static fn($value): bool => $value !== []);
+            $config['allow_batched'] = true;
+
+            return $this->jetStream->updateStream($this->streamName(), $config)->await();
+        });
+    }
+
+    /**
      * Creates a link object pointing at another object (by name) in this or another bucket. Mirrors
      * nats.go / nats.java `ObjectStore.AddLink` (#48). The link stores no content; resolving it on
      * read is tracked separately.
@@ -180,11 +234,11 @@ final class ObjectStoreBucket
      * allowed - nats.go permits re-pointing an alias (a link stores no chunks, nothing is
      * orphaned) - or no record at all. The lookup does NOT swallow errors: a transient lookup
      * failure read as "name free" would let the publish overwrite a live object anyway - the exact
-     * loss this guard exists to prevent - so only a definitive 404 means free.
+     * loss this guard exists to prevent - so only a 404 for the record (not for the stream) means free.
      */
     private function assertNameFreeForLink(string $name): void
     {
-        // fetchInfo(swallowErrors: false) maps a definitive 404 to null and PROPAGATES everything
+        // fetchInfo(swallowErrors: false) maps a 404 for the record to null and PROPAGATES everything
         // else (a transient 503 must fail the addLink, not read as "name free").
         $existing = $this->fetchInfo($name, false);
 
@@ -341,7 +395,7 @@ final class ObjectStoreBucket
                         $offset += strlen($chunk);
                         $chunks++;
 
-                        if (count($pending) >= self::UPLOAD_PIPELINE_DEPTH) {
+                        if (count($pending) >= $this->uploadWindow) {
                             $this->collectAckSequences($pending, $ackSequences);
                             $pending = [];
                         }
@@ -355,21 +409,25 @@ final class ObjectStoreBucket
                     $this->assertUploadOrderPreserved($ackSequences, $name);
                 }
 
+                // The lookup must have read the stream before the new meta is written: a lookup that
+                // reaches the server after the meta reads the new revision, and the previous
+                // revision's chunks are never purged (#325).
+                $previous = $previousFuture->await();
+
                 $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->digestOf($data), $metadata);
                 if ($description !== null && $description !== '') {
                     $info['description'] = $description;
                 }
-
-                $this->publishMeta($name, $info);
             } catch (\Throwable $uploadError) {
                 $this->abandonPartialUpload($nuid, $pending);
 
                 throw $uploadError;
             }
 
+            $this->publishMetaOrAbandon($name, $info, $nuid);
+
             // Best-effort cleanup of the previous revision's chunks (rollup keeps only the latest
             // meta, but chunk subjects are NUID-specific and must be purged explicitly).
-            $previous = $previousFuture->await();
             if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
                 $this->purgeChunks($previous->nuid);
             }
@@ -383,7 +441,11 @@ final class ObjectStoreBucket
      * be held in memory at once (the streaming counterpart to getToCallback()). The producer returns
      * successive data blocks of any size and null when the object is complete; the bytes are
      * re-chunked to chunkSize, published in bounded in-flight windows, and the SHA-256 digest is
-     * computed incrementally. Memory is bounded to roughly chunkSize plus the pipeline window.
+     * computed incrementally. The window is the handle's upload window (the constructor's
+     * `$uploadWindow`, default 16): up to that many chunks are published, then all their
+     * acknowledgements are awaited before the next ones are published. Memory: each chunk in flight
+     * costs about 4.5 x chunkSize of PHP memory; with the default 128 KiB chunk that measured about
+     * 9 MiB at window 16 and 36 MiB at window 64.
      *
      * @param callable(): ?string $producer Returns the next data block, or null at end of stream.
      * @param array<string,string> $metadata
@@ -414,7 +476,7 @@ final class ObjectStoreBucket
                     $pending[] = $this->jetStream->publish($chunkSubject, $chunk);
                     ++$chunks;
 
-                    if (count($pending) >= self::UPLOAD_PIPELINE_DEPTH) {
+                    if (count($pending) >= $this->uploadWindow) {
                         $this->collectAckSequences($pending, $ackSequences);
                         $pending = [];
                     }
@@ -460,16 +522,220 @@ final class ObjectStoreBucket
                 // The 503-retry inside publish() can permute pipelined chunk order (see put()).
                 $this->assertUploadOrderPreserved($ackSequences, $name);
 
-                $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->finalizeDigest($hashContext), $metadata);
+                // Read before the meta is written, as in put() (#325).
+                $previous = $previousFuture->await();
 
-                $this->publishMeta($name, $info);
+                $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->finalizeDigest($hashContext), $metadata);
             } catch (\Throwable $uploadError) {
                 $this->abandonPartialUpload($nuid, $pending);
 
                 throw $uploadError;
             }
 
-            $previous = $previousFuture->await();
+            $this->publishMetaOrAbandon($name, $info, $nuid);
+
+            if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
+                $this->purgeChunks($previous->nuid);
+            }
+
+            return ObjectInfo::fromArray($this->bucket, $info);
+        });
+    }
+
+    /**
+     * Stores an object as put() does, but uploads its chunks as one fast-ingest batch (ADR-50, NATS server 2.14+):
+     * every chunk but the last is added to the batch and the last one commits it, so the chunks are not acknowledged
+     * one by one. The batch's flow control sets the pace, so the handle's upload window does not apply. It pays for
+     * large objects, more so at longer round trips; a small object takes one round trip longer than put().
+     *
+     * The bucket must allow fast-ingest batches: create it with {@see ObjectStoreConfig::$allowBatched} (or the option
+     * `allow_batched`), or call {@see enableFastIngest()} on an existing one. Gap mode is always `fail`: the first
+     * lost or refused chunk ends the batch, and the upload fails. An empty object sends no batch, only the meta.
+     * Notices that do not end the batch (a control reply that is not JSON, one of an unknown type) go to the client's
+     * error listener. The three settings take the names, defaults and ranges of
+     * {@see JetStreamContext::fastPublisher()}; one out of range fails the upload with a JetStreamException before
+     * anything is sent.
+     *
+     * A failed upload ends the batch with {@see FastPublisher::settle()}, then purges the chunks stored under the new
+     * NUID, and throws the upload's own error:
+     * - a bucket without `allow_batched`: a JetStreamException (code 400, err_code 10205) that names the bucket and
+     *   the ways to set the flag, with the server's error as its previous; nothing was stored;
+     * - a server before 2.14: an {@see UnsupportedFeatureException}; the server stored the first chunk as a plain
+     *   publish, and the purge removes it;
+     * - a server that does not answer: the commit's wait and settle()'s each take up to the ack timeout, so the
+     *   upload throws after up to twice the ack timeout. When the purge cannot reach the server either, the chunks
+     *   it stored stay, with no meta naming them.
+     *
+     * The meta step is put()'s: a meta whose outcome is unknown (a TimeoutException, a ConnectionException) purges
+     * nothing and is rethrown, any other failure purges the new chunks.
+     *
+     * @param array<string,string> $metadata
+     * @param string|null $description Optional human-readable object description (#58).
+     * @param int $flow Ask the server for at most one flow ack every this many messages (1..65535).
+     * @param int $maxOutstandingAcks Flow acks that may be outstanding before add() waits (1..3; ADR-50 allows no more).
+     * @param int|null $ackTimeoutMs How long one call waits for the server in all; null = the request timeout.
+     * @return Future<ObjectInfo>
+     */
+    public function putFast(
+        string $name,
+        string $data,
+        array $metadata = [],
+        ?string $description = null,
+        int $flow = FastPublisher::DEFAULT_FLOW,
+        int $maxOutstandingAcks = FastPublisher::DEFAULT_MAX_OUTSTANDING_ACKS,
+        ?int $ackTimeoutMs = null,
+    ): Future {
+        return async(function () use ($name, $data, $metadata, $description, $flow, $maxOutstandingAcks, $ackTimeoutMs): ObjectInfo {
+            $this->assertValidName($name);
+
+            // Constructed first: its constructor checks the settings' ranges, so a bad one sends nothing.
+            $fast = $this->fastUploadPublisher($flow, $maxOutstandingAcks, $ackTimeoutMs);
+
+            // Run the previous-revision lookup concurrently with the upload, as put() does.
+            $previousFuture = $this->lookupExisting($name);
+
+            $nuid = $this->nuid();
+            $chunkSubject = $this->chunkSubjectForNuid($nuid);
+            $totalSize = strlen($data);
+            $chunks = 0;
+
+            try {
+                $offset = 0;
+                while ($offset < $totalSize) {
+                    // substr(), not str_split(): one chunk at a time, never a second copy of the object.
+                    $chunk = substr($data, $offset, $this->chunkSize);
+                    $offset += strlen($chunk);
+                    ++$chunks;
+
+                    if ($offset < $totalSize) {
+                        $fast->add($chunkSubject, $chunk)->await();
+                    } else {
+                        // No count check here: commit() returns a PubAck only when its count is the commit's batch
+                        // sequence, $chunks, and throws otherwise (FastPublisher::sendCommit()).
+                        $fast->commit($chunkSubject, $chunk)->await();
+                    }
+                }
+
+                // Read before the meta is written, as in put() (#325).
+                $previous = $previousFuture->await();
+
+                $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->digestOf($data), $metadata);
+                if ($description !== null && $description !== '') {
+                    $info['description'] = $description;
+                }
+            } catch (\Throwable $uploadError) {
+                $this->abandonFastUpload($fast, $nuid);
+
+                throw $this->fastUploadError($uploadError);
+            }
+
+            $this->publishMetaOrAbandon($name, $info, $nuid);
+
+            if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
+                $this->purgeChunks($previous->nuid);
+            }
+
+            return ObjectInfo::fromArray($this->bucket, $info);
+        });
+    }
+
+    /**
+     * Stores an object from a producer callback as putStream() does, but uploads its chunks as one fast-ingest batch
+     * (ADR-50, NATS server 2.14+), as {@see putFast()} does: the bucket needs `allow_batched`, gap mode is always
+     * `fail`, the handle's upload window does not apply, and a failed upload is settled and purged the same way. One
+     * chunk is held back, so that the last chunk commits the batch: the upload holds the producer's block plus about
+     * one chunk, not a window of chunks in flight. A producer that returns only empty blocks sends no batch.
+     *
+     * The server abandons a batch that has had no message for its batch timeout (10 s by default): a producer that
+     * takes longer than that for one block fails the upload with err_code 10208. A producer that throws ends the batch
+     * and its chunks are purged; its exception is what the upload throws.
+     *
+     * @param callable(): ?string $producer Returns the next data block, or null at end of stream.
+     * @param array<string,string> $metadata
+     * @param int $flow Ask the server for at most one flow ack every this many messages (1..65535).
+     * @param int $maxOutstandingAcks Flow acks that may be outstanding before add() waits (1..3; ADR-50 allows no more).
+     * @param int|null $ackTimeoutMs How long one call waits for the server in all; null = the request timeout.
+     * @return Future<ObjectInfo>
+     */
+    public function putStreamFast(
+        string $name,
+        callable $producer,
+        array $metadata = [],
+        int $flow = FastPublisher::DEFAULT_FLOW,
+        int $maxOutstandingAcks = FastPublisher::DEFAULT_MAX_OUTSTANDING_ACKS,
+        ?int $ackTimeoutMs = null,
+    ): Future {
+        return async(function () use ($name, $producer, $metadata, $flow, $maxOutstandingAcks, $ackTimeoutMs): ObjectInfo {
+            $this->assertValidName($name);
+            $fast = $this->fastUploadPublisher($flow, $maxOutstandingAcks, $ackTimeoutMs);
+
+            $previousFuture = $this->lookupExisting($name);
+
+            $nuid = $this->nuid();
+            $chunkSubject = $this->chunkSubjectForNuid($nuid);
+            $hashContext = hash_init('sha256');
+            $totalSize = 0;
+            $chunks = 0;
+            $buffer = '';
+            $held = null;
+
+            try {
+                // Each chunk is held until the next one exists, so that the last one is the commit.
+                $sendChunk = static function (string $chunk) use (&$held, &$chunks, $fast, $chunkSubject): void {
+                    if ($held !== null) {
+                        $fast->add($chunkSubject, $held)->await();
+                    }
+
+                    $held = $chunk;
+                    ++$chunks;
+                };
+
+                while (true) {
+                    $block = $producer();
+                    if ($block === null) {
+                        break;
+                    }
+
+                    if ($block === '') {
+                        continue;
+                    }
+
+                    hash_update($hashContext, $block);
+                    $totalSize += strlen($block);
+                    $buffer .= $block;
+
+                    // Whole chunks by an offset, then drop the consumed prefix once per block, as putStream() does.
+                    if (strlen($buffer) >= $this->chunkSize) {
+                        $offset = 0;
+                        while (strlen($buffer) - $offset >= $this->chunkSize) {
+                            $sendChunk(substr($buffer, $offset, $this->chunkSize));
+                            $offset += $this->chunkSize;
+                        }
+
+                        $buffer = substr($buffer, $offset);
+                    }
+                }
+
+                if ($buffer !== '') {
+                    $sendChunk($buffer);
+                }
+
+                if ($held !== null) {
+                    // commit() checks the count, as in putFast().
+                    $fast->commit($chunkSubject, $held)->await();
+                }
+
+                $previous = $previousFuture->await();
+
+                $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->finalizeDigest($hashContext), $metadata);
+            } catch (\Throwable $uploadError) {
+                $this->abandonFastUpload($fast, $nuid);
+
+                throw $this->fastUploadError($uploadError);
+            }
+
+            $this->publishMetaOrAbandon($name, $info, $nuid);
+
             if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
                 $this->purgeChunks($previous->nuid);
             }
@@ -766,6 +1032,10 @@ final class ObjectStoreBucket
     /**
      * Retrieves object metadata only.
      *
+     * Returns null when the object has no record. A store whose stream does not exist (never created,
+     * or deleted since this handle was made) fails with a {@see JetStreamException} with code 404 and
+     * err_code {@see ApiErrCode::STREAM_NOT_FOUND} (#303).
+     *
      * @return Future<ObjectInfo|null>
      */
     public function info(string $name): Future
@@ -799,7 +1069,9 @@ final class ObjectStoreBucket
 
     /**
      * Best-effort metadata lookup for the put()/delete() chunk-purge cleanup (or null when absent).
-     * ANY JetStream error maps to null. Kept on the leader STREAM.MSG.GET path (not Direct Get) and
+     * With $swallowErrors, ANY NatsException maps to null - a JetStream error, a timeout, a lost
+     * connection, a permission refusal - so that a failed lookup never fails the write it serves
+     * (#325). Kept on the leader STREAM.MSG.GET path (not Direct Get) and
      * synchronous within the calling coroutine so a concurrently-launched lookup issues its request
      * at the same nesting depth as the upload's publishes, keeping the request/SID order deterministic.
      */
@@ -809,7 +1081,7 @@ final class ObjectStoreBucket
 
         try {
             return $this->fetchInfoBySubject($this->metaSubject($name));
-        } catch (JetStreamException $e) {
+        } catch (NatsException $e) {
             if ($swallowErrors) {
                 return null;
             }
@@ -820,8 +1092,9 @@ final class ObjectStoreBucket
 
     /**
      * Leader STREAM.MSG.GET read of the latest meta record under an exact meta SUBJECT, with the
-     * same metadata/seq hydration as {@see fetchInfo()} (which delegates here); a definitive 404
-     * maps to null, every other error propagates. list()'s per-subject 503 fallback must query the
+     * same metadata/seq hydration as {@see fetchInfo()} (which delegates here); a 404 maps to null
+     * unless it says the stream does not exist (err_code 10059, #303), and every other error
+     * propagates. list()'s per-subject 503 fallback must query the
      * subject the stream enumeration reported VERBATIM: decoding its token to a name and letting
      * the padded re-encode rebuild the subject is lossy for non-canonical (unpadded base64url)
      * tokens written by other clients - the rebuilt subject 404s and the record silently vanishes
@@ -832,7 +1105,7 @@ final class ObjectStoreBucket
         try {
             $response = $this->requestStreamMessage($subject);
         } catch (JetStreamException $e) {
-            if ($e->getCode() === 404) {
+            if ($e->getCode() === 404 && $e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
                 return null;
             }
 
@@ -865,14 +1138,17 @@ final class ObjectStoreBucket
         return async(function () use ($name): ObjectInfo {
             $this->assertValidName($name);
 
-            // Run the lookup concurrently with the tombstone publish; only needed for chunk purge.
+            // The lookup is awaited before the tombstone: one that reaches the server after the tombstone
+            // reads the tombstone, whose nuid is empty, and the deleted object's chunks would never be
+            // purged (#325). nats.go's Delete reads first too.
             $previousFuture = $this->lookupExisting($name);
 
             $info = $this->tombstoneMeta($name);
 
+            $previous = $previousFuture->await();
+
             $this->publishMeta($name, $info);
 
-            $previous = $previousFuture->await();
             if ($previous !== null && $previous->nuid !== '') {
                 $this->purgeChunks($previous->nuid);
             }
@@ -1034,21 +1310,22 @@ final class ObjectStoreBucket
 
             // Fast path (#110): one batched multi_last Direct Get (ADR-31) returns the latest meta record
             // of every object in a single request/reply, instead of one Direct Get round-trip per object.
-            // Gated on server support (batched Direct Get needs NATS 2.11+); older servers take the
-            // per-subject fan-out below. The returned objects and deleted-filtering are identical.
+            // It is always tried (#272): the reply, not the connected server's version, shows whether the
+            // server that answers serves batched Direct Get (ADR-44). The returned objects and
+            // deleted-filtering of both paths are identical.
             $infos = null;
-            if ($this->jetStream->supportsBatchedDirectGet()) {
-                try {
-                    /** @var list<?ObjectInfo> $infos */
-                    $infos = $this->listBatched($subjects);
-                } catch (JetStreamException $e) {
-                    if ($e->getCode() !== 503) {
-                        throw $e;
-                    }
-                    // The STREAM (not the server) lacks Direct Get - allow_direct disabled / legacy
-                    // interop bucket, invisible to the server-version gate. Fall through to the
-                    // per-subject fan-out, whose lookups fall back to the leader STREAM.MSG.GET.
+            try {
+                /** @var list<?ObjectInfo> $infos */
+                $infos = $this->listBatched($subjects);
+            } catch (UnsupportedFeatureException) {
+                // The reply shows the server does not serve batched Direct Get (before 2.11). Fall through to
+                // the per-subject fan-out, which every server with Direct Get answers.
+            } catch (JetStreamException $e) {
+                if ($e->getCode() !== 503) {
+                    throw $e;
                 }
+                // The STREAM lacks Direct Get - allow_direct disabled / legacy interop bucket. Fall through
+                // to the per-subject fan-out, whose lookups fall back to the leader STREAM.MSG.GET.
             }
 
             if ($infos === null) {
@@ -1108,7 +1385,8 @@ final class ObjectStoreBucket
      * before the caller's deleted-filtering: each reply body is the raw meta JSON (as with a single
      * Direct Get), the revision is read off the Nats-Sequence header, a nameless/malformed record is
      * dropped, and objects with no stored record are simply absent from the batch reply (mirroring the
-     * fan-out's 404-skip). Only reached when {@see JetStreamContext::supportsBatchedDirectGet()}.
+     * fan-out's 404-skip). Tried first by list(), which takes the fan-out when this throws the
+     * {@see UnsupportedFeatureException} of a server without batched Direct Get.
      *
      * @param list<string> $subjects
      * @return list<ObjectInfo>
@@ -1192,13 +1470,10 @@ final class ObjectStoreBucket
     }
 
     /**
-     * Looks up an existing object's metadata, returning null when absent (best-effort, swallows
-     * not-found and lookup errors so a fresh put/delete is never blocked by it).
-     */
-    /**
-     * Best-effort lookup of the existing object's metadata, returned as a Future so callers can run
-     * it concurrently with the upload/meta publish and only await it before purging the previous
-     * revision's chunks - saving a serial round-trip on the write path. Any error maps to null.
+     * Looks up the existing object's metadata for an upload or a delete, which start it before their own writes and
+     * await it before they write the new meta record: a lookup that reaches the server after the new meta reads the
+     * new record, and the previous revision's chunks are never purged (#325). Best-effort: every NatsException maps
+     * to null, so that a lost or refused lookup never fails the write.
      *
      * @return Future<ObjectInfo|null>
      */
@@ -1246,8 +1521,29 @@ final class ObjectStoreBucket
     }
 
     /**
-     * Best-effort purge of all chunk messages for a given object NUID.
+     * Publishes the meta record of a fresh upload whose chunks are stored under $nuid. A failure that
+     * says the meta was not stored - the server's error answer, a no-responders 503, a permission
+     * refusal, a meta that cannot be encoded - purges those chunks, since no meta names them.
+     * A TimeoutException or a ConnectionException says nothing about the meta: the server may have
+     * stored it, and a purge would leave a meta that names chunks which no longer exist (#325). That
+     * failure purges nothing and is rethrown as it is: the outcome is unknown, and chunks that no
+     * meta names may be left behind.
+     *
+     * @param array<string,mixed> $info
      */
+    private function publishMetaOrAbandon(string $name, array $info, string $nuid): void
+    {
+        try {
+            $this->publishMeta($name, $info);
+        } catch (TimeoutException|ConnectionException $unknownOutcome) {
+            throw $unknownOutcome;
+        } catch (\Throwable $metaError) {
+            $this->abandonPartialUpload($nuid, []);
+
+            throw $metaError;
+        }
+    }
+
     /**
      * Awaits a pipeline window's publish futures IN INPUT (chunk) ORDER and appends their acked
      * stream sequences. Sequential awaits are essential, not stylistic: Amp's `Future\await()`
@@ -1270,8 +1566,9 @@ final class ObjectStoreBucket
 
     /**
      * Verifies the acked stream sequences of a pipelined upload are strictly increasing in chunk
-     * order. publish() retries a 503 (ADR-21) after a delay, so with up to UPLOAD_PIPELINE_DEPTH
-     * publishes in flight a retried chunk K can be STORED after chunks K+1... that were accepted
+     * order. publish() retries a 503 (ADR-21) after a delay, so with up to the upload window
+     * (DEFAULT_UPLOAD_WINDOW unless the handle sets one) of publishes in flight a retried chunk K
+     * can be STORED after chunks K+1... that were accepted
      * first - every ack still succeeds, but get() reassembles in stream order, so the object would
      * be permanently corrupted while put()/putStream() reported success (the digest check would
      * only catch it at read time, when the data is already unrecoverable). A violation aborts the
@@ -1337,6 +1634,72 @@ final class ObjectStoreBucket
         }
     }
 
+    /**
+     * The publisher of a fast-ingest upload: gap mode `fail`, and the notices that do not end the batch handed to the
+     * client's error listener (without an onError, FastPublisher drops them).
+     *
+     * @throws JetStreamException When a setting is out of range (nothing is sent).
+     */
+    private function fastUploadPublisher(int $flow, int $maxOutstandingAcks, ?int $ackTimeoutMs): FastPublisher
+    {
+        return new FastPublisher(
+            $this->client,
+            $flow,
+            $maxOutstandingAcks,
+            false,
+            $ackTimeoutMs,
+            function (FastBatchException $notice): void {
+                $this->client->emitError($notice);
+            },
+        );
+    }
+
+    /**
+     * Abandons a failed fast-ingest upload: ends its batch with settle(), then purges the chunks stored under the new
+     * NUID once, whatever settle() returned or threw. When settle() returns, the server has handled every chunk the
+     * publisher sent, so the purge does not race a chunk still on its way. When settle() throws (the server did not
+     * answer), the purge goes out all the same. An end the publisher knows already (the commit's error, a 10205, the
+     * plain PubAck of a server before 2.14) and a batch that never sent anything cost settle() no message.
+     */
+    private function abandonFastUpload(FastPublisher $fast, string $nuid): void
+    {
+        try {
+            $fast->settle()->await();
+        } catch (\Throwable) {
+            // No answer: purge anyway. The upload's own error is what surfaces, never settle()'s.
+        }
+
+        $this->abandonPartialUpload($nuid, []);
+    }
+
+    /**
+     * The error a failed fast-ingest upload throws: the upload's own, except a batch the bucket does not allow
+     * (err_code 10205), which is rethrown naming the bucket and the ways to allow it, with the same code and err_code
+     * and the server's error as its previous.
+     */
+    private function fastUploadError(\Throwable $uploadError): \Throwable
+    {
+        if (!$uploadError instanceof JetStreamException || $uploadError->getErrCode() !== ApiErrCode::BATCH_PUBLISH_DISABLED) {
+            return $uploadError;
+        }
+
+        return new JetStreamException(
+            sprintf(
+                'Object Store bucket "%s" does not allow fast-ingest uploads (%s): create the bucket with'
+                . ' new ObjectStoreConfig(allowBatched: true) (or the option allow_batched), or call enableFastIngest()'
+                . ' on the existing bucket',
+                $this->bucket,
+                $uploadError->getMessage(),
+            ),
+            $uploadError->getCode(),
+            $uploadError,
+            ApiErrCode::BATCH_PUBLISH_DISABLED,
+        );
+    }
+
+    /**
+     * Best-effort purge of all chunk messages for a given object NUID.
+     */
     private function purgeChunks(string $nuid): void
     {
         try {
@@ -1344,8 +1707,9 @@ final class ObjectStoreBucket
                 $this->streamName(),
                 ['filter' => $this->chunkSubjectForNuid($nuid)],
             )->await();
-        } catch (JetStreamException) {
-            // Best-effort cleanup; never fail the surrounding operation on purge errors.
+        } catch (NatsException) {
+            // Best-effort cleanup; never fail the surrounding operation on purge errors. A timed-out
+            // or lost purge of the previous revision must not report a stored write as failed (#325).
         }
     }
 

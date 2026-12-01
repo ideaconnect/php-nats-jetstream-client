@@ -112,8 +112,8 @@ final class JetStreamAccountImportIntegrationTest extends TestCase
     }
 
     /**
-     * `pullConsumer()->handle()` of 3 through the prefix, same dependency on `response: stream` as
-     * `fetchBatch()` above 1.
+     * `pullConsumer()->handle()` of 3 through the prefix, same dependency on `response: stream` as a
+     * `fetchBatch()` of more than one message.
      */
     public function testPullConsumerHandleThreeMessagesThroughThePrefix(): void
     {

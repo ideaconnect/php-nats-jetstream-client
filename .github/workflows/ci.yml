@@ -1,9 +1,19 @@
 name: CI
 
 on:
+  # Pushes start a run on main only: a pull request's branch gets one run per push, its pull_request run (#308).
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+# A pull request's run is cancelled, running or pending, when a newer commit of the same pull request starts one
+# (#308). A run started by a push to main or by workflow_dispatch has a group of its own, its run id: GitHub cancels a
+# pending run of a group whenever a newer run joins it, even without cancel-in-progress, and the run on main after a
+# merge is the one that runs the Mutation job and that a release is checked against.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   unit:
@@ -106,7 +116,12 @@ jobs:
     # Mutation testing runs only on PHP 8.3+ (Infection 0.33 requires it). Infection is NOT in require-dev
     # — that would block `composer install` on PHP 8.2, which the library still supports — so this job
     # installs it on the fly into the ephemeral CI checkout.
+    #
+    # It runs on main after a merge and on workflow_dispatch, not for pull requests (#308): the full run takes about
+    # 84 minutes, every other job about 12. Before pushing, run Infection on the lines you changed instead:
+    # `INFECTION_DIFF_BASE=origin/main composer infection` (README, "Testing").
     name: Mutation (PHP 8.3)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

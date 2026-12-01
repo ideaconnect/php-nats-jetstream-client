@@ -328,6 +328,100 @@ final class NatsConnectionTest extends TestCase
         self::assertSame(['m1', 'm2', 'm3'], $received);
     }
 
+    /**
+     * One row per frame of #278's live run against nats-server 2.10 to 2.15: what the server sends
+     * a `feed.*` subscription when a non-pedantic publisher puts a vertical tab, a form feed or a
+     * lone carriage return into a subject or a reply subject.
+     *
+     * @return iterable<string, array{string, string, ?string, string}>
+     */
+    public static function subjectByteBeyondSpaceAndTabProvider(): iterable
+    {
+        $headers = "NATS/1.0\r\nX-Probe: 1\r\n\r\n"; // 24 bytes, as in the live run's HPUB
+
+        // name => [the server's frame, subject, reply subject, payload]
+        yield 'MSG subject with a vertical tab' => ["MSG feed.a\x0b2 1 2\r\nm0\r\n", "feed.a\x0b2", null, 'm0'];
+        yield 'MSG subject with a form feed' => ["MSG feed.a\x0cb 1 2\r\nm0\r\n", "feed.a\x0cb", null, 'm0'];
+        yield 'HMSG subject with a vertical tab' => ["HMSG feed.h\x0b2 1 24 26\r\n{$headers}m0\r\n", "feed.h\x0b2", null, 'm0'];
+        yield 'HMSG subject with a form feed' => ["HMSG feed.h\x0cb 1 24 26\r\n{$headers}m0\r\n", "feed.h\x0cb", null, 'm0'];
+        yield 'MSG reply subject with a vertical tab' => ["MSG feed.r 1 _INBOX.x\x0by 2\r\nm0\r\n", 'feed.r', "_INBOX.x\x0by", 'm0'];
+        yield 'MSG reply subject with a form feed' => ["MSG feed.r 1 _INBOX.x\x0cy 2\r\nm0\r\n", 'feed.r', "_INBOX.x\x0cy", 'm0'];
+        yield 'MSG subject with a lone carriage return' => ["MSG feed.a\r2 1 2\r\nm0\r\n", "feed.a\r2", null, 'm0'];
+    }
+
+    /**
+     * A subject or reply subject holding a byte other than space and tab reaches the wildcard
+     * subscription it matches, whole, and costs nothing else (#278, ADR-6 revision 2): no other
+     * subscription's handler runs, no error is reported, the read throws nothing and the connection
+     * is neither dropped nor dialled again. Each frame is followed by a plain message on the same
+     * connection, which arrives as well. The client used to split these lines on every whitespace
+     * byte: a digit after the byte became the sid (here sid 2, the second subscription) and the real
+     * sid the reply subject, and any other token failed the line and reconnected the client.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('subjectByteBeyondSpaceAndTabProvider')]
+    public function testSubjectByteBeyondSpaceAndTabReachesTheWildcardSubscriptionWhole(
+        string $frame,
+        string $expectedSubject,
+        ?string $expectedReplyTo,
+        string $expectedPayload,
+    ): void {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+            $frame,
+            "MSG feed.ok 1 2\r\nok\r\n",
+        ]);
+
+        $errors = [];
+        $events = [];
+        $connection = $this->own(new NatsConnection(
+            new NatsOptions(
+                pingIntervalSeconds: 0,
+                maxReconnectAttempts: 2,
+                reconnectDelayMs: 1,
+                reconnectJitterMs: 0,
+                connectionListener: static function (ConnectionEvent $event) use (&$events): void {
+                    $events[] = $event;
+                },
+                errorListener: static function (\Throwable $error) use (&$errors): void {
+                    $errors[] = $error::class . ': ' . $error->getMessage();
+                },
+            ),
+            $transport,
+        ));
+        $connection->connect()->await();
+
+        $wildcard = [];
+        $wildcardSid = $connection->subscribe('feed.*', static function (NatsMessage $message) use (&$wildcard): void {
+            $wildcard[] = [$message->subject, $message->replyTo, $message->payload];
+        })->await();
+        $other = [];
+        $otherSid = $connection->subscribe('billing.invoices', static function (NatsMessage $message) use (&$other): void {
+            $other[] = [$message->subject, $message->replyTo, $message->payload];
+        })->await();
+        self::assertSame([1, 2], [$wildcardSid, $otherSid]);
+
+        $thrown = null;
+        try {
+            $connection->processIncoming()->await();
+            $connection->processIncoming()->await();
+        } catch (\Throwable $error) {
+            $thrown = $error::class . ': ' . $error->getMessage();
+        }
+
+        self::assertSame(
+            [[$expectedSubject, $expectedReplyTo, $expectedPayload], ['feed.ok', null, 'ok']],
+            $wildcard,
+            'the wildcard subscription receives both messages, the first with its subject and reply subject whole',
+        );
+        self::assertSame([], $other, 'no other subscription receives anything');
+        self::assertSame([], $errors, 'nothing reaches the error listener');
+        self::assertNull($thrown, 'processIncoming() throws nothing');
+        self::assertNotContains(ConnectionEvent::Disconnected, $events, 'the connection is not dropped');
+        self::assertNotContains(ConnectionEvent::Reconnected, $events, 'the connection is not re-established');
+        self::assertCount(1, $transport->connectCalls, 'the server is dialled once');
+    }
+
     public function testUnsubscribeWithMaxAlreadyReachedRemovesImmediately(): void
     {
         $transport = new FakeTransport([
@@ -1024,7 +1118,6 @@ final class NatsConnectionTest extends TestCase
         ]);
 
         $connection = $this->own(new NatsConnection(
-            // reconnectEnabled: false isolates event emission from the lame-duck auto-failover (#47).
             new NatsOptions(reconnectEnabled: false, connectionListener: static function (ConnectionEvent $e) use (&$events): void {
                 $events[] = $e;
             }),
@@ -1034,7 +1127,7 @@ final class NatsConnectionTest extends TestCase
         $connection->connect()->await();
         $connection->processIncoming()->await();
 
-        // Discovery is applied before lame-duck (so a failover can use freshly-advertised peers).
+        // Discovery is applied before lame-duck.
         self::assertSame([
             ConnectionEvent::Connected,
             ConnectionEvent::DiscoveredServers,
@@ -5696,7 +5789,7 @@ final class NatsConnectionTest extends TestCase
         $lifecycle->disconnect()->await();
 
         // 2) An async INFO advertising a new peer + lame-duck mode -> DiscoveredServers then LameDuck
-        //    (info). reconnectEnabled: false isolates the events from auto-failover.
+        //    (info).
         $discovery = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -8704,56 +8797,6 @@ final class NatsConnectionTest extends TestCase
     }
 
     /**
-     * handleServerInfoUpdate() emits LameDuck, attempts failover, and emits error when
-     * failover fails (reconnect enabled but no spare server).
-     */
-    public function testLameDuckWithFailoverEmitsErrorWhenRecoveryFails(): void
-    {
-        $events = [];
-        $errors = [];
-        // Single server + lame-duck INFO: pool has only one server so failover threshold (> 1) is not met.
-        // Result: LameDuck is emitted but recoverConnection() is NOT called (not enough pool members).
-        // To force the recoverConnection() code path we need pool > 1, which means we need a discovered
-        // peer. We seed one via a prior async INFO so the pool grows to 2 before the lame-duck arrives.
-        $transport = new FakeTransport([
-            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
-            "PONG\r\n",
-            // First async INFO: discover a peer (pool grows to 2).
-            'INFO {"server_id":"S1","version":"2.12.0","max_payload":1048576,"connect_urls":["10.0.0.2:4222"]}' . "\r\n",
-            // Second async INFO: lame-duck with reconnect enabled + pool of 2 -> recoverConnection() fires.
-            // With no second server actually available, recovery will fail -> emitError() is called.
-            'INFO {"server_id":"S1","version":"2.12.0","max_payload":1048576,"ldm":true,"connect_urls":["10.0.0.2:4222"]}' . "\r\n",
-        ]);
-
-        $connection = $this->own(new NatsConnection(
-            new NatsOptions(
-                reconnectEnabled: true,
-                maxReconnectAttempts: 1,
-                reconnectDelayMs: 1,
-                reconnectJitterMs: 0,
-                pingIntervalSeconds: 0,
-                connectionListener: static function (ConnectionEvent $e, ?\Throwable $err) use (&$events): void {
-                    $events[] = $e;
-                },
-                errorListener: static function (\Throwable $err) use (&$errors): void {
-                    $errors[] = $err->getMessage();
-                },
-            ),
-            $transport,
-        ));
-        $connection->connect()->await();
-
-        // Read the discovery INFO (pool grows to 2).
-        $connection->processIncoming()->await();
-        // Read the lame-duck INFO (triggers failover attempt -> fails -> emitError).
-        $connection->processIncoming()->await();
-
-        self::assertContains(ConnectionEvent::LameDuck, $events);
-        // Recovery failed (no real second server), so emitError() was invoked.
-        self::assertNotEmpty($errors);
-    }
-
-    /**
      * drainPendingForSid() unsets pendingMessages when subscription is gone.
      */
     public function testDrainPendingForSidRemovesPendingWhenSubscriptionIsGone(): void
@@ -10257,11 +10300,11 @@ final class NatsConnectionTest extends TestCase
 
     /**
      * A lame-duck INFO coalesced behind the RECONNECT handshake PONG is dispatched during connectOnce
-     * (#157). Its lame-duck failover asks recoverConnection() to reconnect while a recovery is already
-     * running on this very fiber; awaiting the in-progress future would deadlock. The re-entrant request
-     * must be a no-op so the current recovery still completes cleanly (#157).
+     * (#157), from inside the recovery fiber. Since #265 a lame-duck notice moves nothing and asks for no
+     * reconnect, so recoverConnection()'s re-entrancy guard is no longer reached here; the notice is simply
+     * applied (discoveredServers()) and the recovery completes Open.
      */
-    public function testLameDuckCoalescedBehindReconnectPongDoesNotDeadlockRecovery(): void
+    public function testALameDuckInfoBehindTheReconnectPongIsAppliedAndTheRecoveryCompletes(): void
     {
         $handshakeInfo = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
         $transport = new FakeTransport([
@@ -10269,7 +10312,7 @@ final class NatsConnectionTest extends TestCase
             "PONG\r\n",
             FakeTransport::EOF, // drop the first connection -> recovery
             $handshakeInfo,     // reconnect handshake INFO
-            // Reconnect PONG coalesced with a lame-duck INFO advertising a peer (triggers failover).
+            // Reconnect PONG coalesced with a lame-duck INFO advertising a peer, read inside the recovery fiber.
             'PONG' . "\r\n" . 'INFO {"server_id":"S1","version":"2.12.0","max_payload":1048576,"ldm":true,"connect_urls":["10.0.0.9:4222"]}' . "\r\n",
         ]);
 
@@ -10294,12 +10337,13 @@ final class NatsConnectionTest extends TestCase
     }
 
     /**
-     * A lame-duck INFO delivered during the subscription-REPLAY poll (drainImmediateServerFrames,
-     * not coalesced with the handshake PONG) also asks recoverConnection() to reconnect from inside
-     * the recovery fiber. The same-fiber guard must make it a no-op so recovery completes instead of
-     * self-awaiting its own in-flight deferred forever (#166). Bounded so a regression fails, not hangs.
+     * A lame-duck INFO delivered during the subscription-REPLAY poll (drainImmediateServerFrames, not
+     * coalesced with the handshake PONG) is also dispatched from inside the recovery fiber. Since #265 a
+     * lame-duck notice moves nothing and asks for no reconnect, so recoverConnection()'s re-entrancy guard
+     * is no longer reached here; the notice is applied and the recovery completes Open. Bounded so a
+     * regression fails, not hangs.
      */
-    public function testLameDuckDuringReplayPollDoesNotWedgeRecovery(): void
+    public function testALameDuckInfoDuringTheReplayPollIsAppliedAndTheRecoveryCompletes(): void
     {
         $handshakeInfo = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
         $transport = new FakeTransport([

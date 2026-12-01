@@ -6,14 +6,24 @@ namespace IDCT\NATS\Tests\Unit;
 
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Exception\ConnectionException;
+use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\TimeoutException;
+use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ObjectStore\ObjectData;
 use IDCT\NATS\JetStream\ObjectStore\ObjectInfo;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreBucket;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreWatchOptions;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
+use IDCT\NATS\Tests\Support\ScriptedFastIngestServer;
+use IDCT\NATS\Tests\Support\ServerWithoutBatchedDirectGet;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
+
+use function Amp\delay;
 
 final class ObjectStoreBucketTest extends TestCase
 {
@@ -468,11 +478,11 @@ final class ObjectStoreBucketTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
-        // With no chunk to await first, the meta publish is issued before the concurrent lookup, so
-        // the mux replies arrive meta-ack first, then the not-found lookup (FIFO by write order).
+        // The lookup is awaited before the meta is written (#325), so the mux replies arrive the
+        // not-found lookup first, then the meta ack (FIFO by write order).
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -754,11 +764,11 @@ final class ObjectStoreBucketTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
-        // The tombstone publish is issued before the concurrent lookup (no chunk to await first), then
-        // the purge; mux replies arrive in that write order.
+        // The lookup is awaited before the tombstone is written (#325), then the purge; mux replies
+        // arrive in that write order.
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])), $this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])),
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])), $this->metaGetResponse('logo.txt', ['nuid' => $oldNuid, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen('{"success":true,"purged":1}'), '{"success":true,"purged":1}'),
         ]);
 
@@ -1212,8 +1222,8 @@ final class ObjectStoreBucketTest extends TestCase
 
         $emptyPage = '{"state":{"subjects":{}}}';
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -1231,6 +1241,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directMetaReply('logo.txt', $logoExtra, 7),
             $this->directMetaReply('old.txt', $oldExtra, 8),
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -1257,8 +1268,8 @@ final class ObjectStoreBucketTest extends TestCase
         $emptyPage = '{"state":{"subjects":{}}}';
         $extra = ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')];
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -1270,6 +1281,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directMetaReply('a.txt', $extra, 4),
             $this->directMetaReply('b.txt', $extra, 5),
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -1315,7 +1327,7 @@ final class ObjectStoreBucketTest extends TestCase
         ], JSON_THROW_ON_ERROR);
         // One batched reply stream on a single inbox (sid 3); the last frame carries Nats-Num-Pending: 0.
         // TWO active objects so the batch result is not silently truncated to a single entry.
-        $logoHdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $logoEnc . "\r\nNats-Sequence: 3\r\n\r\n";
+        $logoHdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $logoEnc . "\r\nNats-Sequence: 3\r\nNats-Num-Pending: 1\r\n\r\n";
         $docHdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $docEnc . "\r\nNats-Sequence: 4\r\nNats-Num-Pending: 0\r\n\r\n";
         $lh = strlen($logoHdrs);
         $dh = strlen($docHdrs);
@@ -1432,6 +1444,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directStatusReply(1, 503, 'No Responders'),                               // Direct Get -> 503
             sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($meta), $meta),                    // STREAM.MSG.GET fallback
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -1484,6 +1497,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directStatusReply(1, 503, 'No Responders'),                               // Direct Get -> 503
             sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($envelope), $envelope),            // STREAM.MSG.GET fallback
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -2270,8 +2284,8 @@ final class ObjectStoreBucketTest extends TestCase
             'state' => ['subjects' => ['$O.assets.M.' . $this->encodeName('doc.txt') => 1]],
         ], JSON_THROW_ON_ERROR);
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -2281,6 +2295,7 @@ final class ObjectStoreBucketTest extends TestCase
             sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen('{"state":{"subjects":{}}}'), '{"state":{"subjects":{}}}'), // terminator page
             $this->directStatusReply(3, 500, 'boom'),                                 // Direct Get -> non-404 error
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -2373,11 +2388,11 @@ final class ObjectStoreBucketTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
-        // delete() publishes the tombstone before awaiting the concurrent lookup, then purges - so the
-        // mux replies arrive tombstone-ack, lookup, purge (FIFO by write order, not the old sid order).
+        // delete() awaits the lookup before it publishes the tombstone (#325), then purges - so the mux
+        // replies arrive lookup, tombstone-ack, purge (FIFO by write order).
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),  // tombstone ack
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($meta), $meta),                       // existing-object lookup
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),  // tombstone ack
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($purgeError), $purgeError),            // purge -> error (swallowed)
         ]);
 
@@ -2387,6 +2402,8 @@ final class ObjectStoreBucketTest extends TestCase
         $deleted = $client->jetStream()->objectStore('assets')->delete('logo.txt')->await();
 
         self::assertTrue($deleted->deleted);
+        // The purge was made and failed: a script in the wrong order would skip it and pass anyway.
+        self::assertStringContainsString('$O.assets.C.delnuidfail', implode('', $transport->writes));
     }
 
     /**
@@ -2400,8 +2417,8 @@ final class ObjectStoreBucketTest extends TestCase
                 '$O.assets.M.' . $this->encodeName('logo.txt') => 1,
             ]],
         ], JSON_THROW_ON_ERROR);
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -2412,6 +2429,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->directStatusReply(3, 404, 'message not found'),                    // gone.txt -> 404 (skipped)
             $this->directMetaReply('logo.txt', ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')], 4), // logo.txt -> present
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -2434,8 +2452,8 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),        // tombstone ack
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($lookupError), $lookupError),               // lookup -> 500 swallowed
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($lookupError), $lookupError),               // lookup -> 500 swallowed
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(7)), $this->pubAck(7)),        // tombstone ack
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -2458,8 +2476,8 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($publishError), $publishError),            // tombstone publish -> error
-            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),    // lookup -> 404
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),    // lookup -> 404
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($publishError), $publishError),            // tombstone publish -> error
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -3008,6 +3026,115 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * info()'s STREAM.MSG.GET fallback fails when the store's stream does not exist (#303), instead
+     * of reading the server's 404 "stream not found" (err_code 10059) as a missing object.
+     */
+    public function testInfoFallbackFailsWhenTheStoreDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->objectStore('assets')->info('doc.txt')->await();
+            self::fail('a store whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * info()'s STREAM.MSG.GET fallback still returns null for the server's other 404, "no message
+     * found" (err_code 10037), a real server's reply for a missing object.
+     */
+    public function testInfoFallbackReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $result = $client->jetStream()->objectStore('assets')->info('doc.txt')->await();
+
+        self::assertNull($result);
+    }
+
+    /**
+     * get() fails the same way through info()'s fallback (#303) when the store's stream does not
+     * exist.
+     */
+    public function testGetFailsWhenTheStoreDoesNotExist(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10059,"description":"stream not found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->objectStore('assets')->get('doc.txt')->await();
+            self::fail('a store whose stream does not exist must fail');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode(), $e->getMessage());
+            self::assertSame(10059, $e->getErrCode(), $e->getMessage());
+            self::assertSame('stream not found', $e->getMessage());
+        }
+    }
+
+    /**
+     * get() returns null for the 404 "no message found" through info()'s fallback.
+     */
+    public function testGetReturnsNullOnNoMessageFound(): void
+    {
+        $reply = '{"type":"io.nats.jetstream.api.v1.stream_msg_get_response","error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 2 %d\r\n%s\r\n", strlen($reply), $reply),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $result = $client->jetStream()->objectStore('assets')->get('doc.txt')->await();
+
+        self::assertNull($result);
+    }
+
+    /**
      * fetchInfo returns null when decodeMetadataFromApiMessage returns null (empty data field).
      * Triggered via info() 503 fallback -> fetchInfo(name, false); response has no 'data' key.
      */
@@ -3145,8 +3272,8 @@ final class ObjectStoreBucketTest extends TestCase
         $badBody = 'NOT_VALID_JSON';
         $badReply = sprintf("HMSG _INBOX.x 3 %d %d\r\n%s%s\r\n", $bh, $bh + strlen($badBody), $badHdrs, $badBody);
 
-        // Pre-2.11 server: list() takes the per-subject Direct Get fan-out this test scripts (batched
-        // multi_last Direct Get requires 2.11+ and is covered by the #110 batched-path tests).
+        // A server without batched Direct Get (2.10): it answers the batched multi_last request 408 Empty Request
+        // (ServerWithoutBatchedDirectGet below), and list() takes the per-subject fan-out this test scripts (#272).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -3157,6 +3284,7 @@ final class ObjectStoreBucketTest extends TestCase
             $badReply,                                                                  // corrupt.txt -> non-JSON body
             $this->directMetaReply('good.txt', ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')], 4),
         ]);
+        ServerWithoutBatchedDirectGet::install($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -3699,7 +3827,7 @@ final class ObjectStoreBucketTest extends TestCase
 
     /**
      * The upload pipeline window is a hard in-flight bound: when the flush of a FULL window
-     * (exactly UPLOAD_PIPELINE_DEPTH = 16 chunks) fails, NO further chunk is published - the 17th
+     * (exactly DEFAULT_UPLOAD_WINDOW = 16 chunks) fails, NO further chunk is published - the 17th
      * chunk must never reach the wire past the failed window.
      */
     public function testPutStopsPublishingChunksWhenAWindowFlushFails(): void
@@ -3783,6 +3911,259 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertSame(16, substr_count($writes, 'PUB $O.assets.C.'), 'the streaming path must gate chunk 17 on the full window\'s flush too');
         self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
         self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /** @return iterable<string, array{string, int}> */
+    public static function setUploadWindows(): iterable
+    {
+        foreach (['put', 'putStream'] as $method) {
+            // No multiple of the default 16: such a window cannot tell a set window from the default.
+            foreach ([1, 4, 40] as $window) {
+                yield $method . '() at window ' . $window => [$method, $window];
+            }
+        }
+    }
+
+    /**
+     * A window set through the constructor is the in-flight bound of put() and putStream() (#328): when
+     * the flush of the first full window fails, exactly that many chunk PUBs have reached the wire, the
+     * partial NUID is purged and no meta record is published.
+     */
+    #[DataProvider('setUploadWindows')]
+    public function testASetUploadWindowStopsPublishingChunksWhenItsFlushFails(string $method, int $window): void
+    {
+        $transport = $this->transportFailingTheFirstWindowFlush($window);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 1, $window);
+
+        try {
+            $this->uploadWith($method, $bucket, 'many.bin', str_repeat('x', $window + 1));
+            self::fail('the failed flush of the first full window must abort the upload');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('window flush rejected', $e->getMessage());
+        }
+
+        $writes = implode('', $transport->writes);
+        self::assertSame($window, substr_count($writes, 'PUB $O.assets.C.'), 'exactly one full window may reach the wire before its flush');
+        self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
+        self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function uploadMethods(): iterable
+    {
+        yield 'put()' => ['put'];
+        yield 'putStream()' => ['putStream'];
+    }
+
+    /**
+     * objectStore() hands its upload window to the handle it builds (#328): through
+     * `objectStore('assets', 4)` an upload of five 128 KiB chunks (the default chunk size) stops after the
+     * fourth PUB when the first window's flush fails. With the default window all five would be published.
+     */
+    #[DataProvider('uploadMethods')]
+    public function testObjectStoreHandsItsUploadWindowToTheHandle(string $method): void
+    {
+        $transport = $this->transportFailingTheFirstWindowFlush(4);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        $bucket = $client->jetStream()->objectStore('assets', 4);
+
+        try {
+            $this->uploadWith($method, $bucket, 'large.bin', str_repeat('z', 5 * 131072));
+            self::fail('the failed flush of the first full window must abort the upload');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('window flush rejected', $e->getMessage());
+        }
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(4, substr_count($writes, 'PUB $O.assets.C.'), 'the window of 4 given to objectStore() must bound the upload');
+        self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
+        self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function uploadWindowsOutOfRange(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'negative' => [-1];
+        yield 'one above the maximum' => [65];
+    }
+
+    /**
+     * An upload window outside 1 to 64 is refused by the constructor with a JetStreamException that names
+     * the range and the value (#328). The constructor sends nothing, so the refusal comes before any upload.
+     */
+    #[DataProvider('uploadWindowsOutOfRange')]
+    public function testTheConstructorRefusesAnUploadWindowOutOfRange(int $window): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        try {
+            new ObjectStoreBucket($client, $client->jetStream(), 'assets', uploadWindow: $window);
+            self::fail('an upload window of ' . $window . ' must be refused');
+        } catch (JetStreamException $e) {
+            self::assertSame(
+                sprintf('Object Store upload window must be between 1 and 64 chunks, got %d', $window),
+                $e->getMessage(),
+            );
+        }
+    }
+
+    /** objectStore() refuses an upload window out of range at the call, with the constructor's message (#328). */
+    public function testObjectStoreRefusesAnUploadWindowOutOfRange(): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        try {
+            $client->jetStream()->objectStore('assets', 65);
+            self::fail('objectStore() must refuse an upload window of 65');
+        } catch (JetStreamException $e) {
+            self::assertSame('Object Store upload window must be between 1 and 64 chunks, got 65', $e->getMessage());
+        }
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function uploadWindowsAtTheEndsOfTheRange(): iterable
+    {
+        yield 'the minimum, 1' => [1];
+        yield 'the maximum, 64' => [ObjectStoreBucket::MAX_UPLOAD_WINDOW];
+    }
+
+    /**
+     * 1 and 64, the two ends of the range, are accepted (#328): objectStore() builds the same handle as
+     * the constructor given that window, and an upload through a handle with it completes.
+     */
+    #[DataProvider('uploadWindowsAtTheEndsOfTheRange')]
+    public function testAnUploadWindowAtEitherEndOfTheRangeIsAccepted(int $window): void
+    {
+        $reads = [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound())];
+        for ($i = 1; $i <= 3; $i++) {
+            $reads[] = sprintf("MSG _INBOX.c%d 1 %d\r\n%s\r\n", $i, strlen($this->pubAck($i)), $this->pubAck($i));
+        }
+        $reads[] = sprintf("MSG _INBOX.m 1 %d\r\n%s\r\n", strlen($this->pubAck(4)), $this->pubAck(4));
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, $reads);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        self::assertEquals(
+            new ObjectStoreBucket($client, $client->jetStream(), 'assets', uploadWindow: $window),
+            $client->jetStream()->objectStore('assets', $window),
+        );
+
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 1, $window);
+        $stored = $bucket->put('three.bin', 'abc')->await();
+
+        self::assertSame(3, $stored->chunks);
+        self::assertSame($this->digestOf('abc'), $stored->digest);
+        self::assertSame(3, substr_count(implode('', $transport->writes), 'PUB $O.assets.C.'));
+    }
+
+    /**
+     * objectStore() without a window builds the handle the constructor builds without one (#333): the factory's own
+     * default is the constructor's, DEFAULT_UPLOAD_WINDOW. assertEquals() compares every property, the window included.
+     */
+    public function testObjectStoreKeepsTheDefaultUploadWindow(): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        self::assertEquals(
+            new ObjectStoreBucket($client, $client->jetStream(), 'assets'),
+            $client->jetStream()->objectStore('assets'),
+        );
+    }
+
+    /**
+     * The order check covers the whole upload, not each window on its own (#328): at window 1 every
+     * chunk is its own window, and acks with the sequences 2, 1, 3 still fail the upload as reordered,
+     * purge the partial NUID and publish no meta record.
+     */
+    #[DataProvider('uploadMethods')]
+    public function testTheOrderCheckSpansWindowsAtWindowOne(string $method): void
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($this->pubAck(2)), $this->pubAck(2)),
+            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
+            sprintf("MSG _INBOX.d 1 %d\r\n%s\r\n", strlen($this->pubAck(3)), $this->pubAck(3)),
+            sprintf("MSG _INBOX.p 1 %d\r\n%s\r\n", strlen('{"success":true,"purged":3}'), '{"success":true,"purged":3}'),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 5_000), $transport));
+        $client->connect()->await();
+
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 1, 1);
+
+        try {
+            $this->uploadWith($method, $bucket, 'order.bin', 'abc');
+            self::fail('acks reordered across windows must abort the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame(
+                'Object upload for "order.bin" was reordered on the wire (ack sequence 1 after 2): a '
+                . 'retried chunk publish landed out of order, which would corrupt the stored object. '
+                . 'The partial upload is purged - retry the upload.',
+                $e->getMessage(),
+            );
+        }
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(3, substr_count($writes, 'PUB $O.assets.C.'));
+        self::assertStringContainsString('$JS.API.STREAM.PURGE.OBJ_assets', $writes);
+        self::assertStringNotContainsString('PUB $O.assets.M.', $writes);
+    }
+
+    /**
+     * A connected-to fake server for an upload whose first full window of `$window` chunks fails its
+     * flush: the previous-revision lookup finds nothing, the first `$window - 1` chunks are acked, the
+     * last chunk of the window is rejected ("window flush rejected") and the purge succeeds.
+     */
+    private function transportFailingTheFirstWindowFlush(int $window): FakeTransport
+    {
+        $windowError = '{"error":{"code":400,"description":"window flush rejected"}}';
+        $purged = sprintf('{"success":true,"purged":%d}', $window);
+
+        $reads = [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound())];
+        for ($i = 1; $i < $window; $i++) {
+            $reads[] = sprintf("MSG _INBOX.c%d 1 %d\r\n%s\r\n", $i, strlen($this->pubAck($i)), $this->pubAck($i));
+        }
+        $reads[] = sprintf("MSG _INBOX.e 1 %d\r\n%s\r\n", strlen($windowError), $windowError);
+        $reads[] = sprintf("MSG _INBOX.p 1 %d\r\n%s\r\n", strlen($purged), $purged);
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, $reads);
+
+        return $transport;
+    }
+
+    /** Uploads `$data` with put(), or with putStream() from a producer that returns it as one block. */
+    private function uploadWith(string $method, ObjectStoreBucket $bucket, string $name, string $data): ObjectInfo
+    {
+        if ($method === 'put') {
+            return $bucket->put($name, $data)->await();
+        }
+
+        $blocks = [$data];
+        $i = 0;
+
+        return $bucket->putStream($name, static function () use (&$i, $blocks): ?string {
+            return $blocks[$i++] ?? null;
+        })->await();
     }
 
     /**
@@ -4017,5 +4398,1040 @@ final class ObjectStoreBucketTest extends TestCase
             implode('', $transport->writes),
             'the fallback must query the meta record per subject',
         );
+    }
+
+    /**
+     * The reply decides, not the version (ADR-31, ADR-44, #272): the connected server reports 2.14.10, but the server
+     * that holds the bucket answers the batched multi_last request with ONE meta record and no Nats-Num-Pending
+     * header, as a server without batched Direct Get answers a batch request. list() takes the per-subject fan-out and
+     * lists both objects, instead of reading that lone record as the whole bucket.
+     */
+    public function testListFallsBackToFanOutWhenTheBatchedReplyLacksNumPending(): void
+    {
+        $logoEnc = $this->encodeName('logo.txt');
+        $readmeEnc = $this->encodeName('readme.md');
+        $streamInfo = (string) json_encode([
+            'config' => ['name' => 'OBJ_assets'],
+            'state' => ['subjects' => ['$O.assets.M.' . $logoEnc => 1, '$O.assets.M.' . $readmeEnc => 1]],
+        ], JSON_THROW_ON_ERROR);
+        $emptyPage = '{"state":{"subjects":{}}}';
+        $logo = ['nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')];
+        $readme = ['nuid' => 'n2', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('world')];
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        // The batched request's reply on the DGET inbox (sid 2: mux SUB=1, DGET SUB=2): one record, no Nats-Num-Pending.
+        $transport->enqueueOnWriteContaining = [
+            'SUB _INBOX.JS.DGET' => [
+                str_replace('HMSG _INBOX.x ', 'HMSG _INBOX.JS.DGET.x ', $this->directMetaReply('logo.txt', $logo, 2)),
+            ],
+        ];
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($streamInfo), $streamInfo),  // metaSubjects() page 1
+            sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($emptyPage), $emptyPage),     // terminator page
+            $this->directMetaReply('logo.txt', $logo, 1),
+            $this->directMetaReply('readme.md', $readme, 1),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $objects = $client->jetStream()->objectStore('assets')->list()->await();
+
+        self::assertSame(['logo.txt', 'readme.md'], array_map(static fn(ObjectInfo $info): string => $info->name, $objects));
+        $writes = implode('', $transport->writes);
+        self::assertSame(1, substr_count($writes, 'multi_last'), 'the batched request is tried once');
+        self::assertStringContainsString('"last_by_subj":"$O.assets.M.' . $readmeEnc . '"', $writes, 'the fan-out reads each object');
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // #325: a meta whose outcome is unknown, the previous revision's purge and lookup, the lookup's order
+    // ---------------------------------------------------------------------------------------------
+
+    private const OLD_NUID = 'oldnuid325';
+
+    private const LOOKUP = '$JS.API.STREAM.MSG.GET.OBJ_assets';
+
+    private const PURGE = '$JS.API.STREAM.PURGE.OBJ_assets';
+
+    private const META = '$O.assets.M.';
+
+    /** @return iterable<string, array{string}> */
+    public static function uploads(): iterable
+    {
+        yield 'put()' => ['put'];
+        yield 'putStream()' => ['putStream'];
+    }
+
+    /**
+     * A meta whose answer never comes may have been stored: the upload purges nothing, neither its own chunks nor
+     * the previous revision's, and the TimeoutException goes through as it is (#325). It used to purge the new
+     * chunks, which a stored meta names, and leave a meta whose object get() cannot read.
+     */
+    #[DataProvider('uploads')]
+    public function testAnUploadWhoseMetaGetsNoAnswerPurgesNothing(string $method): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => null], [], $log);
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->upload($bucket, $method, 'abcdefghij');
+            self::fail('a meta whose answer never comes must fail the upload');
+        } catch (TimeoutException) {
+            // The outcome is unknown: the meta may be stored.
+        }
+
+        self::assertCount(3, $this->uploadedNuids($transport), 'three chunks went out under one NUID');
+        self::assertContains('write ' . self::META . $this->encodeName('logo.txt'), $log);
+        self::assertSame([], $this->purgedNuids($transport), 'no chunks are purged when the meta may be stored');
+    }
+
+    /**
+     * A meta the server refuses was not stored: the new chunks are purged, and only those (#325 keeps this).
+     */
+    #[DataProvider('uploads')]
+    public function testAnUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks(string $method): void
+    {
+        $refusal = '{"error":{"code":400,"err_code":10054,"description":"message size exceeds maximum allowed"}}';
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => $refusal, self::PURGE => '{"success":true,"purged":3}'], [], $log);
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->upload($bucket, $method, 'abcdefghij');
+            self::fail('a refused meta must fail the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame(10054, $e->getErrCode());
+        }
+
+        $nuids = array_values(array_unique($this->uploadedNuids($transport)));
+        self::assertCount(1, $nuids);
+        self::assertSame($nuids, $this->purgedNuids($transport), 'the new chunks are purged, the previous revision is kept');
+    }
+
+    /**
+     * A meta that cannot be encoded never left the client: the new chunks are purged (#325 keeps this), and the
+     * JsonException goes through.
+     */
+    #[DataProvider('uploads')]
+    public function testAnUploadWhoseMetaCannotBeEncodedPurgesTheNewChunks(string $method): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::PURGE => '{"success":true,"purged":3}'], [], $log);
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->upload($bucket, $method, 'abcdefghij', ['bad' => "\xff"]);
+            self::fail('a meta that cannot be encoded must fail the upload');
+        } catch (\JsonException) {
+            // The meta was never written.
+        }
+
+        $nuids = array_values(array_unique($this->uploadedNuids($transport)));
+        self::assertCount(1, $nuids);
+        self::assertSame($nuids, $this->purgedNuids($transport));
+        self::assertNotContains('write ' . self::META . $this->encodeName('logo.txt'), $log);
+    }
+
+    /**
+     * The previous revision's purge whose answer never comes does not fail an overwrite that was stored (#325): put()
+     * returns the new object.
+     */
+    public function testAPutWhosePurgeOfThePreviousRevisionGetsNoAnswerReturnsTheObject(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => $this->pubAck(9), self::PURGE => null], [], $log);
+        $client = $this->quickClient($transport);
+
+        $stored = $client->jetStream()->objectStore('assets')->put('logo.txt', 'new')->await();
+
+        self::assertSame('logo.txt', $stored->name);
+        self::assertSame(3, $stored->size);
+        self::assertSame([self::OLD_NUID], $this->purgedNuids($transport), 'the purge went out and was not answered');
+    }
+
+    /**
+     * The same for delete(): the tombstone is stored, and a purge whose answer never comes does not fail it (#325).
+     */
+    public function testADeleteWhosePurgeGetsNoAnswerReturnsTheTombstone(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => $this->previousRevision(), self::META => $this->pubAck(9), self::PURGE => null], [], $log);
+        $client = $this->quickClient($transport);
+
+        $deleted = $client->jetStream()->objectStore('assets')->delete('logo.txt')->await();
+
+        self::assertTrue($deleted->deleted);
+        self::assertSame([self::OLD_NUID], $this->purgedNuids($transport), 'the purge went out and was not answered');
+    }
+
+    /**
+     * The previous revision's lookup whose answer never comes does not fail the put (#325): it is stored, and nothing
+     * is purged, since no previous revision is known.
+     */
+    public function testAPutWhoseLookupGetsNoAnswerReturnsTheObjectAndPurgesNothing(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject($transport, [self::LOOKUP => null, self::META => $this->pubAck(9)], [], $log);
+        $client = $this->quickClient($transport);
+
+        $stored = $client->jetStream()->objectStore('assets')->put('logo.txt', 'new')->await();
+
+        self::assertSame('logo.txt', $stored->name);
+        self::assertContains('write ' . self::LOOKUP, $log);
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /**
+     * A lookup refused for lack of permission does not fail the put either (#325): every NatsException of the lookup
+     * means "no previous revision known", not only a JetStreamException or a timeout.
+     */
+    public function testAPutWhoseLookupIsRefusedReturnsTheObjectAndPurgesNothing(): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $refusal = "-ERR 'Permissions Violation for Publish to \"" . self::LOOKUP . "\"'\r\n";
+        $this->answerBySubject($transport, [self::LOOKUP => $refusal, self::META => $this->pubAck(9)], [], $log);
+        $client = $this->quickClient($transport);
+
+        $stored = $client->jetStream()->objectStore('assets')->put('logo.txt', 'new')->await();
+
+        self::assertSame('logo.txt', $stored->name);
+        self::assertContains('write ' . self::LOOKUP, $log);
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function writesThatReplaceAnObject(): iterable
+    {
+        yield 'delete()' => ['delete'];
+        yield 'put() of an empty object' => ['empty put'];
+        yield 'putStream() with chunks' => ['putStream'];
+    }
+
+    /**
+     * The previous revision's lookup has its answer before the new meta is written, however late that answer comes
+     * (#325). A lookup that reached the server after the meta read the new record: after delete() the tombstone,
+     * whose NUID is empty, so the deleted object's chunks were never purged, and after an empty put() the new meta.
+     * Here the lookup's answer is held back 50 ms.
+     */
+    #[DataProvider('writesThatReplaceAnObject')]
+    public function testThePreviousRevisionIsReadBeforeTheNewMetaIsWritten(string $write): void
+    {
+        $log = [];
+        $transport = $this->scriptedServer();
+        $this->answerBySubject(
+            $transport,
+            [self::LOOKUP => $this->previousRevision(), self::META => $this->pubAck(9), self::PURGE => '{"success":true,"purged":4}'],
+            [self::LOOKUP => 0.05],
+            $log,
+        );
+        $client = $this->quickClient($transport);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        match ($write) {
+            'delete' => $bucket->delete('logo.txt')->await(),
+            'empty put' => $bucket->put('logo.txt', '')->await(),
+            default => $this->upload($bucket, 'putStream', 'abcdefghij'),
+        };
+
+        $answered = array_search('answer ' . self::LOOKUP, $log, true);
+        $metaWritten = array_search('write ' . self::META . $this->encodeName('logo.txt'), $log, true);
+        self::assertIsInt($answered, 'the lookup was answered');
+        self::assertIsInt($metaWritten, 'the meta was written');
+        self::assertLessThan($metaWritten, $answered, 'the lookup is answered before the meta is written: ' . implode(', ', $log));
+        self::assertSame([self::OLD_NUID], $this->purgedNuids($transport));
+    }
+
+    private function scriptedServer(): FakeTransport
+    {
+        return new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+    }
+
+    /** A connected client with a short request timeout, for the answers that never come. */
+    private function quickClient(FakeTransport $transport): NatsClient
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 300), $transport));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /** The STREAM.MSG.GET answer of the object's previous revision: four chunks under OLD_NUID. */
+    private function previousRevision(): string
+    {
+        return $this->metaGetResponse('logo.txt', ['nuid' => self::OLD_NUID, 'size' => 16, 'chunks' => 4, 'digest' => $this->digestOf('0123456789abcdef')]);
+    }
+
+    /**
+     * Uploads $data as logo.txt with put() or putStream() (in blocks of 3 bytes).
+     *
+     * @param array<string,string> $metadata
+     */
+    private function upload(ObjectStoreBucket $bucket, string $method, string $data, array $metadata = []): ObjectInfo
+    {
+        if ($method === 'put') {
+            return $bucket->put('logo.txt', $data, $metadata)->await();
+        }
+
+        $blocks = $data === '' ? [] : str_split($data, 3);
+        $index = 0;
+
+        return $bucket->putStream('logo.txt', static function () use (&$index, $blocks): ?string {
+            return $blocks[$index++] ?? null;
+        }, $metadata)->await();
+    }
+
+    /**
+     * A scripted server that answers each request by its subject, not in the order the requests are written (#325),
+     * so that a test does not encode the order it checks. $answers maps a subject prefix to the reply's body: null
+     * takes the request and never answers it (the answer lost), and a value starting with "-ERR" is sent as that
+     * frame. Chunk publishes are acked with rising sequences. $hold delays the answer to a prefix by that many
+     * seconds. $log gets "write <subject>" for each request as it is written and "answer <subject>" for each held
+     * answer as it is delivered to the read queue.
+     *
+     * @param array<string, string|null> $answers
+     * @param array<string, float> $hold
+     * @param list<string> $log
+     */
+    private function answerBySubject(FakeTransport $transport, array $answers, array $hold, array &$log): void
+    {
+        $base = null;
+        $sequence = 0;
+
+        $transport->onWrite = function (string $bytes) use ($transport, $answers, $hold, &$log, &$base, &$sequence): array {
+            $head = strtok($bytes, "\r\n");
+            if ($head === false) {
+                return [];
+            }
+
+            $tokens = explode(' ', $head);
+            if ($tokens[0] === 'SUB') {
+                $subject = $tokens[1] ?? '';
+                if (str_starts_with($subject, '_INBOX.') && str_ends_with($subject, '.*')) {
+                    $base = substr($subject, 0, -1);
+                }
+
+                return [];
+            }
+
+            if ($base === null || ($tokens[0] !== 'PUB' && $tokens[0] !== 'HPUB')) {
+                return [];
+            }
+
+            $subject = $tokens[1] ?? '';
+            $replyTo = $tokens[2] ?? '';
+            if (!str_starts_with($replyTo, $base)) {
+                return [];
+            }
+
+            $log[] = 'write ' . $subject;
+
+            $prefix = null;
+            foreach (array_keys($answers) as $candidate) {
+                if (str_starts_with($subject, $candidate)) {
+                    $prefix = $candidate;
+
+                    break;
+                }
+            }
+
+            if ($prefix !== null) {
+                $answer = $answers[$prefix];
+            } elseif (str_starts_with($subject, '$O.assets.C.')) {
+                $answer = $this->pubAck(++$sequence);
+            } else {
+                $answer = null;
+            }
+
+            if ($answer === null) {
+                return [];
+            }
+
+            $frame = str_starts_with($answer, '-ERR')
+                ? $answer
+                : sprintf("MSG %s 1 %d\r\n%s\r\n", $replyTo, strlen($answer), $answer);
+
+            if ($prefix !== null && isset($hold[$prefix])) {
+                EventLoop::delay($hold[$prefix], static function () use ($transport, $frame, $subject, &$log): void {
+                    $log[] = 'answer ' . $subject;
+                    $transport->pushReadChunk($frame);
+                });
+
+                return [];
+            }
+
+            return [$frame];
+        };
+    }
+
+    /** @return list<string> the NUID of every chunk publish written, one entry per chunk */
+    private function uploadedNuids(FakeTransport $transport): array
+    {
+        $nuids = [];
+        foreach ($transport->writes as $write) {
+            if (preg_match('/^PUB \$O\.assets\.C\.(\S+) /', $write, $match) === 1) {
+                $nuids[] = $match[1];
+            }
+        }
+
+        return $nuids;
+    }
+
+    /** @return list<string> the NUID each STREAM.PURGE written filters on, in write order */
+    private function purgedNuids(FakeTransport $transport): array
+    {
+        $nuids = [];
+        foreach ($transport->writes as $write) {
+            if (str_starts_with($write, 'PUB ' . self::PURGE . ' ')
+                && preg_match('/"filter":"\$O\.assets\.C\.([^"]+)"/', $write, $match) === 1) {
+                $nuids[] = $match[1];
+            }
+        }
+
+        return $nuids;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // #327: fast-ingest uploads, putFast() and putStreamFast()
+    // ---------------------------------------------------------------------------------------------
+
+    private const INFO_2_14 = 'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true}';
+
+    /** The answer of a 2.14 server to the first message of a batch on a stream without `allow_batched`. */
+    private const BATCH_PUBLISH_DISABLED = '{"error":{"code":400,"err_code":10205,"description":"batch publish is disabled"},"stream":"OBJ_assets","seq":0}';
+
+    /** @return iterable<string, array{string}> */
+    public static function fastUploads(): iterable
+    {
+        yield 'putFast()' => ['putFast'];
+        yield 'putStreamFast()' => ['putStreamFast'];
+    }
+
+    /**
+     * A connected client for the fast-ingest uploads: the requests (the lookup, the meta, the purge) are answered by
+     * subject, as answerBySubject() does, and the batch's messages by a ScriptedFastIngestServer attached after
+     * connect(). Both set FakeTransport::$onWrite, so whichever is set second would replace the first: onWrite returns
+     * what both return. $log gets "fi <seq>.<op>" for each batch message as it is written, beside answerBySubject()'s
+     * "write <subject>" and "answer <subject>".
+     *
+     * @param array<string, string|null> $answers
+     * @param \Closure(array{subject:string,reply:string,flow:int,gap:string,seq:int,op:int,headers:string,payload:string}): list<string> $respond
+     * @param list<string> $log
+     * @param array<string, float> $hold
+     * @return array{NatsClient, ScriptedFastIngestServer, FakeTransport}
+     */
+    private function fastIngestClient(array $answers, \Closure $respond, array &$log, array $hold = [], ?\Closure $errorListener = null): array
+    {
+        $transport = new FakeTransport([self::INFO_2_14 . "\r\n", "PONG\r\n"]);
+        $this->answerBySubject($transport, $answers, $hold, $log);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 300, pingIntervalSeconds: 0, errorListener: $errorListener), $transport));
+        $client->connect()->await();
+
+        $requests = $transport->onWrite;
+        self::assertNotNull($requests);
+        $server = new ScriptedFastIngestServer($transport, $respond);
+        $batch = $transport->onWrite;
+        self::assertNotNull($batch);
+
+        $transport->onWrite = static function (string $bytes) use ($requests, $batch, $server, &$log): array {
+            $before = count($server->messages);
+            $out = [...$requests($bytes), ...$batch($bytes)];
+            foreach (array_slice($server->messages, $before) as $message) {
+                $log[] = 'fi ' . $message['seq'] . '.' . $message['op'];
+            }
+
+            return $out;
+        };
+
+        return [$client, $server, $transport];
+    }
+
+    /**
+     * The replies of a 2.14 server to a batch that goes well: the first message starts it at flow 100, and the commit
+     * is answered with the PubAck that counts $count messages.
+     *
+     * @return \Closure(array{subject:string,reply:string,flow:int,gap:string,seq:int,op:int,headers:string,payload:string}): list<string>
+     */
+    private static function startsAndCommits(int $count): \Closure
+    {
+        return static fn(array $m): array => match ($m['op']) {
+            0 => [self::flowAck(0)],
+            2 => [self::batchPubAck($m['reply'], $count)],
+            default => [],
+        };
+    }
+
+    private static function flowAck(int $seq): string
+    {
+        return sprintf('{"type":"ack","seq":%d,"msgs":100}', $seq);
+    }
+
+    /**
+     * The PubAck that ends the batch whose message has the reply subject $reply, counting $count messages.
+     */
+    private static function batchPubAck(string $reply, int $count): string
+    {
+        $tokens = explode('.', $reply);
+
+        return sprintf('{"stream":"OBJ_assets","seq":%d,"batch":"%s","count":%d}', 20 + $count, $tokens[count($tokens) - 6], $count);
+    }
+
+    /**
+     * Uploads $data as logo.txt with putFast() or putStreamFast() (in blocks of 3 bytes).
+     */
+    private function uploadFast(ObjectStoreBucket $bucket, string $method, string $data, ?int $ackTimeoutMs = null): ObjectInfo
+    {
+        if ($method === 'putFast') {
+            return $bucket->putFast('logo.txt', $data, ackTimeoutMs: $ackTimeoutMs)->await();
+        }
+
+        $blocks = $data === '' ? [] : str_split($data, 3);
+        $index = 0;
+
+        return $bucket->putStreamFast('logo.txt', static function () use (&$index, $blocks): ?string {
+            return $blocks[$index++] ?? null;
+        }, ackTimeoutMs: $ackTimeoutMs)->await();
+    }
+
+    /**
+     * The `<seq>.<op>` of each batch message written, pings left out.
+     *
+     * @return list<string>
+     */
+    private static function batchMessages(ScriptedFastIngestServer $server): array
+    {
+        return array_values(array_filter($server->sequenceAndOperations(), static fn(string $message): bool => !str_ends_with($message, '.4')));
+    }
+
+    /** The one NUID the batch's messages went to. */
+    private function fastUploadNuid(FakeTransport $transport): string
+    {
+        $nuids = array_values(array_unique($this->uploadedNuids($transport)));
+        self::assertCount(1, $nuids, 'every batch message goes to one NUID');
+
+        return $nuids[0];
+    }
+
+    /**
+     * A commit that gets no answer (ackTimeoutMs 200, only the start acked): the commit's TimeoutException surfaces.
+     * settle() sends its EOB commit at 4 and waits for it, and only then is the new NUID purged, once. The upload takes
+     * the commit's ack timeout and settle()'s: twice the ack timeout.
+     */
+    public function testAFastUploadWhoseCommitGetsNoAnswerSettlesThenPurgesOnce(): void
+    {
+        $log = [];
+        [$client, $server, $transport] = $this->fastIngestClient(
+            [self::LOOKUP => $this->previousRevision(), self::PURGE => '{"success":true,"purged":3}'],
+            static fn(array $m): array => $m['op'] === 0 ? [self::flowAck(0)] : [],
+            $log,
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        $startNs = hrtime(true);
+        try {
+            $this->uploadFast($bucket, 'putFast', 'abcdefghij', 200);
+            self::fail('a commit without an answer must fail the upload');
+        } catch (TimeoutException $e) {
+            self::assertStringContainsString('no PubAck for the commit at batch sequence 3 within 200 ms', $e->getMessage());
+        }
+        self::assertGreaterThanOrEqual(0.39, (hrtime(true) - $startNs) / 1e9, 'the commit and settle() each waited 200 ms');
+
+        self::assertSame(['1.0', '2.1', '3.2', '4.3'], self::batchMessages($server));
+        self::assertSame([$this->fastUploadNuid($transport)], $this->purgedNuids($transport), 'one purge, of the new chunks');
+        $eob = array_search('fi 4.3', $log, true);
+        $purge = array_search('write ' . self::PURGE, $log, true);
+        self::assertIsInt($eob);
+        self::assertIsInt($purge);
+        self::assertGreaterThan($eob, $purge, 'the purge follows settle()\'s EOB commit: ' . implode(', ', $log));
+        self::assertNotContains('write ' . self::META . $this->encodeName('logo.txt'), $log, 'no meta is written');
+    }
+
+    /**
+     * A producer that throws after three blocks of 4 bytes (chunk size 4): its own exception surfaces, the batch is
+     * ended by settle()'s EOB commit at 3 (the third block was held back, never sent), the control inbox is released
+     * once, and the new NUID is purged after the EOB commit's answer.
+     */
+    public function testAProducerThatThrowsMidBatchEndsTheBatchAndPurgesItsChunks(): void
+    {
+        $log = [];
+        [$client, $server, $transport] = $this->fastIngestClient(
+            [self::LOOKUP => $this->notFound(), self::PURGE => '{"success":true,"purged":2}'],
+            static fn(array $m): array => match ($m['op']) {
+                0 => [self::flowAck(0)],
+                3 => [self::batchPubAck($m['reply'], 2)],
+                default => [],
+            },
+            $log,
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+        $failure = new \RuntimeException('the producer failed');
+        $blocks = ['abcd', 'efgh', 'ijkl'];
+
+        try {
+            $bucket->putStreamFast('logo.txt', static function () use (&$blocks, $failure): string {
+                return array_shift($blocks) ?? throw $failure;
+            })->await();
+            self::fail('the producer\'s exception must fail the upload');
+        } catch (\RuntimeException $e) {
+            self::assertSame($failure, $e);
+        }
+
+        self::assertSame(['1.0', '2.1', '3.3'], self::batchMessages($server));
+        self::assertSame(1, $server->subscribes);
+        self::assertCount(1, $server->unsubscribes, 'the control inbox is released');
+        self::assertSame([$this->fastUploadNuid($transport)], $this->purgedNuids($transport));
+        self::assertGreaterThan(array_search('fi 3.3', $log, true), array_search('write ' . self::PURGE, $log, true), implode(', ', $log));
+    }
+
+    /**
+     * A commit answered with an earlier end (count 2 of 3): the FastBatchException surfaces, settle() sends nothing
+     * after the commit, the new NUID is purged once, and no meta is written.
+     */
+    public function testAFastUploadWhoseCommitIsAnsweredWithAnEarlierEndPurgesAndWritesNoMeta(): void
+    {
+        $log = [];
+        [$client, $server, $transport] = $this->fastIngestClient(
+            [self::LOOKUP => $this->notFound(), self::PURGE => '{"success":true,"purged":2}'],
+            self::startsAndCommits(2),
+            $log,
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->uploadFast($bucket, 'putFast', 'abcdefghij');
+            self::fail('a batch that ended before its commit must fail the upload');
+        } catch (FastBatchException $e) {
+            self::assertSame(2, $e->pubAck?->batchCount);
+        }
+
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
+        self::assertSame([$this->fastUploadNuid($transport)], $this->purgedNuids($transport));
+        self::assertNotContains('write ' . self::META . $this->encodeName('logo.txt'), $log);
+    }
+
+    /**
+     * The meta step is put()'s (#325): a meta whose answer never comes may have been stored, so the upload purges
+     * nothing, neither its own chunks nor the previous revision's, and the TimeoutException goes through.
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadWhoseMetaGetsNoAnswerPurgesNothing(string $method): void
+    {
+        $log = [];
+        [$client, $server, $transport] = $this->fastIngestClient([self::LOOKUP => $this->previousRevision(), self::META => null], self::startsAndCommits(3), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->uploadFast($bucket, $method, 'abcdefghij');
+            self::fail('a meta whose answer never comes must fail the upload');
+        } catch (TimeoutException) {
+            // The outcome is unknown: the meta may be stored.
+        }
+
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
+        self::assertContains('write ' . self::META . $this->encodeName('logo.txt'), $log);
+        self::assertSame([], $this->purgedNuids($transport), 'no chunks are purged when the meta may be stored');
+    }
+
+    /**
+     * A meta the server refuses was not stored: the new chunks are purged, and only those, as put() does (#325).
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks(string $method): void
+    {
+        $refusal = '{"error":{"code":400,"err_code":10054,"description":"message size exceeds maximum allowed"}}';
+        $log = [];
+        [$client, , $transport] = $this->fastIngestClient(
+            [self::LOOKUP => $this->previousRevision(), self::META => $refusal, self::PURGE => '{"success":true,"purged":3}'],
+            self::startsAndCommits(3),
+            $log,
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->uploadFast($bucket, $method, 'abcdefghij');
+            self::fail('a refused meta must fail the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame(10054, $e->getErrCode());
+        }
+
+        self::assertSame([$this->fastUploadNuid($transport)], $this->purgedNuids($transport), 'the new chunks are purged, the previous revision is kept');
+    }
+
+    /**
+     * A fast upload over an object: the previous revision's lookup, its answer held back 50 ms, is answered before the
+     * meta's HPUB is written (#325), the meta names the three chunks and the digest, and the previous revision's
+     * chunks are purged after it.
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadReadsThePreviousRevisionBeforeItsMetaAndPurgesIt(string $method): void
+    {
+        $log = [];
+        [$client, , $transport] = $this->fastIngestClient(
+            [self::LOOKUP => $this->previousRevision(), self::META => $this->pubAck(9), self::PURGE => '{"success":true,"purged":4}'],
+            self::startsAndCommits(3),
+            $log,
+            [self::LOOKUP => 0.05],
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        $stored = $this->uploadFast($bucket, $method, 'abcdefghij');
+
+        self::assertSame(10, $stored->size);
+        self::assertSame(3, $stored->chunks);
+        self::assertSame($this->digestOf('abcdefghij'), $stored->digest);
+        $answered = array_search('answer ' . self::LOOKUP, $log, true);
+        $metaWritten = array_search('write ' . self::META . $this->encodeName('logo.txt'), $log, true);
+        self::assertIsInt($answered, 'the lookup was answered');
+        self::assertIsInt($metaWritten, 'the meta was written');
+        self::assertLessThan($metaWritten, $answered, 'the lookup is answered before the meta is written: ' . implode(', ', $log));
+        self::assertSame([self::OLD_NUID], $this->purgedNuids($transport));
+        $meta = implode('', array_filter($transport->writes, static fn(string $write): bool => str_starts_with($write, 'HPUB ' . self::META)));
+        self::assertStringContainsString('"chunks":3', $meta);
+        self::assertStringContainsString('"nuid":"' . $this->fastUploadNuid($transport) . '"', $meta);
+    }
+
+    /**
+     * A bucket without `allow_batched` (10205 at the first chunk): after the cleanup, the upload throws a
+     * JetStreamException that names the bucket and the ways to set the flag, with code 400, err_code 10205 and the
+     * server's error as its previous. Only the first chunk was sent, and the new NUID is purged once.
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadToABucketWithoutAllowBatchedNamesTheBucketAndTheWaysToAllowIt(string $method): void
+    {
+        $log = [];
+        [$client, $server, $transport] = $this->fastIngestClient(
+            [self::LOOKUP => $this->notFound(), self::PURGE => '{"success":true,"purged":0}'],
+            static fn(array $m): array => $m['op'] === 0 ? [self::BATCH_PUBLISH_DISABLED] : [],
+            $log,
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->uploadFast($bucket, $method, 'abcdefghij');
+            self::fail('a bucket without allow_batched must fail the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(
+                'Object Store bucket "assets" does not allow fast-ingest uploads (batch publish is disabled): create the bucket'
+                . ' with new ObjectStoreConfig(allowBatched: true) (or the option allow_batched), or call enableFastIngest()'
+                . ' on the existing bucket',
+                $e->getMessage(),
+            );
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10205, $e->getErrCode());
+            $original = $e->getPrevious();
+            self::assertInstanceOf(JetStreamException::class, $original);
+            self::assertSame('batch publish is disabled', $original->getMessage());
+            self::assertSame(10205, $original->getErrCode());
+        }
+
+        self::assertSame(['1.0'], $server->sequenceAndOperations());
+        self::assertSame([$this->fastUploadNuid($transport)], $this->purgedNuids($transport));
+    }
+
+    /**
+     * A server before 2.14 answers the first chunk with a plain PubAck: it stored the chunk as a plain publish. The
+     * UnsupportedFeatureException surfaces, nothing more was sent, and the new NUID is purged once.
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadToAServerBefore214PurgesTheChunkItStoredAsAPlainPublish(string $method): void
+    {
+        $log = [];
+        [$client, $server, $transport] = $this->fastIngestClient(
+            [self::LOOKUP => $this->notFound(), self::PURGE => '{"success":true,"purged":1}'],
+            static fn(array $m): array => ['{"stream":"OBJ_assets","seq":7}'],
+            $log,
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->uploadFast($bucket, $method, 'abcdefghij');
+            self::fail('a server before 2.14 must fail the upload');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('allow_batched', $e->feature);
+        }
+
+        self::assertSame(['1.0'], $server->sequenceAndOperations());
+        self::assertSame([$this->fastUploadNuid($transport)], $this->purgedNuids($transport));
+    }
+
+    /**
+     * A client that was never connected: the control inbox's subscribe fails, nothing was sent, and the purge fails at
+     * once. The subscribe's ConnectionException surfaces, and nothing at all is written.
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadOnAClientThatIsNotConnectedWritesNothing(string $method): void
+    {
+        $transport = new FakeTransport([self::INFO_2_14 . "\r\n", "PONG\r\n"]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 300, pingIntervalSeconds: 0), $transport));
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        try {
+            $this->uploadFast($bucket, $method, 'abcdefghij');
+            self::fail('an upload on a client that is not connected must fail');
+        } catch (ConnectionException $e) {
+            self::assertSame('Connection is not open', $e->getMessage());
+        }
+
+        delay(0.05);
+        self::assertSame([], $transport->writes);
+    }
+
+    /** @return iterable<string, array{string, int, int, int, string}> */
+    public static function settingsOutOfRange(): iterable
+    {
+        foreach (['putFast', 'putStreamFast'] as $method) {
+            yield $method . ', flow 0' => [$method, 0, 2, 300, 'Fast batch flow must be between 1 and 65535, 0 given'];
+            yield $method . ', maxOutstandingAcks 4' => [$method, 100, 4, 300, 'Fast batch maxOutstandingAcks must be between 1 and 3, 4 given'];
+            yield $method . ', ackTimeoutMs 0' => [$method, 100, 2, 0, 'Fast batch ackTimeoutMs must be greater than zero, 0 given'];
+        }
+    }
+
+    /**
+     * A setting out of range fails the upload with FastPublisher's JetStreamException before anything is sent: the
+     * publisher is constructed before the previous revision's lookup starts. The lookup runs in a fiber of its own and
+     * writes at the next suspension, so nothing written is checked after a delay.
+     */
+    #[DataProvider('settingsOutOfRange')]
+    public function testAFastUploadWithASettingOutOfRangeSendsNothing(string $method, int $flow, int $maxOutstandingAcks, int $ackTimeoutMs, string $message): void
+    {
+        $log = [];
+        [$client, , $transport] = $this->fastIngestClient([self::LOOKUP => $this->notFound()], self::startsAndCommits(1), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+        $written = count($transport->writes);
+
+        $upload = $method === 'putFast'
+            ? $bucket->putFast('logo.txt', 'abc', [], null, $flow, $maxOutstandingAcks, $ackTimeoutMs)
+            : $bucket->putStreamFast('logo.txt', static fn(): ?string => null, [], $flow, $maxOutstandingAcks, $ackTimeoutMs);
+
+        try {
+            $upload->await();
+            self::fail('a setting out of range must fail the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame($message, $e->getMessage());
+        }
+
+        delay(0.05);
+        self::assertSame($written, count($transport->writes), 'nothing was written: ' . implode(' | ', array_slice($transport->writes, $written)));
+    }
+
+    /**
+     * An empty object name is refused with put()'s JetStreamException ('Invalid object name') before anything is sent.
+     */
+    #[DataProvider('fastUploads')]
+    public function testAFastUploadWithAnEmptyNameSendsNothing(string $method): void
+    {
+        $log = [];
+        [$client, , $transport] = $this->fastIngestClient([self::LOOKUP => $this->notFound()], self::startsAndCommits(1), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+        $written = count($transport->writes);
+
+        $upload = $method === 'putFast'
+            ? $bucket->putFast('', 'abc')
+            : $bucket->putStreamFast('', static fn(): ?string => null);
+
+        try {
+            $upload->await();
+            self::fail('an empty name must fail the upload');
+        } catch (JetStreamException $e) {
+            self::assertSame('Invalid object name', $e->getMessage());
+        }
+
+        delay(0.05);
+        self::assertSame($written, count($transport->writes), 'nothing was written: ' . implode(' | ', array_slice($transport->writes, $written)));
+    }
+
+    /**
+     * The batch's shape for putFast(): every chunk but the last is added and the last one commits (1.0, 2.1, 3.2),
+     * each reply subject asks for gap mode `fail` and the flow given, and the chunks are sliced in order.
+     */
+    public function testAFastUploadAddsEveryChunkButTheLastAndCommitsTheLastInGapModeFail(): void
+    {
+        $log = [];
+        [$client, $server] = $this->fastIngestClient([self::LOOKUP => $this->notFound(), self::META => $this->pubAck(9)], self::startsAndCommits(3), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        $stored = $bucket->putFast('logo.txt', 'abcdefghij', flow: 7)->await();
+
+        self::assertSame(3, $stored->chunks);
+        self::assertSame(['1.0', '2.1', '3.2'], $server->sequenceAndOperations());
+        self::assertSame(['abcd', 'efgh', 'ij'], array_column($server->messages, 'payload'));
+        self::assertSame(['fail', 'fail', 'fail'], array_column($server->messages, 'gap'));
+        self::assertSame([7, 7, 7], array_column($server->messages, 'flow'));
+    }
+
+    /** @return iterable<string, array{string, list<string>}> */
+    public static function oneChunkAndEmptyObjects(): iterable
+    {
+        yield 'one chunk' => ['abc', ['1.2']];
+        yield 'one full chunk' => ['abcd', ['1.2']];
+        yield 'empty' => ['', []];
+    }
+
+    /**
+     * putFast(): a one-chunk object is a batch of one, its commit at 1 (1.2); an empty object sends no batch and
+     * subscribes no control inbox, only the meta (chunks 0).
+     *
+     * @param list<string> $expected
+     */
+    #[DataProvider('oneChunkAndEmptyObjects')]
+    public function testAOneChunkFastUploadIsABatchOfOneAndAnEmptyOneSendsNoBatch(string $data, array $expected): void
+    {
+        $log = [];
+        [$client, $server] = $this->fastIngestClient([self::LOOKUP => $this->notFound(), self::META => $this->pubAck(9)], self::startsAndCommits(1), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        $stored = $this->uploadFast($bucket, 'putFast', $data);
+
+        self::assertSame($expected, $server->sequenceAndOperations());
+        self::assertSame(count($expected), $stored->chunks);
+        self::assertSame(strlen($data), $stored->size);
+        self::assertSame($expected === [] ? 0 : 1, $server->subscribes);
+        self::assertContains('write ' . self::META . $this->encodeName('logo.txt'), $log);
+    }
+
+    /** @return iterable<string, array{list<string>, list<string>, list<string>}> */
+    public static function producedBlocks(): iterable
+    {
+        yield 'two blocks on chunk boundaries' => [['abcd', 'efgh'], ['1.0', '2.2'], ['abcd', 'efgh']];
+        yield 'one block of a chunk and a half' => [['abcdef'], ['1.0', '2.2'], ['abcd', 'ef']];
+        yield 'one block of two chunks and a half' => [['abcdefghij'], ['1.0', '2.1', '3.2'], ['abcd', 'efgh', 'ij']];
+        yield 'an empty block, then a short one' => [['', 'abc'], ['1.2'], ['abc']];
+        yield 'only an empty block' => [[''], [], []];
+    }
+
+    /**
+     * putStreamFast() re-chunks the producer's blocks to the chunk size (4) and holds one chunk back, so that the last
+     * chunk is the commit; a producer that returns only an empty block sends no batch and subscribes nothing.
+     *
+     * @param list<string> $blocks
+     * @param list<string> $expected
+     * @param list<string> $payloads
+     */
+    #[DataProvider('producedBlocks')]
+    public function testAStreamedFastUploadHoldsTheLastChunkBackForTheCommit(array $blocks, array $expected, array $payloads): void
+    {
+        $log = [];
+        [$client, $server] = $this->fastIngestClient([self::LOOKUP => $this->notFound(), self::META => $this->pubAck(9)], self::startsAndCommits(count($expected)), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        $stored = $bucket->putStreamFast('logo.txt', static function () use (&$blocks): ?string {
+            return array_shift($blocks);
+        })->await();
+
+        self::assertSame($expected, $server->sequenceAndOperations());
+        self::assertSame($payloads, array_column($server->messages, 'payload'));
+        self::assertSame(count($expected), $stored->chunks);
+        self::assertSame($this->digestOf(implode('', $payloads)), $stored->digest);
+        self::assertSame($expected === [] ? 0 : 1, $server->subscribes);
+    }
+
+    /** @return iterable<string, array{?string, ?string}> */
+    public static function descriptions(): iterable
+    {
+        yield 'none' => [null, null];
+        yield 'empty' => ['', null];
+        yield 'set' => ['The logo', 'The logo'];
+    }
+
+    /**
+     * putFast() writes the description into the meta as put() does: only a non-empty one.
+     */
+    #[DataProvider('descriptions')]
+    public function testAFastUploadWritesTheDescriptionAsPutDoes(?string $description, ?string $expected): void
+    {
+        $log = [];
+        [$client, , $transport] = $this->fastIngestClient([self::LOOKUP => $this->notFound(), self::META => $this->pubAck(9)], self::startsAndCommits(1), $log);
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        $stored = $bucket->putFast('logo.txt', 'abc', [], $description)->await();
+
+        self::assertSame($expected ?? '', $stored->description);
+        $meta = implode('', array_filter($transport->writes, static fn(string $write): bool => str_starts_with($write, 'HPUB ' . self::META)));
+        self::assertNotSame('', $meta);
+        if ($expected === null) {
+            self::assertStringNotContainsString('"description"', $meta);
+        } else {
+            self::assertStringContainsString('"description":"' . $expected . '"', $meta);
+        }
+    }
+
+    /**
+     * The notices that do not end the batch reach the client's error listener: a control reply that is not JSON comes
+     * to NatsOptions::$errorListener as a FastBatchException, and the upload goes on and stores the object.
+     */
+    public function testANoticeOfTheBatchReachesTheErrorListener(): void
+    {
+        $errors = [];
+        $log = [];
+        [$client] = $this->fastIngestClient(
+            [self::LOOKUP => $this->notFound(), self::META => $this->pubAck(9)],
+            static fn(array $m): array => match ($m['op']) {
+                0 => [self::flowAck(0)],
+                1 => ['not json'],
+                2 => [self::batchPubAck($m['reply'], 3)],
+                default => [],
+            },
+            $log,
+            [],
+            static function (\Throwable $error) use (&$errors): void {
+                $errors[] = $error;
+            },
+        );
+        $bucket = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4);
+
+        $stored = $bucket->putFast('logo.txt', 'abcdefghij')->await();
+
+        self::assertSame(3, $stored->chunks);
+        self::assertCount(1, $errors);
+        self::assertInstanceOf(FastBatchException::class, $errors[0]);
+        self::assertStringContainsString('malformed control reply: not json', $errors[0]->getMessage());
+    }
+
+    /**
+     * enableFastIngest() updates the backing stream with allow_batched=true, keeping the rest of its config, and returns
+     * the StreamInfo of the update.
+     */
+    public function testEnableFastIngest(): void
+    {
+        $info = '{"config":{"name":"OBJ_assets","subjects":["$O.assets.>"],"max_bytes":1000}}';
+        $updated = '{"config":{"name":"OBJ_assets","allow_batched":true,"max_bytes":1000}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($info), $info),       // STREAM.INFO
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($updated), $updated), // STREAM.UPDATE
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $stream = $client->jetStream()->objectStore('assets')->enableFastIngest()->await();
+
+        self::assertSame('OBJ_assets', $stream->name);
+        self::assertSame(['name' => 'OBJ_assets', 'allow_batched' => true, 'max_bytes' => 1000], $stream->raw['config'] ?? null);
+        self::assertStringContainsString('$JS.API.STREAM.INFO.OBJ_assets', $transport->writes[3]);
+        self::assertStringContainsString('$JS.API.STREAM.UPDATE.OBJ_assets', $transport->writes[4]);
+        self::assertStringContainsString('"allow_batched":true', $transport->writes[4]);
+        self::assertStringContainsString('"max_bytes":1000', $transport->writes[4]);
     }
 }

@@ -10,6 +10,7 @@ use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreBucket;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -203,6 +204,28 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
         // kills UnwrapArrayFilter @ 110 - the empty-array field is removed; without array_filter it
         // would be re-sent (as an empty JSON array) on the UPDATE.
         self::assertStringContainsString('"sealed":true', $w);
+        self::assertStringContainsString('"max_bytes":1000', $w);
+        self::assertStringNotContainsString('"consumer_limits"', $w);
+    }
+
+    /**
+     * enableFastIngest() (#327): the same filter as seal() - array_filter() drops empty-array config fields from the
+     * STREAM.UPDATE while scalar config (max_bytes) stays beside allow_batched:true.
+     */
+    public function testEnableFastIngestDropsEmptyArrayConfigFields(): void
+    {
+        $info = '{"config":{"name":"OBJ_assets","max_bytes":1000,"consumer_limits":{}}}';
+        $updated = '{"config":{"name":"OBJ_assets","allow_batched":true}}';
+
+        $client = $this->client([
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($info), $info),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($updated), $updated),
+        ]);
+
+        $client->jetStream()->objectStore('assets')->enableFastIngest()->await();
+        $w = $this->writes();
+
+        self::assertStringContainsString('"allow_batched":true', $w);
         self::assertStringContainsString('"max_bytes":1000', $w);
         self::assertStringNotContainsString('"consumer_limits"', $w);
     }
@@ -475,10 +498,14 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
             return $blocks[$i++] ?? null;
         })->await();
 
-        // kills UnwrapSubstr @ 327 (each chunk is exactly 3 bytes from the offset, not the whole
-        // buffer). The @324/@326 GreaterThanOrEqualTo->GreaterThan boundary mutants are EQUIVALENT:
-        // the trailing tail-flush re-emits whatever the loop leaves, so chunk byte-ranges, count,
-        // order and digest are unchanged either way.
+        // kills UnwrapSubstr on substr($buffer, $offset, $this->chunkSize) (each chunk is exactly 3 bytes
+        // from the offset, not the whole buffer). The GreaterThanOrEqualTo->GreaterThan boundary mutants
+        // of strlen($buffer) >= $this->chunkSize and strlen($buffer) - $offset >= $this->chunkSize are NOT
+        // killed by this test: the trailing tail-flush re-emits whatever the loop leaves, so this test's
+        // chunk byte-ranges, count, order and digest are unchanged either way.
+        // testPutStreamPublishesWholeChunksBeforeAProducerFailure kills them instead: the producer fails
+        // before that trailing flush can run, so a `>` gate that skips a whole-size block leaves it
+        // unpublished for good.
         self::assertSame(9, $stored->size);
         self::assertSame(3, $stored->chunks);
         self::assertSame($this->digestOf('abcdefghi'), $stored->digest);
@@ -486,18 +513,59 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
         $w = $this->writes();
         self::assertSame(3, substr_count($w, 'PUB $O.assets.C.' . $stored->nuid . ' '));
         // Each published chunk body is exactly 3 bytes in stream order - the frame ends " <n>\r\n<body>".
-        // UnwrapSubstr @ 327 would publish the whole 9-byte buffer ("abcdefghi") instead.
+        // The UnwrapSubstr mutant of substr($buffer, $offset, $this->chunkSize) would publish the whole
+        // 9-byte buffer ("abcdefghi") instead.
         self::assertStringContainsString(" 3\r\nabc\r\n", $w);
         self::assertStringContainsString(" 3\r\ndef\r\n", $w);
         self::assertStringContainsString(" 3\r\nghi\r\n", $w);
         self::assertStringNotContainsString('abcdefghi', $w);
     }
 
+    /** @return iterable<string, array{string, int}> */
+    public static function blocksBeforeAProducerFailure(): iterable
+    {
+        yield 'a block of exactly chunkSize' => ['abc', 1];
+        yield 'a block of exactly 2 x chunkSize' => ['abcdef', 2];
+    }
+
+    /** putStream()'s chunk-size gates emit whole chunks before a producer failure aborts the upload. */
+    #[DataProvider('blocksBeforeAProducerFailure')]
+    public function testPutStreamPublishesWholeChunksBeforeAProducerFailure(string $block, int $chunks): void
+    {
+        $reads = [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound())];
+        for ($i = 1; $i <= $chunks; $i++) {
+            $reads[] = sprintf("MSG _INBOX.c%d 1 %d\r\n%s\r\n", $i, strlen($this->pubAck($i)), $this->pubAck($i));
+        }
+        $reads[] = sprintf("MSG _INBOX.p 1 %d\r\n%s\r\n", strlen('{"success":true,"purged":1}'), '{"success":true,"purged":1}');
+        $client = $this->client($reads);
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 3);
+        $calls = 0;
+
+        try {
+            $store->putStream('fails.bin', static function () use (&$calls, $block): string {
+                if ($calls++ === 0) {
+                    return $block;
+                }
+
+                throw new \RuntimeException('producer failed');
+            })->await();
+            self::fail('the producer failure must surface');
+        } catch (\RuntimeException $e) {
+            self::assertSame('producer failed', $e->getMessage());
+        }
+
+        self::assertSame($chunks, substr_count($this->writes(), 'PUB $O.assets.C.'));
+    }
+
     /**
-     * put() pipeline window (line 229): with exactly UPLOAD_PIPELINE_DEPTH (16) chunks no chunk is
-     * dropped; chunks/size/digest stay correct. NOTE: the @229 GreaterThanOrEqualTo mutants are
-     * EQUIVALENT under a fake transport - the in-loop flush only changes await/batch timing; the
-     * trailing flush guarantees every chunk is published regardless, so results are identical.
+     * put() pipeline window (the in-loop flush of put()): with exactly DEFAULT_UPLOAD_WINDOW (16) chunks no
+     * chunk is dropped; chunks/size/digest stay correct. This test does not kill that flush's
+     * GreaterThanOrEqualTo->GreaterThan mutant: with exactly 16 chunks the trailing flush publishes every
+     * chunk however the in-loop flush decides, so the boundary stays invisible here under a fake transport.
+     * The mutant is killed by testPutStopsPublishingChunksWhenAWindowFlushFails,
+     * testASetUploadWindowStopsPublishingChunksWhenItsFlushFails (put() cases) and
+     * testObjectStoreHandsItsUploadWindowToTheHandle (put() case), all in ObjectStoreBucketTest.
      */
     public function testPutPipelineFlushesAtDepthBoundary(): void
     {
@@ -513,8 +581,8 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
         $data = str_repeat('x', 16);
         $stored = $store->put('many.bin', $data)->await();
 
-        // Pins that all 16 chunks publish with the full-payload size and digest (boundary mutants @229
-        // are equivalent here - see the method docblock).
+        // Pins that all 16 chunks publish with the full-payload size and digest; this does not kill the
+        // flush's boundary mutant, see the method docblock for the tests that do.
         self::assertSame(16, $stored->size);
         self::assertSame(16, $stored->chunks);
         self::assertSame($this->digestOf($data), $stored->digest);
@@ -522,9 +590,12 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
     }
 
     /**
-     * putStream() pipeline window (line 301): same depth-boundary contract via the streaming path.
-     * NOTE: the @301 GreaterThanOrEqualTo mutants are EQUIVALENT under a fake transport for the same
-     * reason as @229 - the trailing flush still publishes every chunk; only await timing changes.
+     * putStream() pipeline window (the in-loop flush of putStream()): same depth-boundary contract via the
+     * streaming path. This test does not kill that flush's GreaterThanOrEqualTo->GreaterThan mutant either,
+     * for the same reason as put()'s: the trailing flush still publishes every chunk, so the boundary stays
+     * invisible here. The mutant is killed by testPutStreamStopsPublishingChunksWhenAWindowFlushFails,
+     * testASetUploadWindowStopsPublishingChunksWhenItsFlushFails (putStream() cases) and
+     * testObjectStoreHandsItsUploadWindowToTheHandle (putStream() case), all in ObjectStoreBucketTest.
      */
     public function testPutStreamPipelineFlushesAtDepthBoundary(): void
     {
@@ -543,7 +614,8 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
             return $blocks[$i++] ?? null;
         })->await();
 
-        // Pins full-payload chunks/size/digest (boundary mutants @301 are equivalent - see docblock).
+        // Pins full-payload chunks/size/digest; this does not kill the flush's boundary mutant either, see
+        // the method docblock for the tests that do.
         self::assertSame(16, $stored->size);
         self::assertSame(16, $stored->chunks);
         self::assertSame($this->digestOf($data), $stored->digest);

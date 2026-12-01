@@ -23,7 +23,11 @@ final class JsMessageMetadata
      * @param int         $consumerSequence  Sequence of this delivery within the consumer.
      * @param int         $numPending        Messages still pending for the consumer after this one.
      * @param int         $timestampNanos    Server store timestamp, in nanoseconds since the Unix epoch.
-     * @param string|null $domain            JetStream domain, or null for the non-domain reply form.
+     * @param string|null $domain            JetStream domain, or null: for a server without a domain (`_` in the v2
+     *                                       reply form), and for every delivery in the v1 form whatever the
+     *                                       server's domain (every server before 2.14, and 2.14 and 2.15 unless
+     *                                       `js_ack_fc_v2` is on; per ADR-53, servers send the v2 form by default
+     *                                       from 2.16).
      */
     public function __construct(
         public readonly string $stream,

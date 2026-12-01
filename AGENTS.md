@@ -110,6 +110,14 @@ Use this file as the authoritative project guide for coding agents working in th
 - Enforce coverage threshold:
   `composer coverage:check`
 
+- Run mutation testing (Infection) on the lines you changed, against `origin/main`; it fails below a 90% MSI. Needs
+  PHP 8.3+, a coverage driver (Xdebug or PCOV) and Infection, which is not in `require-dev`
+  (`composer require --dev infection/infection:^0.33`; do not commit the change it makes to `composer.json`):
+  `INFECTION_DIFF_BASE=origin/main composer infection`
+
+- Run mutation testing on the whole unit-covered tree (well over an hour):
+  `composer infection`
+
 ### JWT fixture commands
 
 - Regenerate JWT fixtures intentionally:
@@ -143,6 +151,11 @@ Choose the narrowest useful test first, then broaden only as needed.
 - Changes to `docker-compose.yml`, `build/nats/*.conf`, JWT fixtures, or integration bootstrap:
   Run `composer fixture:jwt:check` if JWT-related, then `composer test:e2e`.
 
+- Any change to `src/`, before you push:
+  Run `INFECTION_DIFF_BASE=origin/main composer infection`. CI's `mutation` job runs only after the merge, on `main`
+  (and `mutation-nightly.yml` every day), not on pull requests, so this local run is the only mutation check a pull
+  request gets.
+
 ### Integration test facts
 
 - Integration tests skip unless `RUN_INTEGRATION=1`.
@@ -152,7 +165,7 @@ Choose the narrowest useful test first, then broaden only as needed.
 - `scripts/run-tests-e2e.sh` performs JWT fixture validation first, then starts compose, waits for readiness, runs unit tests, runs integration tests against `nats` (2.12), runs them again against `nats-214` (2.14), and runs Behat.
 - `scripts/run-tests-bdd.sh` performs the same fixture preflight and readiness flow before running Behat.
 - `scripts/wait-for-nats-services.sh` polls the monitoring port of every compose server; keep its port list in step with `docker-compose.yml` when adding a server.
-- `composer test:e2e` runs the integration suite twice: against `nats` (2.12) and against `nats-214` (2.14, `composer test:integration:2.14`). The second run fails when any test is skipped. A live test that needs a server newer than 2.12 skips itself on an older one, so it runs in the second stage; a test that can pass only on a server older than 2.14 has `ServerBefore214` in its name, and the second run leaves it out (`--exclude-filter ServerBefore214`).
+- `composer test:e2e` runs the integration suite twice: against `nats` (2.12) and against `nats-214` (2.14, `composer test:integration:2.14`). The second run fails when any test is skipped. A live test that needs a server newer than 2.12 skips itself on an older one, so it runs in the second stage; a test that can pass only on a server older than 2.14 has `ServerBefore214` in its name, and the second run leaves it out (`--exclude-filter ServerBefore214`). The first stage's server sends the v1 JetStream ack and flow-control subjects, the second stage's the v2 form (`js_ack_fc_v2` in its config file, `build/nats/nats-214.conf`; the default from 2.16), so both forms run live.
 - `KEEP_NATS_SERVICES=1 composer test:e2e` leaves compose services running after the run.
 - `SKIP_JWT_FIXTURE_CHECK=1 composer test:e2e` skips JWT fixture validation when explicitly desired.
 - `SKIP_UNIT_TESTS=1 composer test:e2e` skips the unit stage. CI's E2E job sets it: its coverage step and the Unit + Static jobs already run the unit suite.
@@ -217,6 +230,9 @@ Choose the narrowest useful test first, then broaden only as needed.
 ### Existing workflow expectations
 
 - CI uses the same compose stack and readiness script as local integration runs.
+- CI (`.github/workflows/ci.yml`) runs for every pull request and for every push to `main`; a newer commit of a pull
+  request cancels the run of the older one. Its `mutation` job (the full Infection run, about 84 minutes) runs only
+  for a push to `main` and for a manual `workflow_dispatch`; `mutation-nightly.yml` runs it every day.
 - Scripts in `scripts/` are part of the supported workflow. Prefer reusing them over duplicating their logic in new commands.
 
 ## How Agents Should Work In This Repo
