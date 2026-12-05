@@ -1,0 +1,33 @@
+<?php
+
+declare(strict_types=1);
+
+// PHPStan reads only the PHPDocs of this file (phpstan.neon, stubFiles); it is never loaded at runtime.
+
+namespace Amp;
+
+/**
+ * Declared again because PHPStan checks a stub on its own: every class it names must be in a stub. Its template is
+ * Amp's own.
+ *
+ * @template-covariant T
+ */
+final class Future
+{
+}
+
+/**
+ * Amp starts the closure in a new fiber through EventLoop::queue(), after async() has returned. Without the tag,
+ * PHPStan treats a closure passed to a function as called at once, and carries what the caller narrowed (a property
+ * checked a line earlier) into it (#345).
+ *
+ * The return type stays what PHPStan reads from Amp's own PHPDoc today: Future<mixed>, since it cannot parse
+ * Amp's `\Closure(...):T`.
+ *
+ * @param-later-invoked-callable $closure
+ *
+ * @return Future<mixed>
+ */
+function async(\Closure $closure, mixed ...$args): Future
+{
+}
