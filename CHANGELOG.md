@@ -18,6 +18,31 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Added
+
+- `[feature]` The account a connection is bound to, and the connection's id and address as the server sees them
+  (#343): `NatsClient::remoteAccount()` (INFO `remote_account`; `$G` on a server without accounts),
+  `isSystemAccount()` (`acc_is_sys`), `clientId()` (`client_id`, the `cid` of `connz`, `$SYS` events and the server
+  log) and `clientIp()` (`client_ip`), with the same on `NatsConnection` and as new last constructor parameters and
+  properties of `ServerInfo` (`remoteAccount`, `isSystemAccount`, `clientId`, `clientIp`; null or false when missing,
+  of the wrong type, empty, or for `client_id` not a positive integer). nats-server 2.12+ sends the account only in
+  the INFO that answers CONNECT (`connect_info: true`), right after the first PONG: against an older server the
+  account stays null and false. `connect()` does not wait for that INFO; when it comes in a later read than the PONG,
+  the account is known after the next read, which `flush()` makes sure of, as nats.go v1.55.0 documents for
+  `RemoteAccount()`. The later INFOs of a connection (cluster topology, lame duck mode) carry no account fields and
+  keep the account (and the system-account flag) as it was, while every other field, the id and address included,
+  follows each INFO; a new connection, a reconnect included, starts over from its own greeting, so a reconnect into
+  another account shows. README: "Headers and Server Info" and the async INFO paragraph.
+
+### Testing & CI
+
+- `[docs]` New `ServerInfoAccountTest` (the four fields read and refused, the account in the PONG's read and in a
+  later one, kept across topology and lame-duck INFOs, a reconnect to another account and to a server before 2.12,
+  the id and address per INFO) and the live `ConnectionAccountIntegrationTest` (`$G` on the main fixture in both
+  stages, `ORIGIN` and `TARGET` on `nats-accounts`) (#343).
+
 ## [2.42.1] - 2026-12-01
 
 ### Changed

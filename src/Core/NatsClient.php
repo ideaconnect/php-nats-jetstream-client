@@ -752,6 +752,41 @@ final class NatsClient
     }
 
     /**
+     * The account the connection is bound to (INFO `remote_account`), or null when unknown; `$G` on a server without
+     * accounts. Needs nats-server 2.12+, and may be known only after a `flush()`: see
+     * {@see NatsConnection::remoteAccount()}.
+     */
+    public function remoteAccount(): ?string
+    {
+        return $this->connection->remoteAccount();
+    }
+
+    /**
+     * Whether that account is the server's system account (INFO `acc_is_sys`); false while unknown. See
+     * {@see NatsConnection::isSystemAccount()}.
+     */
+    public function isSystemAccount(): bool
+    {
+        return $this->connection->isSystemAccount();
+    }
+
+    /**
+     * The server's id of this connection (INFO `client_id`), or null when unknown.
+     */
+    public function clientId(): ?int
+    {
+        return $this->connection->clientId();
+    }
+
+    /**
+     * The connection's address as the server sees it (INFO `client_ip`), or null when unknown.
+     */
+    public function clientIp(): ?string
+    {
+        return $this->connection->clientIp();
+    }
+
+    /**
      * A snapshot of connection traffic counters.
      */
     public function statistics(): ConnectionStats

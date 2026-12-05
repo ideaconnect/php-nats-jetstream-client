@@ -771,6 +771,50 @@ final class NatsConnection
     }
 
     /**
+     * The account the connection is bound to (INFO `remote_account`), or null when unknown: `$G` on a server without
+     * accounts.
+     *
+     * nats-server 2.12+ sends it in the INFO that answers CONNECT, which it writes right after the first PONG;
+     * `connect()` does not wait for that INFO. When it comes in the same read as the PONG (the usual case), the
+     * account is known when `connect()` resolves; otherwise after the next read, which `flush()` makes sure of. A
+     * server before 2.12 never sends it: null. Later INFOs of the same connection (cluster topology, lame duck mode)
+     * keep it; every new connection, a reconnect included, starts over at null. Like {@see maxPayload()}, it reads the
+     * last INFO: nothing clears it at a close.
+     */
+    public function remoteAccount(): ?string
+    {
+        return $this->serverInfo?->remoteAccount;
+    }
+
+    /**
+     * Whether the account the connection is bound to is the server's system account (INFO `acc_is_sys`). Known, kept
+     * and started over like {@see remoteAccount()}; false while unknown.
+     */
+    public function isSystemAccount(): bool
+    {
+        return $this->serverInfo->isSystemAccount ?? false;
+    }
+
+    /**
+     * The server's id of this connection (INFO `client_id`), the `cid` that `connz`, `$SYS` events and the server log
+     * name it by, or null when unknown. The server puts it in every INFO it sends a client, so it follows the last
+     * INFO.
+     */
+    public function clientId(): ?int
+    {
+        return $this->serverInfo?->clientId;
+    }
+
+    /**
+     * The connection's address as the server sees it (INFO `client_ip`), or null when unknown. Follows the last INFO,
+     * like {@see clientId()}.
+     */
+    public function clientIp(): ?string
+    {
+        return $this->serverInfo?->clientIp;
+    }
+
+    /**
      * Returns a snapshot of traffic counters for this connection.
      */
     public function statistics(): ConnectionStats
@@ -8107,7 +8151,7 @@ final class NatsConnection
             }
 
             if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
-                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload);
+                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, keepsTheAccount: true);
 
                 return null;
             }
@@ -8352,7 +8396,7 @@ final class NatsConnection
 
         if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
             try {
-                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload);
+                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, keepsTheAccount: true);
             } catch (\JsonException $e) {
                 // A malformed async INFO (corruption in flight, or a non-conformant server push) must not
                 // throw out of the shared read loop and abort delivery of the MSG frames parsed from the
@@ -8854,8 +8898,14 @@ final class NatsConnection
 
     /**
      * Parses an INFO payload JSON fragment into ServerInfo.
+     *
+     * @param bool $keepsTheAccount Whether the INFO follows the greeting on the connection {@see $serverInfo} already
+     *        describes. Such an INFO that does not answer CONNECT (no `connect_info: true`) keeps the account of
+     *        {@see $serverInfo}: only that answer carries `remote_account` and `acc_is_sys`, and `acc_is_sys` is left
+     *        out when false, so a missing field says nothing. A new connection's greeting is decoded without it, so
+     *        the account starts over at every connect and reconnect.
      */
-    private function decodeServerInfoPayload(string $infoPayload): ServerInfo
+    private function decodeServerInfoPayload(string $infoPayload, bool $keepsTheAccount = false): ServerInfo
     {
         $data = json_decode($infoPayload, true, 512, JSON_THROW_ON_ERROR);
         // Valid JSON that is not an object is as malformed as broken JSON. A number ("INFO 1") used to fail
@@ -8866,7 +8916,12 @@ final class NatsConnection
         }
 
         /** @var array<string,mixed> $data */
-        return ServerInfo::fromInfoPayload($data);
+        $info = ServerInfo::fromInfoPayload($data);
+        if ($keepsTheAccount && $this->serverInfo !== null && ($data['connect_info'] ?? false) !== true) {
+            return $info->withAccountOf($this->serverInfo);
+        }
+
+        return $info;
     }
 
     /**

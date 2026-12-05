@@ -3382,6 +3382,22 @@ publishScheduled() and the server version (#267, #272): nats-server 2.12 accepts
 - `testAReconnectWhoseReplayedSubTheServerRejectsCompletes` - After the server rejected a SUB for exceeding the maximum subscriptions, a reconnect replays it, the server rejects it again, and the reconnect still completes (one reconnect, Open) with the rejection reported to the error listener. Before, every attempt failed until the reconnect gave up.
 - `testTheClosedEventOfAHeartbeatThatGaveUpCarriesTheReason` - Data provider (maxPingsOut 0, 1 and 2): with reconnect off, the heartbeat giving up on unanswered PINGs closes the connection with one Closed event carrying the reason ("The heartbeat allows no unanswered PING (maxPingsOut is 0)" / "The server did not answer the last PING" / "... the last 2 PINGs") (#172).
 
+### tests/Unit/ServerInfoAccountTest.php
+The account a connection is bound to and the connection's id and address as the server sees it (#343): INFO `remote_account`, `acc_is_sys`, `client_id` and `client_ip`, read by `ServerInfo::fromInfoPayload()` and returned by `NatsClient::remoteAccount()`, `isSystemAccount()`, `clientId()` and `clientIp()`. The connection tests run a `NatsClient` over `FakeTransport`, one queued chunk per read; the INFO that answers CONNECT carries `connect_info: true`, as nats-server 2.12+ sends it right after the first PONG.
+- `testFromInfoPayloadReadsTheAccountAndTheConnectionFields` - `remote_account` 'APP', `acc_is_sys` true, `client_id` 12 and `client_ip` '192.0.2.10' read as those four values; a `client_id` of 1 is kept.
+- `testMissingFieldsReadAsNullAndFalse` - An INFO without the four fields reads as null, false, null, null.
+- `testTheConstructorDefaultsAreNullAndFalse` - A `ServerInfo` built with the required arguments only has null, false, null, null.
+- `testWrongValuesReadAsNullOrFalse` (data sets: `remote_account` 5 and "", `acc_is_sys` "true" and 1, `client_id` "12", 1.5 and 0, `client_ip` 7 and "") - Each reads as null, false, null, null.
+- `testWithAccountOfTakesOnlyTheAccountOfThePreviousInfo` - `withAccountOf()` returns a new object (neither of the two) with the previous INFO's account ('SYS', true) and every other field, the client id and address included, of its own.
+- `testBeforeAnyConnectionEverythingIsUnknown` - A client that never connected returns null, false, null, null.
+- `testTheConnectInfoInThePongsReadIsKnownWhenConnectResolves` (data sets: an application account, the system account) - The INFO that answers CONNECT in the PONG's chunk: right after `connect()`, 'APP' and false, or 'SYS' and true.
+- `testTheConnectInfoInALaterReadIsKnownAfterFlush` - The INFO that answers CONNECT in the read after the PONG's: `remoteAccount()` is null right after `connect()` and 'APP' after `flush()`, the documented rule.
+- `testLaterInfosWithoutConnectInfoKeepTheSystemAccount` - After the system account ('SYS', true), a topology INFO (`connect_urls`, which fills `discoveredServers()`) and then a lame-duck INFO (`serverInfo()->lameDuckMode` true) keep both the account and the flag; a shape that keeps the name but resets the flag fails here, and not with an application account.
+- `testAnInfoAheadOfThePongKeepsTheAccountOfAnEarlierOne` - The handshake's read applies the same rule: an INFO that answers CONNECT ('SYS', true) and then a topology INFO, both ahead of the PONG, leave 'SYS' and true after `connect()`, with the topology INFO's server discovered. No server is known to send the account ahead of the PONG; the test pins that every INFO after the greeting on the same connection is treated alike.
+- `testAReconnectTakesTheNewConnectionsAccount` - Connected as 'APP', the reconnect's INFO that answers CONNECT names 'OTHER': `remoteAccount()` is 'OTHER' after the reconnect, and already at the Reconnected event.
+- `testAReconnectToAServerBefore212StartsOverAtNullAndFalse` - Connected as 'SYS' (true), the reconnect reaches a 2.11.17 server, which sends no INFO that answers CONNECT: after the reconnect and a `flush()`, null and false. Only this test fails when the account is also carried over at a new connection's greeting.
+- `testTheClientIdAndAddressFollowEachInfo` - The greeting's `client_id` 12 and `client_ip` '192.0.2.10' after `connect()`, then a later INFO's 13 and '198.51.100.7'.
+
 ### tests/Unit/ServiceTest.php
 
 - `testDoneHandlerFiresOnceOnStop` - Asserts the onDone handler fires exactly once per stop (a second stop() does not re-fire), and that restarting re-arms it so a subsequent stop fires it again (#57).
@@ -3849,6 +3865,11 @@ Operations issued while a reconnect is in flight wait for it within one budget (
 - `testSubscriptionDrainStopsDelivery` - `drainSubscription` delivers the in-flight message (`one`) then removes the subscription so a later publish (`two`) is not delivered; asserts only `['one']` received.
 - `testWebSocketCompressionAndCustomHeaders` - A WebSocket connection with permessage-deflate compression and a custom upgrade header round-trips a large compressible payload unchanged.
 - `testWebSocketTransportCarriesPubSubAndJetStream` - The WebSocket transport carries a core pub/sub round trip (`ws-hello`) and a JetStream publish + read-back (seq>=1, payload matches) over the same ws:// connection.
+
+### tests/Integration/ConnectionAccountIntegrationTest.php
+The account a connection is bound to and the connection's id and address (#343) against live servers, each asserted after `flush()`, since the account may come in the read after the PONG's.
+- `testAServerWithoutAccountsBindsTheConnectionToTheGlobalAccount` - On the main fixture (no accounts; 2.12, and 2.14 in the second `composer test:e2e` stage): `remoteAccount()` is '$G', `isSystemAccount()` false, `clientId()` above 0 and `clientIp()` non-empty.
+- `testEachUserOfTheAccountsFixtureSeesItsOwnAccount` - On `nats-accounts`: `origin-user` sees 'ORIGIN', `target-user` 'TARGET', `isSystemAccount()` false for both, and the two connections have different client ids. Skips when the fixture is not running.
 
 ### tests/Integration/ConsumerResetIntegrationTest.php
 The consumer delivery state reset of ADR-60 (#274) against a live server; the consume tests reset the consumer from a second client, as an operator or the CLI would. Which tests run is decided by the API level `$JS.API.INFO` reports (4 from 2.14 on), not by the INFO version (ADR-44, #272). The default fixture (`nats`) runs nats-server 2.12 (API level 3), so there only the first test runs and the others are skipped; the second `composer test:e2e` integration stage runs against `nats-214` (2.14), which leaves the first out by its name (`ServerBefore214`; it skips itself from API level 4 on) and runs the others (all seven checked against nats-server 2.14.10 and 2.12.15, the first also against 2.10.29 and 2.11.17).
