@@ -33,15 +33,17 @@ of the next release that names the release and the entry it corrects.
   the account is known after the next read, which `flush()` makes sure of, as nats.go v1.55.0 documents for
   `RemoteAccount()`. The later INFOs of a connection (cluster topology, lame duck mode) carry no account fields and
   keep the account (and the system-account flag) as it was, while every other field, the id and address included,
-  follows each INFO; a new connection, a reconnect included, starts over from its own greeting, so a reconnect into
-  another account shows. README: "Headers and Server Info" and the async INFO paragraph.
+  follows each INFO; a new connection, a reconnect included, starts over at null and false, so a reconnect into
+  another account shows. Only an INFO read after CONNECT that answers it sets the account: an account in a
+  greeting, which is read before CONNECT (in plaintext before a TLS upgrade), is not taken. README: "Headers and
+  Server Info" and the async INFO paragraph.
 
 ### Testing & CI
 
 - `[docs]` New `ServerInfoAccountTest` (the four fields read and refused, the account in the PONG's read and in a
   later one, kept across topology and lame-duck INFOs, a reconnect to another account and to a server before 2.12,
-  the id and address per INFO) and the live `ConnectionAccountIntegrationTest` (`$G` on the main fixture in both
-  stages, `ORIGIN` and `TARGET` on `nats-accounts`) (#343).
+  an account in a greeting not taken, the id and address per INFO) and the live `ConnectionAccountIntegrationTest`
+  (`$G` on the main fixture in both stages, `ORIGIN` and `TARGET` on `nats-accounts`) (#343).
 
 ## [2.42.1] - 2026-12-01
 

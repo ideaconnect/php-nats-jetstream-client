@@ -778,8 +778,8 @@ final class NatsConnection
      * `connect()` does not wait for that INFO. When it comes in the same read as the PONG (the usual case), the
      * account is known when `connect()` resolves; otherwise after the next read, which `flush()` makes sure of. A
      * server before 2.12 never sends it: null. Later INFOs of the same connection (cluster topology, lame duck mode)
-     * keep it; every new connection, a reconnect included, starts over at null. Like {@see maxPayload()}, it reads the
-     * last INFO: nothing clears it at a close.
+     * keep it; every new connection, a reconnect included, starts over at null, whatever its greeting carries. Like
+     * {@see maxPayload()}, it reads the last INFO: nothing clears it at a close.
      */
     public function remoteAccount(): ?string
     {
@@ -8151,7 +8151,7 @@ final class NatsConnection
             }
 
             if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
-                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, keepsTheAccount: true);
+                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, isGreeting: false);
 
                 return null;
             }
@@ -8174,7 +8174,7 @@ final class NatsConnection
     {
         return $this->pollHandshake('Expected INFO during connect', function (ProtocolFrame $frame): ?ServerInfo {
             if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
-                return $this->decodeServerInfoPayload($frame->infoPayload);
+                return $this->decodeServerInfoPayload($frame->infoPayload, isGreeting: true);
             }
 
             return null;
@@ -8396,7 +8396,7 @@ final class NatsConnection
 
         if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
             try {
-                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, keepsTheAccount: true);
+                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, isGreeting: false);
             } catch (\JsonException $e) {
                 // A malformed async INFO (corruption in flight, or a non-conformant server push) must not
                 // throw out of the shared read loop and abort delivery of the MSG frames parsed from the
@@ -8899,13 +8899,15 @@ final class NatsConnection
     /**
      * Parses an INFO payload JSON fragment into ServerInfo.
      *
-     * @param bool $keepsTheAccount Whether the INFO follows the greeting on the connection {@see $serverInfo} already
-     *        describes. Such an INFO that does not answer CONNECT (no `connect_info: true`) keeps the account of
-     *        {@see $serverInfo}: only that answer carries `remote_account` and `acc_is_sys`, and `acc_is_sys` is left
-     *        out when false, so a missing field says nothing. A new connection's greeting is decoded without it, so
-     *        the account starts over at every connect and reconnect.
+     * Only an INFO read after CONNECT that answers it (`connect_info: true`) sets the account (`remote_account`,
+     * `acc_is_sys`). Any other INFO read after CONNECT keeps the account of {@see $serverInfo}: only that answer
+     * carries the account, and `acc_is_sys` is left out when false, so a missing field says nothing.
+     *
+     * @param bool $isGreeting Whether the INFO greets a new connection (a connect or a reconnect). The greeting starts
+     *        the account over at null and false, whatever it carries: it is read before CONNECT, in plaintext before a
+     *        TLS upgrade, and a server sends the account only in the answer to CONNECT.
      */
-    private function decodeServerInfoPayload(string $infoPayload, bool $keepsTheAccount = false): ServerInfo
+    private function decodeServerInfoPayload(string $infoPayload, bool $isGreeting): ServerInfo
     {
         $data = json_decode($infoPayload, true, 512, JSON_THROW_ON_ERROR);
         // Valid JSON that is not an object is as malformed as broken JSON. A number ("INFO 1") used to fail
@@ -8917,7 +8919,11 @@ final class NatsConnection
 
         /** @var array<string,mixed> $data */
         $info = ServerInfo::fromInfoPayload($data);
-        if ($keepsTheAccount && $this->serverInfo !== null && ($data['connect_info'] ?? false) !== true) {
+        if ($isGreeting) {
+            return $info->withAccountOf(null);
+        }
+
+        if (($data['connect_info'] ?? false) !== true) {
             return $info->withAccountOf($this->serverInfo);
         }
 

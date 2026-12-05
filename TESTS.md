@@ -3389,6 +3389,7 @@ The account a connection is bound to and the connection's id and address as the 
 - `testTheConstructorDefaultsAreNullAndFalse` - A `ServerInfo` built with the required arguments only has null, false, null, null.
 - `testWrongValuesReadAsNullOrFalse` (data sets: `remote_account` 5 and "", `acc_is_sys` "true" and 1, `client_id` "12", 1.5 and 0, `client_ip` 7 and "") - Each reads as null, false, null, null.
 - `testWithAccountOfTakesOnlyTheAccountOfThePreviousInfo` - `withAccountOf()` returns a new object (neither of the two) with the previous INFO's account ('SYS', true) and every other field, the client id and address included, of its own.
+- `testWithAccountOfNullDropsOnlyTheAccount` - `withAccountOf(null)`, the greeting's case, returns a new object with null and false for the account and its own client id, address and other fields.
 - `testBeforeAnyConnectionEverythingIsUnknown` - A client that never connected returns null, false, null, null.
 - `testTheConnectInfoInThePongsReadIsKnownWhenConnectResolves` (data sets: an application account, the system account) - The INFO that answers CONNECT in the PONG's chunk: right after `connect()`, 'APP' and false, or 'SYS' and true.
 - `testTheConnectInfoInALaterReadIsKnownAfterFlush` - The INFO that answers CONNECT in the read after the PONG's: `remoteAccount()` is null right after `connect()` and 'APP' after `flush()`, the documented rule.
@@ -3396,6 +3397,8 @@ The account a connection is bound to and the connection's id and address as the 
 - `testAnInfoAheadOfThePongKeepsTheAccountOfAnEarlierOne` - The handshake's read applies the same rule: an INFO that answers CONNECT ('SYS', true) and then a topology INFO, both ahead of the PONG, leave 'SYS' and true after `connect()`, with the topology INFO's server discovered. No server is known to send the account ahead of the PONG; the test pins that every INFO after the greeting on the same connection is treated alike.
 - `testAReconnectTakesTheNewConnectionsAccount` - Connected as 'APP', the reconnect's INFO that answers CONNECT names 'OTHER': `remoteAccount()` is 'OTHER' after the reconnect, and already at the Reconnected event.
 - `testAReconnectToAServerBefore212StartsOverAtNullAndFalse` - Connected as 'SYS' (true), the reconnect reaches a 2.11.17 server, which sends no INFO that answers CONNECT: after the reconnect and a `flush()`, null and false. Only this test fails when the account is also carried over at a new connection's greeting.
+- `testAnAccountInTheGreetingIsNotTaken` - A 2.11.17 greeting with `connect_info: true`, 'X' and `acc_is_sys` true, then a topology INFO (its server discovered): null and false right after `connect()` and after `flush()`. The greeting is read before CONNECT, so its account is not taken.
+- `testAnAccountInTheGreetingIsNotTakenAheadOfTheConnectInfo` - A 2.12.15 greeting with 'X' and `acc_is_sys` true, then the INFO that answers CONNECT naming 'APP' in the read after the PONG's: null and false right after `connect()`, 'APP' and false after `flush()`.
 - `testTheClientIdAndAddressFollowEachInfo` - The greeting's `client_id` 12 and `client_ip` '192.0.2.10' after `connect()`, then a later INFO's 13 and '198.51.100.7'.
 
 ### tests/Unit/ServiceTest.php

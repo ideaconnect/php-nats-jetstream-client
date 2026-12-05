@@ -94,14 +94,15 @@ final class ServerInfo
     }
 
     /**
-     * This INFO with the account of `$previous` ({@see $remoteAccount}, {@see $isSystemAccount}); every other field
-     * is this INFO's own. For an INFO of the connection `$previous` describes that does not answer its CONNECT (no
-     * `connect_info: true`): only that answer carries the account, so a later INFO (a cluster topology change, lame
-     * duck mode) leaves it as it was. Always a new object.
+     * This INFO with the account of `$previous` ({@see $remoteAccount}, {@see $isSystemAccount}), or with none (null
+     * and false) when `$previous` is null; every other field is this INFO's own. For an INFO that does not set the
+     * account: only the INFO read after CONNECT that answers it (`connect_info: true`) does, so a later INFO of the
+     * connection `$previous` describes (a cluster topology change, lame duck mode) leaves the account as it was, and
+     * a new connection's greeting (null) starts it over at none, whatever the greeting carries. Always a new object.
      *
      * @internal For {@see \IDCT\NATS\Connection\NatsConnection}; not part of the supported API.
      */
-    public function withAccountOf(self $previous): self
+    public function withAccountOf(?self $previous): self
     {
         return new self(
             serverId: $this->serverId,
@@ -115,8 +116,8 @@ final class ServerInfo
             tlsAvailable: $this->tlsAvailable,
             lameDuckMode: $this->lameDuckMode,
             connectUrls: $this->connectUrls,
-            remoteAccount: $previous->remoteAccount,
-            isSystemAccount: $previous->isSystemAccount,
+            remoteAccount: $previous?->remoteAccount,
+            isSystemAccount: $previous->isSystemAccount ?? false,
             clientId: $this->clientId,
             clientIp: $this->clientIp,
         );

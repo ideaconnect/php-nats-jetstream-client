@@ -21,7 +21,8 @@ use PHPUnit\Framework\TestCase;
  * nats-server 2.12+ sends the account only in the INFO that answers CONNECT (`connect_info: true`), which it writes
  * right after the first PONG, in the PONG's read or a later one; a server before 2.12 sends no such INFO. Later INFOs
  * of the same connection (a cluster topology change, lame duck mode) carry `client_id` and `client_ip` but no account
- * fields, so they keep the account, while every new connection starts over from its greeting.
+ * fields, so they keep the account, while every new connection starts over at null and false: only an INFO read after
+ * CONNECT that answers it sets the account, and an account in the greeting is not taken.
  *
  * The connection tests run a `NatsClient` over `tests/Support/FakeTransport.php`: each queued chunk is one read.
  */
@@ -137,6 +138,18 @@ final class ServerInfoAccountTest extends TestCase
                 $merged->connectUrls,
             ],
         );
+    }
+
+    /** withAccountOf(null), the greeting's case: no account (null and false) and every other field of its own. */
+    public function testWithAccountOfNullDropsOnlyTheAccount(): void
+    {
+        $greeting = ServerInfo::fromInfoPayload(['server_id' => 'S1', 'remote_account' => 'X', 'acc_is_sys' => true, 'client_id' => 5, 'client_ip' => '192.0.2.5']);
+
+        $merged = $greeting->withAccountOf(null);
+
+        self::assertNotSame($greeting, $merged);
+        self::assertSame([null, false, 5, '192.0.2.5'], self::fields($merged));
+        self::assertSame('S1', $merged->serverId);
     }
 
     public function testBeforeAnyConnectionEverythingIsUnknown(): void
@@ -292,6 +305,54 @@ final class ServerInfoAccountTest extends TestCase
 
         self::assertSame('2.11.17', $client->serverInfo()?->version);
         self::assertNull($client->remoteAccount());
+        self::assertFalse($client->isSystemAccount());
+    }
+
+    /**
+     * A greeting that carries an account, `connect_info: true` included, from a server before 2.12 that sends no INFO
+     * after the PONG: the greeting is read before CONNECT (in plaintext before a TLS upgrade), so its account is not
+     * taken, and the later topology INFO keeps null and false.
+     */
+    public function testAnAccountInTheGreetingIsNotTaken(): void
+    {
+        $client = $this->client(new FakeTransport([
+            self::info(['version' => '2.11.17', 'connect_info' => true, 'remote_account' => 'X', 'acc_is_sys' => true]),
+            self::PONG,
+            self::info(['version' => '2.11.17', 'connect_urls' => ['n2.example:4222']]),
+            self::PONG,
+        ]));
+
+        $client->connect()->await();
+        self::assertNull($client->remoteAccount());
+        self::assertFalse($client->isSystemAccount());
+
+        $client->flush()->await();
+
+        self::assertSame(['n2.example:4222'], $client->discoveredServers());
+        self::assertNull($client->remoteAccount());
+        self::assertFalse($client->isSystemAccount());
+    }
+
+    /**
+     * A greeting that carries an account, then the INFO that answers CONNECT in the read after the PONG's: the account
+     * is unknown when connect() resolves, and the answer's after flush().
+     */
+    public function testAnAccountInTheGreetingIsNotTakenAheadOfTheConnectInfo(): void
+    {
+        $client = $this->client(new FakeTransport([
+            self::info(['remote_account' => 'X', 'acc_is_sys' => true]),
+            self::PONG,
+            self::connectInfo(['remote_account' => 'APP']),
+            self::PONG,
+        ]));
+
+        $client->connect()->await();
+        self::assertNull($client->remoteAccount());
+        self::assertFalse($client->isSystemAccount());
+
+        $client->flush()->await();
+
+        self::assertSame('APP', $client->remoteAccount());
         self::assertFalse($client->isSystemAccount());
     }
 

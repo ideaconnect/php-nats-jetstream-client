@@ -548,7 +548,9 @@ read as the PONG, and then the account is known when `connect()` resolves; other
 after the next read, so call `flush()` first when you need it at once, as nats.go documents for
 `RemoteAccount()`. A reconnect starts over: the new connection's account replaces the old one (null
 until its INFO arrives, and for good on a server before 2.12), so a reconnect into another account
-shows. The id and the address come with every INFO. _Verified by:
+shows. Only that INFO sets the account: one in the server's greeting, which the client reads before
+`CONNECT` (in plaintext before a TLS upgrade), is not taken. The id and the address come with every
+INFO. _Verified by:
 [ServerInfoAccountTest](tests/Unit/ServerInfoAccountTest.php); live:
 [ConnectionAccountIntegrationTest](tests/Integration/ConnectionAccountIntegrationTest.php)._
 
