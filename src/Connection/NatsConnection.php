@@ -698,9 +698,19 @@ final class NatsConnection
         $this->orderedServers = $servers;
         $this->logger = $this->options->logger ?? new NullLogger();
 
-        $this->messageResponder = fn(string $subject, string $payload, ?array $headers): Future => $headers === null
-                ? $this->publish($subject, $payload)
-                : $this->publishWithHeaders($subject, $payload, $headers);
+        $this->messageResponder = $this->publishReply(...);
+    }
+
+    /**
+     * @param array<string,string>|null $headers
+     *
+     * @return Future<void>
+     */
+    private function publishReply(string $subject, string $payload, ?array $headers): Future
+    {
+        return $headers === null
+            ? $this->publish($subject, $payload)
+            : $this->publishWithHeaders($subject, $payload, $headers);
     }
 
     /**

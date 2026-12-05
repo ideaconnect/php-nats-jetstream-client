@@ -1418,7 +1418,7 @@ final class JetStreamContext
 
             $sid = $this->client->subscribe($deliver, $this->callerOwnedPushDispatch($handler, $state, $stream, $consumerLabel))->await();
 
-            if ($idleHeartbeatNs !== null && $state !== null) {
+            if ($state !== null) {
                 $this->armHeartbeatWatchdog($sid, $idleHeartbeatNs, $state);
             }
 
@@ -1566,7 +1566,7 @@ final class JetStreamContext
 
             $sid = $this->client->subscribe($deliver, $this->callerOwnedPushDispatch($handler, $state, $stream, $consumerLabel))->await();
 
-            if ($idleHeartbeatNs !== null && $state !== null) {
+            if ($state !== null) {
                 $this->armHeartbeatWatchdog($sid, $idleHeartbeatNs, $state);
             }
 
