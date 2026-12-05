@@ -535,6 +535,35 @@ back as an int key, as PHP stores such array keys, so cast a name to string befo
 string function: whoever publishes a message chooses its headers. Both decoders declare their keys
 as `int|string`, so static analysis points out such a call.
 
+The client also keeps what the server says about the connection itself. `remoteAccount()` is the
+account the connection is bound to (INFO `remote_account`), the one its credentials, JWT or NKey
+landed in: `$G` on a server without accounts. `isSystemAccount()` says whether that is the server's
+system account (`acc_is_sys`). `clientId()` is the server's id of the connection (`client_id`, the
+`cid` that `connz`, `$SYS` events and the server log name it by), and `clientIp()` its address as the
+server sees it (`client_ip`). `serverInfo()` has the same four as `remoteAccount`,
+`isSystemAccount`, `clientId` and `clientIp`. The account needs nats-server 2.12 or later, which
+sends it in an INFO right after the first PONG; against an older server `remoteAccount()` is null
+and `isSystemAccount()` false. `connect()` does not wait for that INFO. It usually comes in the same
+read as the PONG, and then the account is known when `connect()` resolves; otherwise it is known
+after the next read, so call `flush()` first when you need it at once, as nats.go documents for
+`RemoteAccount()`. A reconnect starts over: the new connection's account replaces the old one (null
+until its INFO arrives, and for good on a server before 2.12), so a reconnect into another account
+shows. Only that INFO sets the account: one in the server's greeting, which the client reads before
+`CONNECT` (in plaintext before a TLS upgrade), is not taken. The id and the address come with every
+INFO. _Verified by:
+[ServerInfoAccountTest](tests/Unit/ServerInfoAccountTest.php); live:
+[ConnectionAccountIntegrationTest](tests/Integration/ConnectionAccountIntegrationTest.php)._
+
+```php
+$client->connect()->await();
+$client->flush()->await(); // the account may come in the read after the PONG's
+echo $client->remoteAccount() ?? '(unknown: nats-server before 2.12)', PHP_EOL;
+if ($client->isSystemAccount()) {
+	throw new RuntimeException('Refusing to run in the system account');
+}
+echo 'cid ', $client->clientId() ?? '?', ' from ', $client->clientIp() ?? '?', PHP_EOL;
+```
+
 ### JetStream Stream and Durable Consumer
 
 > 📄 **Runnable example:** [`examples/jetstream-stream-and-consumer.php`](examples/jetstream-stream-and-consumer.php)
@@ -3064,7 +3093,7 @@ The connection reads its socket from one fiber at a time. When another fiber is 
 
 The library's operations that read while they wait for a result of their own - `request()` and `requestMany()`, a `SubscriptionQueue` poll, `fetchBatch()` and `fetchNext()`, `directGetBatch()`, a pull consumer, Key/Value `keys()` and `history()` - end their read, without reading, as soon as their reply comes or anything is delivered to their subscription by whichever fiber's read, and look again: a delivery still under way when their read started (held up in another subscription's handler that awaits, or in the write of a `PONG`), one made in the event-loop hops before their read began, or the one a reconnect they waited for makes. Such an operation also takes what is already queued for its own subscription before it reads or waits for another fiber's read, so it gets its result even while a handler ahead of it - in another fiber, or the very handler the operation runs in when a handler polls a `SubscriptionQueue` of its own - is still running (#179); the reorder is only ever of the operation's own subscription ahead of another subscription's message queued with it, and order within a subscription and between the other subscriptions is unchanged. The take is only of what is already queued when the operation looks: an operation whose own read brings the chunk runs any handler ahead of its message in that read's pass and returns once that handler does, and one started while a reconnect is under way waits for the reconnect first, within its own timeout, then takes a message already queued for it once the connection is back. So does one whose own read started the reconnect: it is let go once the reconnect is over, as the operations that joined it are, and takes what the reconnect read for its subscription even while a `Reconnected` listener, or the handler of a lower sid in the delivery after the reconnect, still runs (#202). `request()` and `requestMany()`, whose replies share one inbox, read with no own subscription and are unchanged. Your own reads have no such wake-up: `processIncoming()` and `readIncoming()` read until the server sends something or their cancellation fires. A custom transport's `readLine()` must keep every byte it has not returned when its cancellation ends it, a partial frame included, since the connection cancels reads to wake operations and then reads on; the built-in transports do. A read belongs to the connection it started on: end a pending read when `close()` ends that connection, never return one connection's bytes from a read started on another, and start each `connect()` with fresh buffers, as the built-in transports do. A read that still completes after its connection was replaced or closed is parsed with that connection's parser and handled as the old server's, as the rest of a chunk is whose connection was replaced or closed while the chunk was handled (item 9): its messages go to the subscriptions still registered, while its `PING`, `PONG`, `INFO` and `-ERR` are not applied to the new connection, and corrupt bytes in it start no recovery of the new one (#205). _Verified by: [OperationReadWakeupTest](tests/Unit/OperationReadWakeupTest.php), [ReadWakeupTest](tests/Unit/ReadWakeupTest.php), [ReadWakeupLifecycleTest](tests/Unit/ReadWakeupLifecycleTest.php), [LateTransportReadTest](tests/Unit/LateTransportReadTest.php)._
 
-The client also applies asynchronous `INFO` updates received after connect, so `serverInfo()` can change during the lifetime of an open connection when the server advertises updated capabilities such as `max_payload` or cluster topology details. An `INFO` whose payload is not a JSON object, broken JSON included, is reported to the `errorListener` and the last server info is kept; the `INFO` the server greets a new connection with fails the connect, or the reconnect attempt, instead. _Verified by: [NatsConnectionTest::testMalformedAsyncInfoDoesNotTearDownTheReadLoop](tests/Unit/NatsConnectionTest.php), [ServerErrorKeepingConnectionTest](tests/Unit/ServerErrorKeepingConnectionTest.php) (`testAnInfoThatIsNotAJsonObjectIsReportedWithoutFailingTheRead`, `testAnInitialInfoThatIsNotAJsonObjectFailsTheConnectAsBrokenJsonDoes`)._
+The client also applies asynchronous `INFO` updates received after connect, so `serverInfo()` can change during the lifetime of an open connection when the server advertises updated capabilities such as `max_payload` or cluster topology details. Each `INFO` replaces `serverInfo()` as a whole, with one exception: the account (`remoteAccount`, `isSystemAccount`), which only the `INFO` that answers `CONNECT` carries, survives the later `INFO`s of the connection (cluster topology, lame duck mode) until the next connection's greeting; everything else, `clientId` and `clientIp` included, follows each `INFO` (see [Headers and Server Info](#headers-and-server-info)). An `INFO` whose payload is not a JSON object, broken JSON included, is reported to the `errorListener` and the last server info is kept; the `INFO` the server greets a new connection with fails the connect, or the reconnect attempt, instead. _Verified by: [NatsConnectionTest::testMalformedAsyncInfoDoesNotTearDownTheReadLoop](tests/Unit/NatsConnectionTest.php), [ServerErrorKeepingConnectionTest](tests/Unit/ServerErrorKeepingConnectionTest.php) (`testAnInfoThatIsNotAJsonObjectIsReportedWithoutFailingTheRead`, `testAnInitialInfoThatIsNotAJsonObjectFailsTheConnectAsBrokenJsonDoes`)._
 
 ### Heartbeat and Request Timeouts
 

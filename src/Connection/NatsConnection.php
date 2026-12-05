@@ -781,6 +781,50 @@ final class NatsConnection
     }
 
     /**
+     * The account the connection is bound to (INFO `remote_account`), or null when unknown: `$G` on a server without
+     * accounts.
+     *
+     * nats-server 2.12+ sends it in the INFO that answers CONNECT, which it writes right after the first PONG;
+     * `connect()` does not wait for that INFO. When it comes in the same read as the PONG (the usual case), the
+     * account is known when `connect()` resolves; otherwise after the next read, which `flush()` makes sure of. A
+     * server before 2.12 never sends it: null. Later INFOs of the same connection (cluster topology, lame duck mode)
+     * keep it; every new connection, a reconnect included, starts over at null, whatever its greeting carries. Like
+     * {@see maxPayload()}, it reads the last INFO: nothing clears it at a close.
+     */
+    public function remoteAccount(): ?string
+    {
+        return $this->serverInfo?->remoteAccount;
+    }
+
+    /**
+     * Whether the account the connection is bound to is the server's system account (INFO `acc_is_sys`). Known, kept
+     * and started over like {@see remoteAccount()}; false while unknown.
+     */
+    public function isSystemAccount(): bool
+    {
+        return $this->serverInfo->isSystemAccount ?? false;
+    }
+
+    /**
+     * The server's id of this connection (INFO `client_id`), the `cid` that `connz`, `$SYS` events and the server log
+     * name it by, or null when unknown. The server puts it in every INFO it sends a client, so it follows the last
+     * INFO.
+     */
+    public function clientId(): ?int
+    {
+        return $this->serverInfo?->clientId;
+    }
+
+    /**
+     * The connection's address as the server sees it (INFO `client_ip`), or null when unknown. Follows the last INFO,
+     * like {@see clientId()}.
+     */
+    public function clientIp(): ?string
+    {
+        return $this->serverInfo?->clientIp;
+    }
+
+    /**
      * Returns a snapshot of traffic counters for this connection.
      */
     public function statistics(): ConnectionStats
@@ -8117,7 +8161,7 @@ final class NatsConnection
             }
 
             if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
-                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload);
+                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, isGreeting: false);
 
                 return null;
             }
@@ -8140,7 +8184,7 @@ final class NatsConnection
     {
         return $this->pollHandshake('Expected INFO during connect', function (ProtocolFrame $frame): ?ServerInfo {
             if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
-                return $this->decodeServerInfoPayload($frame->infoPayload);
+                return $this->decodeServerInfoPayload($frame->infoPayload, isGreeting: true);
             }
 
             return null;
@@ -8362,7 +8406,7 @@ final class NatsConnection
 
         if ($frame->type === ProtocolFrameType::Info && $frame->infoPayload !== null) {
             try {
-                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload);
+                $this->serverInfo = $this->decodeServerInfoPayload($frame->infoPayload, isGreeting: false);
             } catch (\JsonException $e) {
                 // A malformed async INFO (corruption in flight, or a non-conformant server push) must not
                 // throw out of the shared read loop and abort delivery of the MSG frames parsed from the
@@ -8864,8 +8908,16 @@ final class NatsConnection
 
     /**
      * Parses an INFO payload JSON fragment into ServerInfo.
+     *
+     * Only an INFO read after CONNECT that answers it (`connect_info: true`) sets the account (`remote_account`,
+     * `acc_is_sys`). Any other INFO read after CONNECT keeps the account of {@see $serverInfo}: only that answer
+     * carries the account, and `acc_is_sys` is left out when false, so a missing field says nothing.
+     *
+     * @param bool $isGreeting Whether the INFO greets a new connection (a connect or a reconnect). The greeting starts
+     *        the account over at null and false, whatever it carries: it is read before CONNECT, in plaintext before a
+     *        TLS upgrade, and a server sends the account only in the answer to CONNECT.
      */
-    private function decodeServerInfoPayload(string $infoPayload): ServerInfo
+    private function decodeServerInfoPayload(string $infoPayload, bool $isGreeting): ServerInfo
     {
         $data = json_decode($infoPayload, true, 512, JSON_THROW_ON_ERROR);
         // Valid JSON that is not an object is as malformed as broken JSON. A number ("INFO 1") used to fail
@@ -8876,7 +8928,16 @@ final class NatsConnection
         }
 
         /** @var array<string,mixed> $data */
-        return ServerInfo::fromInfoPayload($data);
+        $info = ServerInfo::fromInfoPayload($data);
+        if ($isGreeting) {
+            return $info->withAccountOf(null);
+        }
+
+        if (($data['connect_info'] ?? false) !== true) {
+            return $info->withAccountOf($this->serverInfo);
+        }
+
+        return $info;
     }
 
     /**
