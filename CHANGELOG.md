@@ -44,6 +44,18 @@ of the next release that names the release and the entry it corrects.
   later one, kept across topology and lame-duck INFOs, a reconnect to another account and to a server before 2.12,
   an account in a greeting not taken, the id and address per INFO) and the live `ConnectionAccountIntegrationTest`
   (`$G` on the main fixture in both stages, `ORIGIN` and `TARGET` on `nats-accounts`) (#343).
+- `[docs]` PHPStan 2.4.0, which CI resolves fresh (the repository pins no `composer.lock`), reported 6 errors in
+  unchanged code; 2.3.7 reported none. Added `phpstan/amp.stub`, a `stubFiles` entry read only by PHPStan, tagging
+  `Amp\async()`'s closure `@param-later-invoked-callable`: Amp queues it with `EventLoop::queue()` instead of
+  calling it at once, so without the tag PHPStan carried a property check narrowed just before the `async()` call
+  into the closure and reported the closure's own, later, re-check of that property as always true/false (three of
+  the six, all in code that correctly re-checks a property a concurrent `close()` can have nulled since). At
+  `JetStreamContext.php`'s two `armHeartbeatWatchdog()` call sites, `if ($idleHeartbeatNs !== null && $state !==
+  null)` became `if ($state !== null)`, since `$state` is non-null exactly when `$idleHeartbeatNs` is, and 2.4.0's
+  stricter analysis made the first half redundant for it; no behaviour change. In `NatsConnection`'s constructor,
+  the arrow function assigned to the readonly `$messageResponder` became a call to a new private method,
+  `publishReply()`, which 2.4.0's readonly-property analysis no longer reports as read while uninitialized; no
+  behaviour change (#345).
 
 ## [2.42.1] - 2026-12-01
 

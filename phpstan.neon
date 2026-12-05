@@ -1,5 +1,7 @@
 parameters:
   level: 8
+  stubFiles:
+    - phpstan/amp.stub
   paths:
     - src
     - tests
