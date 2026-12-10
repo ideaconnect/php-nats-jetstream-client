@@ -37,7 +37,10 @@ final class Service
      */
     private int $runGeneration = 0;
 
-    /** stop() and drain() calls that have not ended yet: a start() meanwhile returns at once, as it did before #348. */
+    /**
+     * stop() and drain() calls that have not ended yet: a start() meanwhile returns at once, as it did before #348.
+     * Each drops it before it calls the done handler, which may start the service again.
+     */
     private int $stopsRunning = 0;
 
     /** @var array<string, ServiceEndpoint> */

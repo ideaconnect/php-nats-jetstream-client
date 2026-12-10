@@ -1260,6 +1260,35 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * A done handler that starts the service again and awaits it restarts it after stop() or drain(), as before
+     * #348: the stop no longer counts as running when it calls the handler, so that start() subscribes everything,
+     * and the next stop() releases it (#348 review).
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testDoneHandlerThatAwaitsStartRestartsTheService(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        $calls = 0;
+        $service->onDone(static function (Service $service) use (&$calls): void {
+            if ($calls++ === 0) {
+                $service->start()->await();
+            }
+        });
+
+        $stop($service)->await();
+        // Discovery takes the sids 14-25 again, svc.early 26.
+        self::assertSame(['26'], self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        self::assertSame(2, $calls);
+    }
+
+    /**
      * Verifies grouped hierarchy API prefixes endpoint subjects correctly.
      */
     public function testGroupedEndpointHierarchy(): void
