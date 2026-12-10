@@ -1575,10 +1575,10 @@ $serviceClient->disconnect()->await();
 // $service->run(timeoutSeconds: 30.0)->await();
 ```
 
-Every endpoint subscribes in a queue group, so the instances of a service share its requests: each request goes to
-one instance. The default queue group is `q`, as in the NATS micro spec; `null` or `''` means no queue group, so every
-instance answers every request (fan-out, for example a cache-invalidation or a status service). As in ADR-32, a queue
-group can be set at three levels: on the service (`$client->service(..., queueGroup: 'v2')` or
+By default every endpoint subscribes in a queue group, so the instances of a service share its requests: each request
+goes to one instance. The default queue group is `q`, as in the NATS micro spec; `null` or `''` means no queue group, so
+every instance answers every request (fan-out, for example a cache-invalidation or a status service). As in ADR-32, a
+queue group can be set at three levels: on the service (`$client->service(..., queueGroup: 'v2')` or
 `new Service(..., queueGroup: 'v2')`), on a group (`addGroup('orders', 'orders-workers')`, on the service or on a
 group), and on an endpoint (`addEndpoint(..., queueGroup: 'audit')`). A level that sets none uses its parent's: an
 endpoint takes its group's, a nested group its group's, and an endpoint or a group added to the service takes the

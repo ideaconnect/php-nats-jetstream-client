@@ -57,6 +57,8 @@ of the next release that names the release and the entry it corrects.
   found a delete tombstone or nothing, has a previous exception: that attempt's 10071, with the server's 10164
   one level further down when the server replied 10164. The paragraph says so now, two unit tests assert the
   missing previous, and a third the whole chain of a 10164 on the second attempt (#352).
+- `[docs]` README "Services Framework" said "Every endpoint subscribes in a queue group"; it now says "By default",
+  since an endpoint with `null` or `''` subscribes without one (#355).
 
 ## [2.45.0] - 2026-12-10
 
