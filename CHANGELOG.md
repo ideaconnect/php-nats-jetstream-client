@@ -20,6 +20,18 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` `Service::start()` calls that overlap no longer leave subscriptions behind (#355). A `start()` called while
+  another one was still subscribing subscribed discovery and every endpoint a second time, and `stop()` released only
+  the set of the `start()` that ended last: the other set kept answering requests, discovery requests twice, until the
+  connection closed. The likely case is a `start()` that was not awaited before `run()`. A `start()` called meanwhile
+  now returns the running start's `Future` and subscribes nothing of its own. A `stop()` or `drain()` called while a
+  `start()` is subscribing now waits for that start's `SUB` writes, then releases everything, so once both have ended
+  the service is stopped and nothing of it is subscribed; it used to end first, with nothing to release yet, and the
+  `start()` then left the service started. If that `start()` fails, its own caller gets the failure, not the stop. A
+  `start()` called while a stop is running still returns at once.
+
 ### Documentation
 
 - `[docs]` The README paragraph on KeyValue revision conflicts, new in 2.44.0, said that on a replicated bucket the

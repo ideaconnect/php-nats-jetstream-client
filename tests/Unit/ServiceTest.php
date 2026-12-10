@@ -1391,6 +1391,381 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * Connects a client on the transport and returns the service "svc" with one endpoint, svc.early, not started: the
+     * first start() gives discovery the sids 1-12 and svc.early 13 (#355).
+     */
+    private function serviceWithAnEarlyEndpoint(TransportInterface $transport): Service
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        return $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+    }
+
+    private static function isStarted(Service $service): bool
+    {
+        return (new \ReflectionProperty($service, 'started'))->getValue($service) === true;
+    }
+
+    /**
+     * Two start() calls made before either has ended subscribe everything once, and stop() then leaves nothing
+     * subscribed (#355). Each used to subscribe discovery and svc.early on its own, and stop() released only the sids
+     * of the start() that ended last.
+     */
+    public function testTwoStartsBeforeEitherHasEndedSubscribeEverythingOnce(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+
+        $first = $service->start();
+        $second = $service->start();
+        $first->await();
+        $second->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(1, substr_count($writes, 'SUB $SRV.PING '));
+        self::assertSame(1, substr_count($writes, 'SUB svc.early '));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
+     * A start() awaited on its own while an earlier start() that nobody awaits yet is still subscribing returns with
+     * the service started and svc.early subscribed once, as sid 13; stop() then leaves nothing subscribed (#355).
+     */
+    public function testAStartAwaitedWhileAnEarlierStartSubscribesReturnsWithTheServiceStarted(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+
+        $notAwaited = $service->start();
+        $service->start()->await();
+
+        self::assertTrue(self::isStarted($service));
+        self::assertSame(['13'], self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        $notAwaited->await();
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(Service): Future<void>}>
+     */
+    public static function waysToEndARun(): iterable
+    {
+        yield 'its timeout' => [static fn(Service $service): Future => $service->run(0.05)];
+        yield 'a cancellation requested before it began' => [
+            static function (Service $service): Future {
+                $cancelled = new DeferredCancellation();
+                $cancelled->cancel();
+
+                return $service->run(null, $cancelled->getCancellation());
+            },
+        ];
+    }
+
+    /**
+     * run() called after a start() that nobody awaited subscribes svc.early once, and nothing is left subscribed once
+     * it has ended, on its timeout or on a cancellation requested before it began; the service is then not started
+     * (#355). run()'s own start() used to subscribe everything a second time, and its stop() released one set only.
+     *
+     * @param \Closure(Service): Future<void> $run
+     */
+    #[DataProvider('waysToEndARun')]
+    public function testRunAfterAStartNobodyAwaitedLeavesNothingSubscribed(\Closure $run): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+
+        $notAwaited = $service->start();
+        $run($service)->await();
+
+        self::assertSame(1, substr_count(implode('', $transport->writes), 'SUB svc.early '));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        self::assertFalse(self::isStarted($service));
+        $notAwaited->await();
+    }
+
+    /**
+     * stop() or drain() called while a start() is still subscribing waits for that start(), then releases everything:
+     * once both have ended, nothing of svc.early or discovery is subscribed, the service is not started, and the done
+     * handler has run once. A later start() subscribes svc.early once, and the next stop() releases it (#355). The
+     * stop used to end first, with nothing to release yet, and the start() then left the service started.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testAStopCalledWhileAStartSubscribesWaitsForItAndReleasesEverything(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        // Answers drain()'s flush; stop() sends no PING.
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        $doneCalls = 0;
+        $service->onDone(static function () use (&$doneCalls): void {
+            $doneCalls++;
+        });
+
+        $starting = $service->start();
+        $stopping = $stop($service);
+        $starting->await();
+        $stopping->await();
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        self::assertFalse(self::isStarted($service));
+        self::assertSame(1, $doneCalls);
+
+        $service->start()->await();
+        self::assertSame(2, substr_count(implode('', $transport->writes), 'SUB svc.early '));
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
+     * A drain() called while a start() is still subscribing flushes the UNSUBs of what that start() subscribed: its
+     * PING is written after the last of them, svc.early's `UNSUB 13` (#355). The drain reads whether the service was
+     * started before it waits for the start().
+     */
+    public function testADrainCalledWhileAStartSubscribesFlushesTheUnsubsOfThatStart(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        // The handshake's own PING was written before.
+        $writtenBefore = count($transport->writes);
+
+        $starting = $service->start();
+        $draining = $service->drain();
+        $starting->await();
+        $draining->await();
+
+        $written = array_slice($transport->writes, $writtenBefore);
+        $lastUnsub = array_search("UNSUB 13\r\n", $written, true);
+        $flush = array_search("PING\r\n", $written, true);
+        self::assertIsInt($lastUnsub, 'drain() released svc.early');
+        self::assertIsInt($flush, 'drain() flushed');
+        self::assertGreaterThan($lastUnsub, $flush);
+    }
+
+    /**
+     * A start() awaited after a stop() or drain() that overlapped an earlier start() has ended, before that earlier
+     * start() is awaited, starts the service: svc.early is subscribed once, and the next stop() leaves nothing (#355).
+     * The stop used to end before the earlier start() did, and both starts subscribed everything.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testAStartAfterAStopThatOverlappedAStartStartsTheServiceOnce(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $starting = $service->start();
+        $stopping = $stop($service);
+        $stopping->await();
+        $service->start()->await();
+        $starting->await();
+
+        self::assertTrue(self::isStarted($service));
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
+     * An endpoint added right after a start() that a stop() or drain() overlapped has ended, before that stop has,
+     * is only stored: nothing of it or of svc.early is left once the stop has ended. The next start() subscribes it
+     * once, and stop() releases it (#355). Without the stop's wait that start() left the service started, so the
+     * endpoint was subscribed at once.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testAnEndpointAddedAfterAStartThatAStopOverlappedIsOnlyStored(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $starting = $service->start();
+        $stopping = $stop($service);
+        $starting->await();
+        $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+        self::assertStringNotContainsString('SUB svc.late ', implode('', $transport->writes));
+        $stopping->await();
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.late'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->start()->await();
+        self::assertSame(1, substr_count(implode('', $transport->writes), 'SUB svc.late '));
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, 'svc.late'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.late'));
+    }
+
+    /**
+     * A start() that fails (an endpoint on a subject the client refuses), with a second start() called before it has
+     * ended: both throw that failure and nothing is left subscribed; once the cause is gone, a later start() starts
+     * the service once (#355). A start() that kept the failed start's Future would throw again.
+     */
+    public function testAStartCalledWhileAStartFailsThrowsItsFailureAndALaterStartStartsOnce(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport)
+            ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $message): string => 'no');
+
+        $first = $service->start();
+        $second = $service->start();
+        foreach (['first' => $first, 'second' => $second] as $which => $starting) {
+            try {
+                $starting->await();
+                self::fail("the {$which} start() did not throw");
+            } catch (ProtocolException $e) {
+                self::assertStringContainsString('Subject must not contain whitespace', $e->getMessage(), $which);
+            }
+        }
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        self::assertFalse(self::isStarted($service));
+
+        // The cause goes: the endpoint on the refused subject is removed (the Service has no call for that).
+        foreach (['endpoints', 'handlers'] as $property) {
+            $reflection = new \ReflectionProperty($service, $property);
+            $stored = $reflection->getValue($service);
+            self::assertIsArray($stored);
+            unset($stored['bad subject']);
+            $reflection->setValue($service, $stored);
+        }
+
+        $service->start()->await();
+        self::assertTrue(self::isStarted($service));
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
+     * A stop() or drain() called while a start() that fails is still subscribing ends without that failure, which is
+     * the start()'s caller's: nothing is left subscribed, the service is not started and the done handler has run
+     * once (#355). A guard: the stop waits for the start() and must not take its failure over.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testAStopCalledWhileAStartFailsLeavesTheFailureToTheStartsCaller(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport)
+            ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $message): string => 'no');
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        $doneCalls = 0;
+        $service->onDone(static function () use (&$doneCalls): void {
+            $doneCalls++;
+        });
+        $writtenBefore = count($transport->writes);
+
+        $starting = $service->start();
+        $stopping = $stop($service);
+        $stopping->await();
+
+        try {
+            $starting->await();
+            self::fail('start() did not throw');
+        } catch (ProtocolException $e) {
+            self::assertStringContainsString('Subject must not contain whitespace', $e->getMessage());
+        }
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        self::assertFalse(self::isStarted($service));
+        self::assertSame(1, $doneCalls);
+        // Nothing was left to release, so a drain() did not flush either.
+        self::assertNotContains("PING\r\n", array_slice($transport->writes, $writtenBefore));
+    }
+
+    /**
+     * A done handler that starts the service again, called by a stop() or drain() that overlapped a start(): the
+     * restart subscribes svc.early once, and the next stop() leaves nothing subscribed (#355). The overlapped start()
+     * and the restart used to subscribe everything side by side, and the next stop() released one set only.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testADoneHandlerThatRestartsAfterAStopThatOverlappedAStartSubscribesOnce(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        $calls = 0;
+        $service->onDone(static function (Service $service) use (&$calls): void {
+            if ($calls++ === 0) {
+                $service->start()->await();
+            }
+        });
+
+        $starting = $service->start();
+        $stopping = $stop($service);
+        $starting->await();
+        $stopping->await();
+
+        self::assertTrue(self::isStarted($service));
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, '$SRV.PING'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        self::assertSame(2, $calls);
+    }
+
+    /**
+     * A drain() and a stop() together, the drain's flush held 0.3 s: a start() called after the stop() has ended,
+     * while the drain still flushes, returns at once, and nothing is left subscribed after the drain, nor after the
+     * next start() and stop() (#355). A guard that the running stops are counted: with a flag, the stop() that ended
+     * first cleared it, that start() subscribed everything, and the drain then forgot those sids (sid 26).
+     */
+    public function testAStartAfterAStopWhileADrainStillFlushesSubscribesNothing(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $holding = new CompletionHoldingTransport($transport);
+        $service = $this->serviceWithAnEarlyEndpoint($holding);
+        $service->start()->await();
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        $holding->holdCompletionOfNextWriteContaining("PING\r\n", 0.3);
+
+        $draining = $service->drain();
+        $stopping = $service->stop();
+        $stopping->await();
+        $service->start()->await();
+        self::assertFalse($draining->isComplete(), 'the drain still flushes');
+        $draining->await();
+        $leftAfterTheDrain = self::sidsStillSubscribedFor($transport, 'svc.early');
+
+        $service->start()->await();
+        $service->stop()->await();
+        $leftAfterARestart = self::sidsStillSubscribedFor($transport, 'svc.early');
+
+        self::assertSame([], $leftAfterTheDrain);
+        self::assertSame([], $leftAfterARestart);
+    }
+
+    /**
      * Verifies grouped hierarchy API prefixes endpoint subjects correctly.
      */
     public function testGroupedEndpointHierarchy(): void
@@ -3320,7 +3695,7 @@ final class ServiceTest extends TestCase
             // expected: the bad-subject subscribe throws; the rollback unsubscribe failures are swallowed.
         }
 
-        // Service must remain not-started and SIDs must be cleared (rollback complete despite unsubscribe failures).
+        // Service must remain not-started and SIDs must be cleared (rollback complete despite the failed writes).
         self::assertSame([], (new \ReflectionProperty($service, 'subscriptionSids'))->getValue($service));
         self::assertFalse((new \ReflectionProperty($service, 'started'))->getValue($service));
     }
