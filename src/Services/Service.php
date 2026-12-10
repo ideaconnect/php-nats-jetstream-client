@@ -41,7 +41,8 @@ final class Service
 
     /**
      * Changed by every stop() and drain() when it clears $started, so that an endpoint subscribed by addEndpoint() on a
-     * started service can tell whether the service was stopped while its SUB was written.
+     * started service can tell whether the service was stopped while its SUB was written, and start() whether a stop
+     * began while it subscribed (#355).
      */
     private int $runGeneration = 0;
 
@@ -50,6 +51,14 @@ final class Service
      * Each drops it before it calls the done handler, which may start the service again.
      */
     private int $stopsRunning = 0;
+
+    /**
+     * The start() that is subscribing, until it ends: a start() called meanwhile returns it, and a stop() or drain()
+     * called meanwhile waits for it before it releases the subscriptions (#355).
+     *
+     * @var Future<void>|null
+     */
+    private ?Future $starting = null;
 
     /** @var array<string, ServiceEndpoint> */
     private array $endpoints = [];
@@ -298,55 +307,71 @@ final class Service
     /**
      * Starts discovery and endpoint subscriptions.
      *
-     * A start() called while a {@see stop()} or {@see drain()} has not ended returns at once and subscribes nothing:
-     * await that stop first to start the service again.
+     * A start() called while another start() is subscribing subscribes nothing of its own: it returns that start()'s
+     * Future, which ends when that start() ends and throws what it throws. A start() called while a {@see stop()} or
+     * {@see drain()} has not ended returns at once and subscribes nothing: await that stop first to start the service
+     * again. A stop() or drain() called while a start() is subscribing waits for that start()'s `SUB` writes, then
+     * releases everything: the stop wins, and once both have ended the service is stopped (#355).
      *
      * @return Future<void>
      */
     public function start(): Future
     {
-        return async(function (): void {
-            if ($this->started || $this->stopsRunning > 0) {
-                return;
-            }
-
-            // Arm the done handler for this run (it fires once on the next stop/drain).
-            $this->doneFired = false;
-
-            // Collect new SIDs locally and only commit them on full success, so a subscribe failing
-            // mid-loop does not leave the service half-initialized (with the idempotency guard then
-            // masking a retry as a no-op). On failure, roll back and rethrow so start() can be retried.
-            $sids = [];
-
+        // Cleared when that start() ends, whether it succeeded or failed, so a later start() runs again.
+        return $this->starting ??= async(function (): void {
             try {
-                $this->subscribeDiscovery($sids)->await();
+                $this->subscribeEverything();
+            } finally {
+                $this->starting = null;
+            }
+        });
+    }
 
-                // An endpoint added while this loop runs only stores itself ($started is still false), so the loop
-                // goes on until every stored endpoint is subscribed, not over a copy taken before the first SUB.
-                $subscribed = [];
-                while (($missing = array_diff_key($this->endpoints, $subscribed)) !== []) {
-                    foreach ($missing as $key => $endpoint) {
-                        $sids[] = $this->subscribeEndpoint($endpoint);
-                        $subscribed[$key] = true;
-                    }
-                }
-            } catch (\Throwable $e) {
-                // Roll back any subscriptions made so far so a retried start() is not blocked and no
-                // half-initialized endpoints linger.
-                foreach ($sids as $sid) {
-                    try {
-                        $this->client->unsubscribe($sid)->await();
-                    } catch (\Throwable) {
-                        // Best-effort rollback; the connection may already be gone.
-                    }
-                }
+    /**
+     * The body of {@see start()}, run by one start() at a time: subscribes discovery and every endpoint, and commits
+     * the sids only once all are subscribed. A stop() or drain() that began meanwhile waits for it and releases the
+     * committed sids, so the service then does not count as started (#355).
+     */
+    private function subscribeEverything(): void
+    {
+        if ($this->started || $this->stopsRunning > 0) {
+            return;
+        }
 
-                throw $e;
+        // Arm the done handler for this run (it fires once on the next stop/drain).
+        $this->doneFired = false;
+        $generation = $this->runGeneration;
+
+        // Collect new SIDs locally and only commit them on full success, so a subscribe failing
+        // mid-loop does not leave the service half-initialized (with the idempotency guard then
+        // masking a retry as a no-op). On failure, roll back and rethrow so start() can be retried.
+        $sids = [];
+
+        try {
+            $this->subscribeDiscovery($sids)->await();
+
+            // An endpoint added while this loop runs only stores itself ($started is still false), so the loop
+            // goes on until every stored endpoint is subscribed, not over a copy taken before the first SUB.
+            $subscribed = [];
+            while (($missing = array_diff_key($this->endpoints, $subscribed)) !== []) {
+                foreach ($missing as $key => $endpoint) {
+                    $sids[] = $this->subscribeEndpoint($endpoint);
+                    $subscribed[$key] = true;
+                }
+            }
+        } catch (\Throwable $e) {
+            // Roll back any subscriptions made so far so a retried start() is not blocked and no
+            // half-initialized endpoints linger. unsubscribe() does not throw: on a closed or broken connection it
+            // only releases the local state.
+            foreach ($sids as $sid) {
+                $this->client->unsubscribe($sid)->await();
             }
 
-            $this->subscriptionSids = $sids;
-            $this->started = true;
-        });
+            throw $e;
+        }
+
+        $this->subscriptionSids = $sids;
+        $this->started = $generation === $this->runGeneration;
     }
 
     /**
@@ -547,6 +572,12 @@ final class Service
     /**
      * Stops service subscriptions.
      *
+     * Called while a {@see start()} is subscribing, it first waits for that start()'s `SUB` writes, then releases
+     * everything: once both have ended, the service is stopped and nothing of it is subscribed (#355). A failure of
+     * that start() is thrown to the start()'s caller, not by stop(). While a reconnect is in flight, those `SUB` writes
+     * first wait for it, within the request timeout ({@see \IDCT\NATS\Connection\NatsOptions::$waitForReconnect}), and
+     * stop() waits as long.
+     *
      * @return Future<void>
      */
     public function stop(): Future
@@ -559,14 +590,13 @@ final class Service
             $this->stopsRunning++;
 
             try {
+                if ($this->starting !== null) {
+                    self::awaitTheStart($this->starting);
+                }
+
                 foreach ($this->subscriptionSids as $sid) {
-                    try {
-                        $this->client->unsubscribe($sid)->await();
-                    } catch (\Throwable) {
-                        // The connection may already be closed/lost during shutdown (unsubscribe
-                        // throws when not open). Keep unsubscribing the rest rather than aborting on
-                        // the first failure and leaking the remaining SIDs.
-                    }
+                    // unsubscribe() does not throw: on a closed or broken connection it only releases the local state.
+                    $this->client->unsubscribe($sid)->await();
                 }
             } finally {
                 // Always clear state so a subsequent start() can re-subscribe cleanly.
@@ -576,6 +606,21 @@ final class Service
                 $this->markDone();
             }
         });
+    }
+
+    /**
+     * Waits for a start() that a stop() or drain() found subscribing (#355). That start()'s failure is its caller's:
+     * the stop does not throw it, and releases what is subscribed.
+     *
+     * @param Future<void> $starting
+     */
+    private static function awaitTheStart(Future $starting): void
+    {
+        try {
+            $starting->await();
+        } catch (\Throwable) {
+            // The start() has rolled back its own subscriptions; its caller gets the failure.
+        }
     }
 
     /**
@@ -605,6 +650,10 @@ final class Service
      * it delivers, a full subscription queue or an -ERR the server keeps the connection open for is reported
      * through the error listener, and the flush reads on to its PONG.
      *
+     * Called while a {@see start()} is subscribing, it first waits for that start()'s `SUB` writes, then releases and
+     * flushes everything, as {@see stop()} does (#355). Like stop(), it waits as long as those writes wait for a
+     * reconnect in flight.
+     *
      * @return Future<void>
      */
     public function drain(): Future
@@ -617,12 +666,15 @@ final class Service
             $this->stopsRunning++;
 
             try {
+                if ($this->starting !== null) {
+                    self::awaitTheStart($this->starting);
+                    // What that start() subscribed is released below, and its UNSUBs need the flush as well.
+                    $wasStarted = $wasStarted || $this->subscriptionSids !== [];
+                }
+
                 foreach ($this->subscriptionSids as $sid) {
-                    try {
-                        $this->client->unsubscribe($sid)->await();
-                    } catch (\Throwable) {
-                        // The connection may already be gone; keep draining the rest.
-                    }
+                    // unsubscribe() does not throw: on a closed or broken connection it only releases the local state.
+                    $this->client->unsubscribe($sid)->await();
                 }
 
                 if ($wasStarted) {

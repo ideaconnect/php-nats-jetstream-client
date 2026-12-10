@@ -1575,10 +1575,10 @@ $serviceClient->disconnect()->await();
 // $service->run(timeoutSeconds: 30.0)->await();
 ```
 
-Every endpoint subscribes in a queue group, so the instances of a service share its requests: each request goes to
-one instance. The default queue group is `q`, as in the NATS micro spec; `null` or `''` means no queue group, so every
-instance answers every request (fan-out, for example a cache-invalidation or a status service). As in ADR-32, a queue
-group can be set at three levels: on the service (`$client->service(..., queueGroup: 'v2')` or
+By default every endpoint subscribes in a queue group, so the instances of a service share its requests: each request
+goes to one instance. The default queue group is `q`, as in the NATS micro spec; `null` or `''` means no queue group, so
+every instance answers every request (fan-out, for example a cache-invalidation or a status service). As in ADR-32, a
+queue group can be set at three levels: on the service (`$client->service(..., queueGroup: 'v2')` or
 `new Service(..., queueGroup: 'v2')`), on a group (`addGroup('orders', 'orders-workers')`, on the service or on a
 group), and on an endpoint (`addEndpoint(..., queueGroup: 'audit')`). A level that sets none uses its parent's: an
 endpoint takes its group's, a nested group its group's, and an endpoint or a group added to the service takes the
@@ -1682,11 +1682,16 @@ endpoint is not added: `$SRV.INFO` and `$SRV.STATS` list only endpoints that wer
 added again. An endpoint added while `start()` is subscribing is subscribed by that `start()`. During and after
 `stop()` or `drain()`, `addEndpoint()` only stores the endpoint, and the next `start()` subscribes it with the others;
 nothing it adds stays subscribed while the service is stopped. A `start()` called before a `stop()` or `drain()` has
-ended returns at once and subscribes nothing: await the stop, then start again. A handler that `addEndpoint()` does
-not support (neither a callable, a `ServiceEndpointHandlerInterface`, nor the name of a class that can be built
-without arguments and implements it) makes it throw before anything is stored.
+ended returns at once and subscribes nothing: await the stop, then start again. A `start()` called while another
+`start()` is still subscribing subscribes nothing of its own: it returns that `start()`'s `Future`, so a `start()` that
+nobody awaited before `run()` does not leave a second set of subscriptions behind. A `stop()` or `drain()` called while
+a `start()` is subscribing waits for that start's `SUB` writes, then releases everything: the stop wins, and once both
+have ended the service is stopped, nothing of it is subscribed, and the done handler has run once. If that `start()`
+fails, its own caller gets the failure, not the stop. A handler that `addEndpoint()` does not support (neither a
+callable, a `ServiceEndpointHandlerInterface`, nor the name of a class that can be built without arguments and
+implements it) makes it throw before anything is stored.
 
-_Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testAddEndpointOnAStartedServiceSubscribesItBeforeReturning`, `testAddEndpointWhoseLateSubscribeIsRefusedThrowsAndLeavesNothingBehind`, `testAddEndpointOnAStartedServiceWhoseClientIsClosedThrowsAndLeavesNothingBehind`, `testStopReleasesALateEndpointAndTheNextStartSubscribesItOnce`, `testAddEndpointOnAStartedServiceSubscribesWithTheStoredQueueGroup`, `testEndpointAddedWhileStartIsSubscribingIsSubscribedByThatStart`, `testLateSubscribeThatAStopOvertakesIsReleased`, `testEndpointAddedWhileAStopReleasesTheSubscriptionsIsOnlyStored`, `testAddEndpointWithAnUnsupportedHandlerStoresNothing`, `testEndpointOnASubjectOfDigitsOnlyIsSubscribedAndAnswers`, `testStartDuringAStopLeavesNothingSubscribedAfterTheNextStop`, `testStartDuringAStopWhoseLastUnsubIsHeldLeavesNothingSubscribedAfterTheNextStop`, `testLateSubscribeOvertakenByADrainAndAStopIsReleased`, `testDoneHandlerThatAwaitsStartRestartsTheService`); [NatsClientIntegrationTest::testServiceServesEndpointsAddedAfterStart](tests/Integration/NatsClientIntegrationTest.php)._
+_Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testAddEndpointOnAStartedServiceSubscribesItBeforeReturning`, `testAddEndpointWhoseLateSubscribeIsRefusedThrowsAndLeavesNothingBehind`, `testAddEndpointOnAStartedServiceWhoseClientIsClosedThrowsAndLeavesNothingBehind`, `testStopReleasesALateEndpointAndTheNextStartSubscribesItOnce`, `testAddEndpointOnAStartedServiceSubscribesWithTheStoredQueueGroup`, `testEndpointAddedWhileStartIsSubscribingIsSubscribedByThatStart`, `testLateSubscribeThatAStopOvertakesIsReleased`, `testEndpointAddedWhileAStopReleasesTheSubscriptionsIsOnlyStored`, `testAddEndpointWithAnUnsupportedHandlerStoresNothing`, `testEndpointOnASubjectOfDigitsOnlyIsSubscribedAndAnswers`, `testStartDuringAStopLeavesNothingSubscribedAfterTheNextStop`, `testStartDuringAStopWhoseLastUnsubIsHeldLeavesNothingSubscribedAfterTheNextStop`, `testLateSubscribeOvertakenByADrainAndAStopIsReleased`, `testDoneHandlerThatAwaitsStartRestartsTheService`, `testTwoStartsBeforeEitherHasEndedSubscribeEverythingOnce`, `testAStartAwaitedWhileAnEarlierStartSubscribesReturnsWithTheServiceStarted`, `testRunAfterAStartNobodyAwaitedLeavesNothingSubscribed`, `testAStopCalledWhileAStartSubscribesWaitsForItAndReleasesEverything`, `testADrainCalledWhileAStartSubscribesFlushesTheUnsubsOfThatStart`, `testAStartAfterAStopThatOverlappedAStartStartsTheServiceOnce`, `testAnEndpointAddedAfterAStartThatAStopOverlappedIsOnlyStored`, `testAStartCalledWhileAStartFailsThrowsItsFailureAndALaterStartStartsOnce`, `testAStopCalledWhileAStartFailsLeavesTheFailureToTheStartsCaller`, `testADoneHandlerThatRestartsAfterAStopThatOverlappedAStartSubscribesOnce`, `testAStartAfterAStopWhileADrainStillFlushesSubscribesNothing`, `testAStartCalledBeforeAStopOfAServiceNeverStartedHasEndedSubscribesNothing`); [NatsClientIntegrationTest::testServiceServesEndpointsAddedAfterStart](tests/Integration/NatsClientIntegrationTest.php)._
 
 ### Services: SCHEMA Discovery
 

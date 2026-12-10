@@ -18,7 +18,38 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.45.1] - 2026-12-10
+
+### Fixed
+
+- `[bugfix]` `Service::start()` calls that overlap no longer leave subscriptions behind (#355). A `start()` called while
+  another one was still subscribing subscribed discovery and every endpoint a second time, and `stop()` released only
+  the set of the `start()` that ended last: the other set kept answering requests, discovery requests twice, until the
+  connection closed. The likely case is a `start()` that was not awaited before `run()`. A `start()` called meanwhile
+  now returns the running start's `Future` and subscribes nothing of its own. A `stop()` or `drain()` called while a
+  `start()` is subscribing now waits for that start's `SUB` writes, then releases everything, so once both have ended
+  the service is stopped and nothing of it is subscribed; it used to end first, with nothing to release yet, and the
+  `start()` then left the service started. If that `start()` fails, its own caller gets the failure, not the stop. A
+  `start()` called before a stop has ended returns at once and subscribes nothing, now also when that stop has nothing
+  to release (a service that was not started): a `stop()` or `drain()` called and not awaited, then `start()`, used to
+  start the service, since the stop ended before the `start()` ran. The service now stays stopped, as `start()`'s
+  docblock and the README have said since #348: await the stop, then start again.
+
+### Changed
+
+- Internal: `Service::start()`'s rollback, `stop()` and `drain()` no longer wrap `unsubscribe()` in a `catch` that could
+  not run (#355). `NatsConnection::unsubscribe()` does not throw on a connection that is not open (#116) nor on a failed
+  `UNSUB` write (2.10.0): it releases the sid locally. The comment in `stop()` that said it throws when not open is
+  gone. No behavior change.
+
+### Testing & CI
+
+- `[docs]` The three `ServiceTest` tests written for those catches are renamed to say where a failed `UNSUB` write is
+  swallowed: `testStartRollbackCompletesWhenTheConnectionSwallowsAFailedUnsubWrite`,
+  `testDrainCompletesWhenTheConnectionSwallowsAFailedUnsubWrite` and
+  `testStopCompletesWhenTheConnectionSwallowsAFailedUnsubWriteAndFiresDone` (were
+  `testStartRollbackSwallowsUnsubscribeFailureOnClosedConnection`, `testDrainSwallowsUnsubscribeWriteFailure` and
+  `testStopSwallowsUnsubscribeWriteFailureAndStillFiresDone`), with their docblocks and `TESTS.md` entries (#355).
 
 ### Documentation
 
@@ -29,6 +60,8 @@ of the next release that names the release and the entry it corrects.
   found a delete tombstone or nothing, has a previous exception: that attempt's 10071, with the server's 10164
   one level further down when the server replied 10164. The paragraph says so now, two unit tests assert the
   missing previous, and a third the whole chain of a 10164 on the second attempt (#352).
+- `[docs]` README "Services Framework" said "Every endpoint subscribes in a queue group"; it now says "By default",
+  since an endpoint with `null` or `''` subscribes without one (#355).
 
 ## [2.45.0] - 2026-12-10
 
