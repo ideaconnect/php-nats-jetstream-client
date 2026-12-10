@@ -18,6 +18,18 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Documentation
+
+- `[docs]` The README paragraph on KeyValue revision conflicts, new in 2.44.0, said that on a replicated bucket the
+  server's own error (err_code 10164) is in `getPrevious()`. That holds for `update()`, `delete()` and `purge()`.
+  `createKey()` takes a 10164 as it takes a 10071: when its first attempt conflicts and the key exists, it throws
+  `Key already exists` with no previous exception. Only a conflict on its second attempt, made after the re-read
+  found a delete tombstone or nothing, has a previous exception: that attempt's 10071, with the server's 10164
+  one level further down when the server replied 10164. The paragraph says so now, two unit tests assert the
+  missing previous, and a third the whole chain of a 10164 on the second attempt (#352).
+
 ## [2.45.0] - 2026-12-10
 
 ### Added
