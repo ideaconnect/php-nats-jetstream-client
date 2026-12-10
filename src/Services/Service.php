@@ -361,13 +361,10 @@ final class Service
             }
         } catch (\Throwable $e) {
             // Roll back any subscriptions made so far so a retried start() is not blocked and no
-            // half-initialized endpoints linger.
+            // half-initialized endpoints linger. unsubscribe() does not throw: on a closed or broken connection it
+            // only releases the local state.
             foreach ($sids as $sid) {
-                try {
-                    $this->client->unsubscribe($sid)->await();
-                } catch (\Throwable) {
-                    // Best-effort rollback; the connection may already be gone.
-                }
+                $this->client->unsubscribe($sid)->await();
             }
 
             throw $e;
@@ -596,13 +593,8 @@ final class Service
                 }
 
                 foreach ($this->subscriptionSids as $sid) {
-                    try {
-                        $this->client->unsubscribe($sid)->await();
-                    } catch (\Throwable) {
-                        // The connection may already be closed/lost during shutdown (unsubscribe
-                        // throws when not open). Keep unsubscribing the rest rather than aborting on
-                        // the first failure and leaking the remaining SIDs.
-                    }
+                    // unsubscribe() does not throw: on a closed or broken connection it only releases the local state.
+                    $this->client->unsubscribe($sid)->await();
                 }
             } finally {
                 // Always clear state so a subsequent start() can re-subscribe cleanly.
@@ -678,11 +670,8 @@ final class Service
                 }
 
                 foreach ($this->subscriptionSids as $sid) {
-                    try {
-                        $this->client->unsubscribe($sid)->await();
-                    } catch (\Throwable) {
-                        // The connection may already be gone; keep draining the rest.
-                    }
+                    // unsubscribe() does not throw: on a closed or broken connection it only releases the local state.
+                    $this->client->unsubscribe($sid)->await();
                 }
 
                 if ($wasStarted) {

@@ -3657,21 +3657,12 @@ final class ServiceTest extends TestCase
     }
 
     /**
-     * Verifies start() rollback silently swallows unsubscribe failures when the connection is gone
-     * during the catch block (inner catch in the rollback foreach).
-     *
-     * Scenario: two endpoints are added; the connection is dropped before start(). The first
-     * discovery subscribe succeeds (the fake transport is still open) but everything breaks
-     * after that... actually we need a subtler approach: connect, immediately close the transport,
-     * then call start() so that even the first subscribe fails - but then the rollback tries
-     * unsub on the already-queued SIDs and THAT also fails (the rollback foreach's inner catch fires).
-     *
-     * The simplest reliable trigger: start successfully, close the connection, then force a second
-     * start() with a bad endpoint. The partial subscribe at "bad subject" throws, and the rollback
-     * over the already-subscribed SIDs (discovery + first endpoint) also throws because the
-     * connection is now closed - exercising the rollback's swallow path.
+     * A start() that fails on a bad endpoint subject rolls back the sids it subscribed even when every UNSUB write
+     * fails: the connection swallows the failed write and releases the sid locally (NatsConnection::unsubscribe(),
+     * since 2.10.0), so the rollback goes on to the end and the failure start() throws is the subscribe's (#355). The
+     * Service has no catch of its own around unsubscribe(): it never throws there.
      */
-    public function testStartRollbackSwallowsUnsubscribeFailureOnClosedConnection(): void
+    public function testStartRollbackCompletesWhenTheConnectionSwallowsAFailedUnsubWrite(): void
     {
         $transport = new FakeTransport($this->infoAndPong());
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
@@ -3682,17 +3673,14 @@ final class ServiceTest extends TestCase
             ->addEndpoint('good', 'svc.good', static fn(NatsMessage $m): string => 'ok')
             ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $m): string => 'no');
 
-        // Make every UNSUB write fail so the rollback of the already-subscribed SIDs throws and must be
-        // swallowed (the inner catch in start()'s rollback foreach). A failing write - not a closed
-        // connection - is now what makes
-        // unsubscribe() throw, since #116 made unsubscribe() a silent no-op on a not-open connection.
+        // Every UNSUB write of the rollback fails; the connection swallows each failure.
         $transport->throwOnWriteContaining = 'UNSUB';
 
         try {
             $service->start()->await();
             self::fail('Expected start() to throw');
         } catch (\Throwable) {
-            // expected: the bad-subject subscribe throws; the rollback unsubscribe failures are swallowed.
+            // expected: the bad-subject subscribe throws, after the rollback.
         }
 
         // Service must remain not-started and SIDs must be cleared (rollback complete despite the failed writes).
@@ -3701,11 +3689,11 @@ final class ServiceTest extends TestCase
     }
 
     /**
-     * Verifies drain() silently swallows unsubscribe failures (the catch block inside the foreach in
-     * drain()). Since #116 unsubscribe() no longer throws on a closed connection, the failure is now
-     * triggered by a failing UNSUB write on an otherwise-open connection.
+     * A drain() whose every UNSUB write fails completes and clears its state: the connection swallows the failed
+     * write and releases the sid locally (NatsConnection::unsubscribe(), since 2.10.0), so the drain goes on to the
+     * next sid (#355). The Service has no catch of its own around unsubscribe(): it never throws there.
      */
-    public function testDrainSwallowsUnsubscribeWriteFailure(): void
+    public function testDrainCompletesWhenTheConnectionSwallowsAFailedUnsubWrite(): void
     {
         $transport = new FakeTransport($this->infoAndPong());
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
@@ -3715,10 +3703,10 @@ final class ServiceTest extends TestCase
             ->addEndpoint('echo', 'svc.echo', static fn(NatsMessage $m): string => $m->payload);
         $service->start()->await();
 
-        // Make every UNSUB write fail so unsubscribe() throws for each SID during drain (the catch).
+        // Every UNSUB write of the drain fails; the connection swallows each failure.
         $transport->throwOnWriteContaining = 'UNSUB';
 
-        // drain() must complete without rethrowing any unsubscribe exceptions.
+        // drain() must complete without throwing.
         $service->drain()->await();
 
         // State must still be cleared via the finally block.
@@ -3834,11 +3822,12 @@ final class ServiceTest extends TestCase
     }
 
     /**
-     * stop() must swallow per-SID unsubscribe failures (a failing UNSUB write on an otherwise-open
-     * connection), still clear all state via the finally, fire the done handler, and leave the
-     * service restartable - a partial teardown must never abort stop() or wedge a later start().
+     * A stop() whose every UNSUB write fails still clears all state, fires the done handler, and leaves the service
+     * restartable: the connection swallows the failed write and releases the sid locally
+     * (NatsConnection::unsubscribe(), since 2.10.0), so the stop goes on to the next sid (#355). The Service has no
+     * catch of its own around unsubscribe(): it never throws there.
      */
-    public function testStopSwallowsUnsubscribeWriteFailureAndStillFiresDone(): void
+    public function testStopCompletesWhenTheConnectionSwallowsAFailedUnsubWriteAndFiresDone(): void
     {
         $transport = new FakeTransport($this->infoAndPong());
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
@@ -3852,12 +3841,12 @@ final class ServiceTest extends TestCase
             });
         $service->start()->await();
 
-        // Make every UNSUB write fail so unsubscribe() throws for each SID during stop() (the catch).
+        // Every UNSUB write of the stop fails; the connection swallows each failure.
         $transport->throwOnWriteContaining = 'UNSUB';
 
         $service->stop()->await();
 
-        self::assertSame(1, $doneCount, 'the done handler must fire despite the unsubscribe failures');
+        self::assertSame(1, $doneCount, 'the done handler must fire despite the failed UNSUB writes');
         self::assertSame([], (new \ReflectionProperty($service, 'subscriptionSids'))->getValue($service));
         self::assertFalse((new \ReflectionProperty($service, 'started'))->getValue($service));
 

@@ -32,6 +32,22 @@ of the next release that names the release and the entry it corrects.
   `start()` then left the service started. If that `start()` fails, its own caller gets the failure, not the stop. A
   `start()` called while a stop is running still returns at once.
 
+### Changed
+
+- Internal: `Service::start()`'s rollback, `stop()` and `drain()` no longer wrap `unsubscribe()` in a `catch` that could
+  not run (#355). `NatsConnection::unsubscribe()` does not throw on a connection that is not open (#116) nor on a failed
+  `UNSUB` write (2.10.0): it releases the sid locally. The comment in `stop()` that said it throws when not open is
+  gone. No behavior change.
+
+### Testing & CI
+
+- `[docs]` The three `ServiceTest` tests written for those catches are renamed to say where a failed `UNSUB` write is
+  swallowed: `testStartRollbackCompletesWhenTheConnectionSwallowsAFailedUnsubWrite`,
+  `testDrainCompletesWhenTheConnectionSwallowsAFailedUnsubWrite` and
+  `testStopCompletesWhenTheConnectionSwallowsAFailedUnsubWriteAndFiresDone` (were
+  `testStartRollbackSwallowsUnsubscribeFailureOnClosedConnection`, `testDrainSwallowsUnsubscribeWriteFailure` and
+  `testStopSwallowsUnsubscribeWriteFailureAndStillFiresDone`), with their docblocks and `TESTS.md` entries (#355).
+
 ### Documentation
 
 - `[docs]` The README paragraph on KeyValue revision conflicts, new in 2.44.0, said that on a replicated bucket the
