@@ -1641,10 +1641,12 @@ When that subscribe throws (a subject the client refuses, a closed connection), 
 endpoint is not added: `$SRV.INFO` and `$SRV.STATS` list only endpoints that were added, and the same subject can be
 added again. An endpoint added while `start()` is subscribing is subscribed by that `start()`. During and after
 `stop()` or `drain()`, `addEndpoint()` only stores the endpoint, and the next `start()` subscribes it with the others;
-nothing it adds stays subscribed while the service is stopped. A handler that `addEndpoint()` does not support
-(neither a callable nor a `ServiceEndpointHandlerInterface`) makes it throw before anything is stored.
+nothing it adds stays subscribed while the service is stopped. A `start()` called before a `stop()` or `drain()` has
+ended returns at once and subscribes nothing: await the stop, then start again. A handler that `addEndpoint()` does
+not support (neither a callable, a `ServiceEndpointHandlerInterface`, nor the name of a class that can be built
+without arguments and implements it) makes it throw before anything is stored.
 
-_Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testAddEndpointOnAStartedServiceSubscribesItBeforeReturning`, `testAddEndpointWhoseLateSubscribeIsRefusedThrowsAndLeavesNothingBehind`, `testAddEndpointOnAStartedServiceWhoseClientIsClosedThrowsAndLeavesNothingBehind`, `testStopReleasesALateEndpointAndTheNextStartSubscribesItOnce`, `testAddEndpointOnAStartedServiceSubscribesWithTheStoredQueueGroup`, `testEndpointAddedWhileStartIsSubscribingIsSubscribedByThatStart`, `testLateSubscribeThatAStopOvertakesIsReleased`, `testEndpointAddedWhileAStopReleasesTheSubscriptionsIsOnlyStored`, `testAddEndpointWithAnUnsupportedHandlerStoresNothing`, `testEndpointOnASubjectOfDigitsOnlyIsSubscribedAndAnswers`); [NatsClientIntegrationTest::testServiceServesEndpointsAddedAfterStart](tests/Integration/NatsClientIntegrationTest.php)._
+_Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testAddEndpointOnAStartedServiceSubscribesItBeforeReturning`, `testAddEndpointWhoseLateSubscribeIsRefusedThrowsAndLeavesNothingBehind`, `testAddEndpointOnAStartedServiceWhoseClientIsClosedThrowsAndLeavesNothingBehind`, `testStopReleasesALateEndpointAndTheNextStartSubscribesItOnce`, `testAddEndpointOnAStartedServiceSubscribesWithTheStoredQueueGroup`, `testEndpointAddedWhileStartIsSubscribingIsSubscribedByThatStart`, `testLateSubscribeThatAStopOvertakesIsReleased`, `testEndpointAddedWhileAStopReleasesTheSubscriptionsIsOnlyStored`, `testAddEndpointWithAnUnsupportedHandlerStoresNothing`, `testEndpointOnASubjectOfDigitsOnlyIsSubscribedAndAnswers`, `testStartDuringAStopLeavesNothingSubscribedAfterTheNextStop`, `testStartDuringAStopWhoseLastUnsubIsHeldLeavesNothingSubscribedAfterTheNextStop`, `testLateSubscribeOvertakenByADrainAndAStopIsReleased`); [NatsClientIntegrationTest::testServiceServesEndpointsAddedAfterStart](tests/Integration/NatsClientIntegrationTest.php)._
 
 ### Services: SCHEMA Discovery
 
