@@ -806,6 +806,76 @@ final class NatsClientIntegrationTest extends TestCase
     }
 
     /**
+     * Verifies endpoints added to a started service are served: one added after start(), and one added from inside
+     * another endpoint's handler while run() serves (#348). Both used to be listed by $SRV.INFO and answered with
+     * "No responders" until the service was stopped and started again.
+     */
+    public function testServiceServesEndpointsAddedAfterStart(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = bin2hex(random_bytes(3));
+        $subjectEarly = 'svc.' . $suffix . '.early';
+        $subjectLate = 'svc.' . $suffix . '.late';
+        $subjectFromHandler = 'svc.' . $suffix . '.from-handler';
+
+        $serviceClient = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $requester = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+
+        $serviceClient->connect()->await();
+        $requester->connect()->await();
+
+        $service = $serviceClient->service('late-' . $suffix, '1.0.0', 'Endpoints added after start');
+        $service->addEndpoint('early', $subjectEarly, static function (NatsMessage $message) use ($service, $subjectFromHandler): string {
+            if ($message->payload === 'add') {
+                $service->addEndpoint('from-handler', $subjectFromHandler, static fn(NatsMessage $message): string => 'from-handler:' . $message->payload);
+            }
+
+            return 'early:' . $message->payload;
+        });
+        $service->start()->await();
+        $service->addEndpoint('late', $subjectLate, static fn(NatsMessage $message): string => 'late:' . $message->payload);
+
+        $serving = new DeferredCancellation();
+        $runner = $service->run(cancellation: $serving->getCancellation());
+
+        $request = static function (string $subject, string $payload) use ($requester): NatsMessage {
+            // Retry on "No responders": the server may not have processed the SUB yet when the request arrives.
+            for ($attempt = 0; ; $attempt++) {
+                try {
+                    return $requester->request($subject, $payload, 2_000)->await();
+                } catch (NatsException $e) {
+                    if ($attempt === 9 || !str_contains($e->getMessage(), 'No responders')) {
+                        throw $e;
+                    }
+
+                    delay(0.1);
+                }
+            }
+        };
+
+        try {
+            $lateReply = $request($subjectLate, 'hello');
+            $addReply = $request($subjectEarly, 'add');
+            $fromHandlerReply = $request($subjectFromHandler, 'hello');
+        } finally {
+            $serving->cancel();
+            $runner->await();
+        }
+
+        self::assertSame('late:hello', $lateReply->payload);
+        self::assertSame('early:add', $addReply->payload);
+        self::assertSame('from-handler:hello', $fromHandlerReply->payload);
+        self::assertSame(
+            [$subjectEarly, $subjectLate, $subjectFromHandler],
+            array_column($service->statsSnapshot()['endpoints'], 'subject'),
+        );
+
+        $requester->disconnect()->await();
+        $serviceClient->disconnect()->await();
+    }
+
+    /**
      * Verifies service handles multiple concurrent requests from different clients.
      */
     public function testServiceConcurrentRequests(): void
