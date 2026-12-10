@@ -37,6 +37,9 @@ final class Service
      */
     private int $runGeneration = 0;
 
+    /** stop() and drain() calls that have not ended yet: a start() meanwhile returns at once, as it did before #348. */
+    private int $stopsRunning = 0;
+
     /** @var array<string, ServiceEndpoint> */
     private array $endpoints = [];
 
@@ -234,12 +237,15 @@ final class Service
     /**
      * Starts discovery and endpoint subscriptions.
      *
+     * A start() called while a {@see stop()} or {@see drain()} has not ended returns at once and subscribes nothing:
+     * await that stop first to start the service again.
+     *
      * @return Future<void>
      */
     public function start(): Future
     {
         return async(function (): void {
-            if ($this->started) {
+            if ($this->started || $this->stopsRunning > 0) {
                 return;
             }
 
@@ -489,6 +495,7 @@ final class Service
             // written sees the new generation and releases its own sid.
             $this->started = false;
             $this->runGeneration++;
+            $this->stopsRunning++;
 
             try {
                 foreach ($this->subscriptionSids as $sid) {
@@ -504,6 +511,7 @@ final class Service
                 // Always clear state so a subsequent start() can re-subscribe cleanly.
                 $this->subscriptionSids = [];
                 $this->started = false;
+                $this->stopsRunning--;
                 $this->markDone();
             }
         });
@@ -545,6 +553,7 @@ final class Service
             $wasStarted = $this->started;
             $this->started = false;
             $this->runGeneration++;
+            $this->stopsRunning++;
 
             try {
                 foreach ($this->subscriptionSids as $sid) {
@@ -569,6 +578,7 @@ final class Service
             } finally {
                 $this->subscriptionSids = [];
                 $this->started = false;
+                $this->stopsRunning--;
                 $this->markDone();
             }
         });

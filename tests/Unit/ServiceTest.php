@@ -20,6 +20,7 @@ use IDCT\NATS\Services\BasicJsonSchemaValidator;
 use IDCT\NATS\Services\Service;
 use IDCT\NATS\Services\ServiceEndpoint;
 use IDCT\NATS\Services\ServiceEndpointHandlerInterface;
+use IDCT\NATS\Tests\Support\CompletionHoldingTransport;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
@@ -1181,6 +1182,52 @@ final class ServiceTest extends TestCase
         $writes = implode('', $transport->writes);
         self::assertStringContainsString("SUB 123 q 13\r\n", $writes);
         self::assertStringContainsString("PUB _INBOX.req 12\r\ndigits:hello\r\n", $writes);
+    }
+
+    /**
+     * A start() called while stop() or drain() is still releasing the subscriptions returns at once, so nothing is
+     * left subscribed once the next stop() is done (#348 review). With $started cleared before the stop's first
+     * await, such a start() subscribed everything, the stop's finally then forgot those sids, and no later stop()
+     * released them.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testStartDuringAStopLeavesNothingSubscribedAfterTheNextStop(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $stopping = $stop($service);
+        $service->start()->await();
+        $stopping->await();
+        $service->stop()->await();
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
+     * The same with a stop() whose last UNSUB (svc.early's sid 13) completes only after the start() called meanwhile
+     * has ended: nothing is left subscribed once the next stop() is done (#348 review).
+     */
+    public function testStartDuringAStopWhoseLastUnsubIsHeldLeavesNothingSubscribedAfterTheNextStop(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $holding = new CompletionHoldingTransport($transport);
+        $client = $this->own(new NatsClient(new NatsOptions(), $holding));
+        $client->connect()->await();
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+        $service->start()->await();
+        $holding->holdCompletionOfNextWriteContaining("UNSUB 13\r\n", 0.3);
+
+        $stopping = $service->stop();
+        $service->start()->await();
+        $stopping->await();
+        $service->stop()->await();
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
     }
 
     /**
