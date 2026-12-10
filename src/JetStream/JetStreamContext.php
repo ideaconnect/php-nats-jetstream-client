@@ -2420,7 +2420,11 @@ final class JetStreamContext
      * is in the expected state (the server rejects a mismatch with a `JetStreamException`):
      * `$expectedStream` (Nats-Expected-Stream), `$expectedLastSequence` (Nats-Expected-Last-Sequence),
      * `$expectedLastSubjectSequence` (Nats-Expected-Last-Subject-Sequence - `0` asserts "no prior
-     * message on this subject"), and `$expectedLastMsgId` (Nats-Expected-Last-Msg-Id).
+     * message on this subject"), and `$expectedLastMsgId` (Nats-Expected-Last-Msg-Id). With
+     * `$expectedLastSubjectSequence` on a replicated stream, a conflict comes as err_code 10071
+     * ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE}) or, while another write to the subject is still being
+     * proposed (NATS 2.11+), 10164 ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT}); either is
+     * passed on unchanged.
      *
      * @param array<string,string> $headers Additional message headers.
      * @param string|null          $msgId   Optional de-duplication id (`Nats-Msg-Id`).

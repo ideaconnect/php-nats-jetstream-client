@@ -13,6 +13,7 @@ use IDCT\NATS\JetStream\KeyValue\KeyWatchOptions;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ServerWithoutBatchedDirectGet;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 
@@ -480,6 +481,278 @@ final class KeyValueBucketTest extends TestCase
             self::assertSame(400, $e->getCode());
             self::assertSame(10071, $e->getErrCode());
         }
+    }
+
+    /**
+     * A replicated bucket refuses a lost exclusive create with err_code 10164 (nats-server 2.11+): createKey() takes it
+     * as the conflict it is, re-reads the key, finds a live value and throws its "Key already exists" error with
+     * 400 / 10071 (#347).
+     */
+    public function testCreateKeyTakesErrCode10164AsAConflictAndThrowsKeyExists(): void
+    {
+        $transport = $this->kvTransport([
+            self::apiReply(self::CONFLICT_10164),
+            $this->kvDirectReply('$KV.cfg.theme', 'green', 4, 2),
+        ]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->keyValue('cfg')->createKey('theme', 'blue')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Key already exists: theme', $e->getMessage());
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10071, $e->getErrCode());
+        }
+    }
+
+    /**
+     * A 10164 on the first attempt and a delete tombstone at revision 5: createKey() recreates the key against the
+     * tombstone's revision and returns that write's ack (#347).
+     */
+    public function testCreateKeyRecreatesOverATombstoneAfterErrCode10164(): void
+    {
+        $ack = '{"stream":"KV_cfg","seq":6,"duplicate":false}';
+        $transport = $this->kvTransport([
+            self::apiReply(self::CONFLICT_10164),
+            $this->kvDirectReply('$KV.cfg.theme', '', 5, 2, 'DEL'),
+            self::apiReply($ack),
+        ]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $result = $client->jetStream()->keyValue('cfg')->createKey('theme', 'newval')->await();
+
+        self::assertSame(6, $result->seq);
+        // writes[3] is the first attempt, [4] the Direct Get, [5] the second attempt.
+        self::assertStringStartsWith('HPUB $KV.cfg.theme _INBOX.', $transport->writes[5]);
+        self::assertStringContainsString('Nats-Expected-Last-Subject-Sequence:5', $transport->writes[5]);
+    }
+
+    /**
+     * Another writer gets in between the re-read that found a tombstone and the second attempt, and the replicated
+     * bucket refuses that attempt with 10164: createKey() throws "Key already exists", 400 / 10071, with the server's
+     * 10164 in the previous chain - not the server's error itself (#347).
+     */
+    public function testCreateKeyThrowsKeyExistsWhenItsSecondAttemptGetsErrCode10164(): void
+    {
+        $transport = $this->kvTransport([
+            self::apiReply('{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}}'),
+            $this->kvDirectReply('$KV.cfg.theme', '', 5, 2, 'DEL'),
+            self::apiReply(self::CONFLICT_10164),
+        ]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->keyValue('cfg')->createKey('theme', 'newval')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Key already exists: theme', $e->getMessage());
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10071, $e->getErrCode());
+            self::assertContains(10164, self::errCodesOfPreviousChain($e));
+        }
+        self::assertStringContainsString('Nats-Expected-Last-Subject-Sequence:5', $transport->writes[5]);
+    }
+
+    /**
+     * A 10164 on the first attempt, nothing found by the re-read, and a plain 10071 on the second attempt: createKey()
+     * throws "Key already exists" with the server's 10071 as the previous (#347). It used to pass the server's error
+     * on.
+     */
+    public function testCreateKeyThrowsKeyExistsWhenItsSecondAttemptGetsErrCode10071(): void
+    {
+        $transport = $this->kvTransport([
+            self::apiReply(self::CONFLICT_10164),
+            $this->kvDirectStatus(2, 404, 'Message Not Found'),
+            self::apiReply('{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 6"}}'),
+        ]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->keyValue('cfg')->createKey('theme', 'newval')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Key already exists: theme', $e->getMessage());
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10071, $e->getErrCode());
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(JetStreamException::class, $previous);
+            self::assertSame(10071, $previous->getErrCode());
+            self::assertSame('wrong last sequence: 6', $previous->getMessage());
+        }
+        self::assertStringContainsString('Nats-Expected-Last-Subject-Sequence:0', $transport->writes[5]);
+    }
+
+    /**
+     * Guard: an error other than a revision conflict on createKey()'s second attempt is passed on as it came, even
+     * when its description says "wrong last sequence" - the err_code decides (#347).
+     */
+    public function testCreateKeyPassesOnAnotherErrorOfItsSecondAttempt(): void
+    {
+        $transport = $this->kvTransport([
+            self::apiReply('{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}}'),
+            $this->kvDirectReply('$KV.cfg.theme', '', 5, 2, 'DEL'),
+            self::apiReply(self::OTHER_ERROR_10052),
+        ]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->keyValue('cfg')->createKey('theme', 'newval')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('wrong last sequence wording, different error', $e->getMessage());
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10052, $e->getErrCode());
+            self::assertNull($e->getPrevious());
+        }
+    }
+
+    /**
+     * update(), delete() and purge() with an expected revision on a replicated bucket: the server's 10164 is thrown
+     * again with the same message and code and err_code 10071, the server's error as the previous, so that a revision
+     * conflict has one err_code on every bucket (#347).
+     *
+     * @param 'update'|'delete'|'purge' $operation
+     */
+    #[DataProvider('writesWithAnExpectedRevision')]
+    public function testARevisionConflictWithErrCode10164IsThrownAs10071WithTheServersErrorAsPrevious(string $operation): void
+    {
+        $e = $this->failureOfAWriteWithAnExpectedRevision($operation, self::CONFLICT_10164);
+
+        self::assertSame('wrong last sequence', $e->getMessage());
+        self::assertSame(400, $e->getCode());
+        self::assertSame(10071, $e->getErrCode());
+        $previous = $e->getPrevious();
+        self::assertInstanceOf(JetStreamException::class, $previous);
+        self::assertSame(10164, $previous->getErrCode());
+        self::assertSame(400, $previous->getCode());
+        self::assertSame('wrong last sequence', $previous->getMessage());
+    }
+
+    /**
+     * Guard: a plain 10071 conflict of update(), delete() and purge() with an expected revision is passed on
+     * unchanged, with no previous (#347).
+     *
+     * @param 'update'|'delete'|'purge' $operation
+     */
+    #[DataProvider('writesWithAnExpectedRevision')]
+    public function testARevisionConflictWithErrCode10071IsPassedOnUnchanged(string $operation): void
+    {
+        $e = $this->failureOfAWriteWithAnExpectedRevision(
+            $operation,
+            '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}}',
+        );
+
+        self::assertSame('wrong last sequence: 5', $e->getMessage());
+        self::assertSame(400, $e->getCode());
+        self::assertSame(10071, $e->getErrCode());
+        self::assertNull($e->getPrevious());
+    }
+
+    /**
+     * Guard: another error of update(), delete() and purge() with an expected revision keeps its err_code, even when
+     * its description says "wrong last sequence" (#347).
+     *
+     * @param 'update'|'delete'|'purge' $operation
+     */
+    #[DataProvider('writesWithAnExpectedRevision')]
+    public function testAnotherErrorOfAWriteWithAnExpectedRevisionIsPassedOnUnchanged(string $operation): void
+    {
+        $e = $this->failureOfAWriteWithAnExpectedRevision($operation, self::OTHER_ERROR_10052);
+
+        self::assertSame('wrong last sequence wording, different error', $e->getMessage());
+        self::assertSame(400, $e->getCode());
+        self::assertSame(10052, $e->getErrCode());
+        self::assertNull($e->getPrevious());
+    }
+
+    /**
+     * @return iterable<string, array{'update'|'delete'|'purge'}>
+     */
+    public static function writesWithAnExpectedRevision(): iterable
+    {
+        yield 'update()' => ['update'];
+        yield 'delete() with an expected revision' => ['delete'];
+        yield 'purge() with an expected revision' => ['purge'];
+    }
+
+    /** A replicated stream's refusal of a write whose subject has another write in flight (nats-server 2.11+). */
+    private const CONFLICT_10164 = '{"error":{"code":400,"err_code":10164,"description":"wrong last sequence"}}';
+
+    /** Another API error whose description misleadingly says "wrong last sequence". */
+    private const OTHER_ERROR_10052 = '{"error":{"code":400,"err_code":10052,"description":"wrong last sequence wording, different error"}}';
+
+    /**
+     * Writes 'theme' with expected revision 4 through $operation against a server that answers $reply, checks the
+     * header went out, and returns what the write threw.
+     *
+     * @param 'update'|'delete'|'purge' $operation
+     */
+    private function failureOfAWriteWithAnExpectedRevision(string $operation, string $reply): JetStreamException
+    {
+        $transport = $this->kvTransport([self::apiReply($reply)]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+        $kv = $client->jetStream()->keyValue('cfg');
+
+        $write = match ($operation) {
+            'update' => $kv->update('theme', 'green', 4),
+            'delete' => $kv->delete('theme', null, 4),
+            'purge' => $kv->purge('theme', null, 4),
+        };
+
+        try {
+            $write->await();
+        } catch (JetStreamException $e) {
+            self::assertStringStartsWith('HPUB $KV.cfg.theme _INBOX.', $transport->writes[3]);
+            self::assertStringContainsString('Nats-Expected-Last-Subject-Sequence:4', $transport->writes[3]);
+
+            return $e;
+        }
+
+        self::fail('Expected a JetStreamException');
+    }
+
+    /**
+     * A connected-server transport whose requests are answered by $replyFrames in order ({@see muxServer()}).
+     *
+     * @param list<string> $replyFrames
+     */
+    private function kvTransport(array $replyFrames): FakeTransport
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, $replyFrames);
+
+        return $transport;
+    }
+
+    /** A MSG frame carrying a JSON API reply (its subject and sid are rewritten by {@see muxServer()}). */
+    private static function apiReply(string $json): string
+    {
+        return sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($json), $json);
+    }
+
+    /**
+     * The err_codes of the exceptions in $e's previous chain, outermost first (null for one without an err_code).
+     *
+     * @return list<int|null>
+     */
+    private static function errCodesOfPreviousChain(\Throwable $e): array
+    {
+        $codes = [];
+        for ($previous = $e->getPrevious(); $previous !== null; $previous = $previous->getPrevious()) {
+            $codes[] = $previous instanceof JetStreamException ? $previous->getErrCode() : null;
+        }
+
+        return $codes;
     }
 
     /**

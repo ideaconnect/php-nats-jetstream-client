@@ -18,7 +18,18 @@ final class ApiErrCode
     public const STREAM_NOT_FOUND = 10059;
 
     public const STREAM_NAME_IN_USE = 10058;
+
+    /** `400 wrong last sequence: N` (nats-server `JSStreamWrongLastSequenceErrF`). */
     public const STREAM_WRONG_LAST_SEQUENCE = 10071;
+
+    /**
+     * `400 wrong last sequence` (nats-server `JSStreamWrongLastSequenceConstantErr`, NATS 2.11+): a write with
+     * `Nats-Expected-Last-Subject-Sequence` that reaches a replicated stream while another write to the same subject is
+     * still being proposed (https://github.com/nats-io/nats-server/blob/v2.15.3/server/errors.json#L1622-L1631). nats.go
+     * `JSErrCodeStreamWrongLastSequenceConstant`. A KeyValue bucket reports it as {@see STREAM_WRONG_LAST_SEQUENCE},
+     * with the server's error as the previous exception; `JetStreamContext::publish()` passes it on unchanged.
+     */
+    public const STREAM_WRONG_LAST_SEQUENCE_CONSTANT = 10164;
 
     /**
      * `409 duplicate message id is in process` (nats-server `JSStreamDuplicateMessageConflict`, NATS 2.11+): a publish
