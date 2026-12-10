@@ -574,7 +574,9 @@ final class Service
      *
      * Called while a {@see start()} is subscribing, it first waits for that start()'s `SUB` writes, then releases
      * everything: once both have ended, the service is stopped and nothing of it is subscribed (#355). A failure of
-     * that start() is thrown to the start()'s caller, not by stop().
+     * that start() is thrown to the start()'s caller, not by stop(). While a reconnect is in flight, those `SUB` writes
+     * first wait for it, within the request timeout ({@see \IDCT\NATS\Connection\NatsOptions::$waitForReconnect}), and
+     * stop() waits as long.
      *
      * @return Future<void>
      */
@@ -649,7 +651,8 @@ final class Service
      * through the error listener, and the flush reads on to its PONG.
      *
      * Called while a {@see start()} is subscribing, it first waits for that start()'s `SUB` writes, then releases and
-     * flushes everything, as {@see stop()} does (#355).
+     * flushes everything, as {@see stop()} does (#355). Like stop(), it waits as long as those writes wait for a
+     * reconnect in flight.
      *
      * @return Future<void>
      */
