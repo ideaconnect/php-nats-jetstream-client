@@ -20,6 +20,7 @@ use IDCT\NATS\Services\BasicJsonSchemaValidator;
 use IDCT\NATS\Services\Service;
 use IDCT\NATS\Services\ServiceEndpoint;
 use IDCT\NATS\Services\ServiceEndpointHandlerInterface;
+use IDCT\NATS\Services\ServiceGroup;
 use IDCT\NATS\Tests\Support\CompletionHoldingTransport;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
@@ -1009,6 +1010,40 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * An endpoint added after start() is subscribed at once with the queue group it resolves to: the service's, a
+     * group's, the one a nested group inherits from its group, and none under a group created with `null` (#350).
+     */
+    public function testAddEndpointOnAStartedServiceSubscribesWithTheResolvedQueueGroup(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: 'svcq')
+            ->addEndpoint('early', 'svc.early', $handler);
+        $group = $service->addGroup('grp', 'grpq');
+        $nested = $group->addGroup('nested');
+        $none = $service->addGroup('none', null);
+        $service->start()->await();
+
+        // Discovery takes the sids 1-12, svc.early 13; each late endpoint's SUB is written before addEndpoint() returns.
+        $service->addEndpoint('late', 'svc.late', $handler);
+        self::assertStringContainsString("SUB svc.late svcq 14\r\n", implode('', $transport->writes));
+        $group->addEndpoint('late-grouped', 'late', $handler);
+        self::assertStringContainsString("SUB grp.late grpq 15\r\n", implode('', $transport->writes));
+        $nested->addEndpoint('late-nested', 'late', $handler);
+        self::assertStringContainsString("SUB grp.nested.late grpq 16\r\n", implode('', $transport->writes));
+        $none->addEndpoint('late-none', 'late', $handler);
+        self::assertStringContainsString("SUB none.late 17\r\n", implode('', $transport->writes));
+
+        self::assertSame(
+            ['svc.early' => 'svcq', 'svc.late' => 'svcq', 'grp.late' => 'grpq', 'grp.nested.late' => 'grpq', 'none.late' => null],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
      * An endpoint added while start() is subscribing the endpoints stored before it is subscribed by that start(),
      * once, and released by stop() (#348). start() used to go over a copy of the endpoints taken before its first SUB,
      * while addEndpoint() only stored it, so it was never subscribed.
@@ -1161,6 +1196,73 @@ final class ServiceTest extends TestCase
         self::assertStringContainsString('Unsupported service endpoint handler', $thrown->getMessage());
         self::assertSame(['svc.early'], array_column($service->statsSnapshot()['endpoints'], 'subject'));
         self::assertStringNotContainsString('SUB svc.bad', implode('', $transport->writes));
+    }
+
+    /**
+     * The four calls that take a queue group on an existing service, each given one with whitespace.
+     *
+     * @return array<string, \Closure(Service): mixed>
+     */
+    private static function callsGivingAQueueGroupWithWhitespace(): array
+    {
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        return [
+            'Service::addEndpoint()' => static fn(Service $service): Service => $service->addEndpoint('bad', 'svc.bad', $handler, 'bad q'),
+            'ServiceGroup::addEndpoint()' => static fn(Service $service): ServiceGroup => $service->addGroup('grp')->addEndpoint('bad', 'bad', $handler, "bad\tq"),
+            'Service::addGroup()' => static fn(Service $service): ServiceGroup => $service->addGroup('grp', "bad\nq"),
+            'ServiceGroup::addGroup()' => static fn(Service $service): ServiceGroup => $service->addGroup('grp')->addGroup('nested', "bad\rq"),
+        ];
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(Service): mixed, bool}>
+     */
+    public static function queueGroupsWithWhitespaceBeforeAndAfterStart(): iterable
+    {
+        foreach (self::callsGivingAQueueGroupWithWhitespace() as $call => $giveIt) {
+            foreach (self::beforeAndAfterStart() as $when => [$startFirst]) {
+                yield "{$call} {$when}" => [$giveIt, $startFirst];
+            }
+        }
+    }
+
+    /**
+     * A queue group with whitespace (not an ADR-6 `queue-name`) makes the call that gives it throw an
+     * \InvalidArgumentException, before and after start(), before anything is stored: STATS lists only the earlier
+     * endpoint, and no SUB is written for it, also by a start() after the call (#350). It used to fail at the SUB with a
+     * ProtocolException: at start(), or, since 2.44.2, at addEndpoint() on a started service.
+     *
+     * @param \Closure(Service): mixed $giveIt
+     */
+    #[DataProvider('queueGroupsWithWhitespaceBeforeAndAfterStart')]
+    public function testQueueGroupWithWhitespaceThrowsAtTheCallAndStoresNothing(\Closure $giveIt, bool $startFirst): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+        if ($startFirst) {
+            $service->start()->await();
+        }
+
+        $thrown = null;
+        try {
+            $giveIt($service);
+        } catch (\Throwable $e) {
+            $thrown = $e;
+        }
+
+        if (!$startFirst) {
+            $service->start()->await();
+        }
+
+        self::assertInstanceOf(\InvalidArgumentException::class, $thrown);
+        self::assertStringContainsString('queue group must not contain whitespace', $thrown->getMessage());
+        self::assertSame(['svc.early'], array_column($service->statsSnapshot()['endpoints'], 'subject'));
+        self::assertSame(['svc.early' => 'q'], self::endpointQueueGroupsOnTheWire($transport));
     }
 
     /**
@@ -2311,6 +2413,377 @@ final class ServiceTest extends TestCase
         $writes = implode('', $transport->writes);
         self::assertStringContainsString('SUB svc.echo 13' . "\r\n", $writes);
         self::assertStringNotContainsString('SUB svc.echo q', $writes);
+    }
+
+    /**
+     * Connects a client on a FakeTransport that answers the handshake (#350).
+     */
+    private function connectedClientOn(FakeTransport $transport): NatsClient
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        return $client;
+    }
+
+    /**
+     * The queue group of every endpoint SUB written so far, by subject: `null` for a plain SUB (#350). The discovery
+     * subscriptions ($SRV.*) are left out; a subject subscribed twice keeps its last SUB.
+     *
+     * @return array<string, ?string>
+     */
+    private static function endpointQueueGroupsOnTheWire(FakeTransport $transport): array
+    {
+        preg_match_all('/(?<!UN)SUB (\S+) (?:(\S+) )?\d+\r\n/', implode('', $transport->writes), $subscribes, PREG_SET_ORDER);
+
+        $queueGroups = [];
+        foreach ($subscribes as $subscribe) {
+            if (str_starts_with($subscribe[1], '$SRV.')) {
+                continue;
+            }
+
+            $queueGroup = $subscribe[2] ?? '';
+            $queueGroups[$subscribe[1]] = $queueGroup === '' ? null : $queueGroup;
+        }
+
+        return $queueGroups;
+    }
+
+    /**
+     * @return iterable<string, array{?string}>
+     */
+    public static function noQueueGroupValues(): iterable
+    {
+        yield 'null' => [null];
+        yield "''" => [''];
+    }
+
+    /**
+     * A queue group given to the service reaches every endpoint that sets none: the service's own, a group's and a
+     * nested group's (ADR-32, #350).
+     */
+    public function testServiceQueueGroupReachesEveryEndpointBelowIt(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: 'svcq');
+        $service->addEndpoint('root', 'svc.root', $handler);
+        $group = $service->addGroup('grp');
+        $group->addEndpoint('grouped', 'ep', $handler);
+        $group->addGroup('nested')->addEndpoint('nested', 'ep', $handler);
+        $service->start()->await();
+
+        self::assertSame(
+            ['svc.root' => 'svcq', 'grp.ep' => 'svcq', 'grp.nested.ep' => 'svcq'],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * A group's queue group overrides the service's for the endpoints below it. A nested group that sets none takes
+     * its group's, also two levels down; a nested group that sets one uses its own. The service's own endpoints keep
+     * the service's (ADR-32, #350).
+     */
+    public function testGroupQueueGroupOverridesTheServiceAndPassesToNestedGroups(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: 'svcq');
+        $service->addEndpoint('root', 'svc.root', $handler);
+        $group = $service->addGroup('grp', 'grpq');
+        $group->addEndpoint('grouped', 'ep', $handler);
+        $inheriting = $group->addGroup('inherits');
+        $inheriting->addEndpoint('inherits', 'ep', $handler);
+        $inheriting->addGroup('deeper')->addEndpoint('deeper', 'ep', $handler);
+        $group->addGroup('own', 'ownq')->addEndpoint('own', 'ep', $handler);
+        $service->start()->await();
+
+        self::assertSame(
+            [
+                'svc.root' => 'svcq',
+                'grp.ep' => 'grpq',
+                'grp.inherits.ep' => 'grpq',
+                'grp.inherits.deeper.ep' => 'grpq',
+                'grp.own.ep' => 'ownq',
+            ],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * An endpoint's own queue group overrides its group's and the service's: on the service, in a group that sets
+     * none, in a named group and in a nested group (ADR-32, #350).
+     */
+    public function testEndpointQueueGroupOverridesItsGroupAndTheService(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: 'svcq');
+        $service->addEndpoint('root', 'svc.root', $handler, 'epq1');
+        $service->addGroup('plain')->addEndpoint('plain', 'ep', $handler, 'epq2');
+        $group = $service->addGroup('grp', 'grpq');
+        $group->addEndpoint('grouped', 'ep', $handler, 'epq3');
+        $group->addGroup('nested')->addEndpoint('nested', 'ep', $handler, 'epq4');
+        $service->start()->await();
+
+        self::assertSame(
+            ['svc.root' => 'epq1', 'plain.ep' => 'epq2', 'grp.ep' => 'epq3', 'grp.nested.ep' => 'epq4'],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * No queue group on the service (`null` or `''`): the endpoints below it that set none get a plain SUB, on the
+     * service, in a group and in a nested group, while an endpoint or a group with a name of its own keeps it, also
+     * for a group nested in that group (ADR-32, #350).
+     */
+    #[DataProvider('noQueueGroupValues')]
+    public function testNoQueueGroupOnTheServicePassesDownToEndpointsThatSetNone(?string $none): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: $none);
+        $service->addEndpoint('root', 'svc.root', $handler);
+        $service->addEndpoint('named', 'svc.named', $handler, 'epq');
+        $group = $service->addGroup('grp');
+        $group->addEndpoint('grouped', 'ep', $handler);
+        $group->addGroup('nested')->addEndpoint('nested', 'ep', $handler);
+        $named = $service->addGroup('named', 'grpq');
+        $named->addEndpoint('named-grouped', 'ep', $handler);
+        $named->addGroup('nested')->addEndpoint('named-nested', 'ep', $handler);
+        $service->start()->await();
+
+        self::assertSame(
+            [
+                'svc.root' => null,
+                'svc.named' => 'epq',
+                'grp.ep' => null,
+                'grp.nested.ep' => null,
+                'named.ep' => 'grpq',
+                'named.nested.ep' => 'grpq',
+            ],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * No queue group on a group (`null` or `''`): its endpoints and a nested group's (two levels down too) that set
+     * none get a plain SUB, an endpoint with a name of its own keeps it, and the service's endpoints and another
+     * group's keep the service's (ADR-32, #350).
+     */
+    #[DataProvider('noQueueGroupValues')]
+    public function testNoQueueGroupOnAGroupPassesDownToItsEndpointsAndNestedGroups(?string $none): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: 'svcq');
+        $service->addEndpoint('root', 'svc.root', $handler);
+        $group = $service->addGroup('grp', $none);
+        $group->addEndpoint('grouped', 'ep', $handler);
+        $group->addEndpoint('named', 'named', $handler, 'epq');
+        $nested = $group->addGroup('nested');
+        $nested->addEndpoint('nested', 'ep', $handler);
+        $nested->addGroup('deeper')->addEndpoint('deeper', 'ep', $handler);
+        $service->addGroup('other')->addEndpoint('other', 'ep', $handler);
+        $service->start()->await();
+
+        self::assertSame(
+            [
+                'svc.root' => 'svcq',
+                'grp.ep' => null,
+                'grp.named' => 'epq',
+                'grp.nested.ep' => null,
+                'grp.nested.deeper.ep' => null,
+                'other.ep' => 'svcq',
+            ],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * `null` or `''` on an endpoint means no queue group under a named service and under a named group, also in a
+     * nested group: it is a setting, never "not set" (#350).
+     */
+    #[DataProvider('noQueueGroupValues')]
+    public function testNoQueueGroupOnAnEndpointOverridesANamedServiceAndGroup(?string $none): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: 'svcq');
+        $service->addEndpoint('root', 'svc.root', $handler, $none);
+        $group = $service->addGroup('grp', 'grpq');
+        $group->addEndpoint('grouped', 'ep', $handler, $none);
+        $group->addGroup('nested')->addEndpoint('nested', 'ep', $handler, $none);
+        $service->start()->await();
+
+        self::assertSame(
+            ['svc.root' => null, 'grp.ep' => null, 'grp.nested.ep' => null],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * An explicit `'q'` is a queue group like any other, not "not set": on an endpoint of a named service, on an
+     * endpoint in a named group, and on a group under a named service, it gives `q` (#350).
+     */
+    public function testExplicitDefaultQueueGroupIsNotTakenForNotSet(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: 'svcq');
+        $service->addEndpoint('root', 'svc.root', $handler, Service::DEFAULT_QUEUE_GROUP);
+        $service->addGroup('grp', 'grpq')->addEndpoint('grouped', 'ep', $handler, 'q');
+        $qGroup = $service->addGroup('qgrp', 'q');
+        $qGroup->addEndpoint('q-grouped', 'ep', $handler);
+        $qGroup->addGroup('nested')->addEndpoint('q-nested', 'ep', $handler);
+        $service->start()->await();
+
+        self::assertSame(
+            ['svc.root' => 'q', 'grp.ep' => 'q', 'qgrp.ep' => 'q', 'qgrp.nested.ep' => 'q'],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * With no queue group set anywhere every endpoint still gets `q`: on the service, in a group and in a nested
+     * group (#350).
+     */
+    public function testNothingSetAnywhereGivesTheDefaultQueueGroup(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0');
+        $service->addEndpoint('root', 'svc.root', $handler);
+        $group = $service->addGroup('grp');
+        $group->addEndpoint('grouped', 'ep', $handler);
+        $group->addGroup('nested')->addEndpoint('nested', 'ep', $handler);
+        $service->start()->await();
+
+        self::assertSame(
+            ['svc.root' => 'q', 'grp.ep' => 'q', 'grp.nested.ep' => 'q'],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+    }
+
+    /**
+     * {@see Service::INHERIT_QUEUE_GROUP} given to the service means the default `q`: the service has no parent to
+     * take one from (#350).
+     */
+    public function testInheritQueueGroupOnTheServiceGivesTheDefaultQueueGroup(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('svc', '1.0.0', queueGroup: Service::INHERIT_QUEUE_GROUP);
+        $service->addEndpoint('root', 'svc.root', $handler);
+        $service->addGroup('grp')->addEndpoint('grouped', 'ep', $handler);
+        $service->start()->await();
+
+        self::assertSame(['svc.root' => 'q', 'grp.ep' => 'q'], self::endpointQueueGroupsOnTheWire($transport));
+        self::assertSame(['q', 'q'], array_column($service->statsSnapshot()['endpoints'], 'queue_group'));
+    }
+
+    /**
+     * The "not set" constant contains whitespace, so no queue name can be mistaken for it (ADR-6 `queue-name`): a NUL
+     * byte, for one, is a valid queue name (#350).
+     */
+    public function testInheritQueueGroupCanNeverBeAQueueName(): void
+    {
+        self::assertMatchesRegularExpression('/\s/', Service::INHERIT_QUEUE_GROUP);
+        self::assertNotSame(Service::DEFAULT_QUEUE_GROUP, Service::INHERIT_QUEUE_GROUP);
+    }
+
+    /**
+     * A queue group with whitespace given to the service throws \InvalidArgumentException at `service()` (and at
+     * `new Service()`), where it used to fail at start()'s SUB with a ProtocolException (#350).
+     */
+    public function testServiceWithAQueueGroupThatHasWhitespaceThrowsAtTheCall(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->connectedClientOn($transport);
+
+        foreach (['svc q', "svc\tq", "svc\nq", ' '] as $queueGroup) {
+            try {
+                $client->service('svc', '1.0.0', queueGroup: $queueGroup);
+                self::fail('service() accepted the queue group ' . json_encode($queueGroup));
+            } catch (\InvalidArgumentException $e) {
+                self::assertStringContainsString('queue group must not contain whitespace', $e->getMessage());
+            }
+        }
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('queue group must not contain whitespace');
+        new Service($client, 'svc', '1.0.0', queueGroup: "svc\rq");
+    }
+
+    /**
+     * INFO and STATS report the queue group each endpoint resolved to: the name, or `""` where it resolved to none;
+     * statsSnapshot() the same names and `null` for none (ADR-32, #349, #350). The service is created with no queue
+     * group, a group with `grpq` has a nested group, and a group created with `''` holds an endpoint with its own
+     * `epq` and one that sets none.
+     */
+    public function testInfoAndStatsReportTheResolvedQueueGroups(): void
+    {
+        $transport = new FakeTransport([
+            ...$this->infoAndPong(),
+            // sid 5 = $SRV.INFO.<name>.
+            "MSG \$SRV.INFO.echo 5 _INBOX.info 0\r\n\r\n",
+        ]);
+        $client = $this->connectedClientOn($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service = $client->service('echo', '1.0.0', queueGroup: null);
+        $service->addEndpoint('root', 'svc.root', $handler);
+        $group = $service->addGroup('grp', 'grpq');
+        $group->addEndpoint('grouped', 'ep', $handler);
+        $group->addGroup('nested')->addEndpoint('nested', 'ep', $handler);
+        $none = $service->addGroup('none', '');
+        $none->addEndpoint('own', 'own', $handler, 'epq');
+        $none->addEndpoint('plain', 'plain', $handler);
+        $service->start()->await();
+        $client->processIncoming()->await();
+
+        self::assertSame(
+            ['svc.root' => null, 'grp.ep' => 'grpq', 'grp.nested.ep' => 'grpq', 'none.own' => 'epq', 'none.plain' => null],
+            self::endpointQueueGroupsOnTheWire($transport),
+        );
+
+        $info = $this->decodePublishedBody($transport->writes, '_INBOX.info');
+        self::assertIsArray($info['endpoints'] ?? null);
+        self::assertSame(
+            ['svc.root', 'grp.ep', 'grp.nested.ep', 'none.own', 'none.plain'],
+            array_column($info['endpoints'], 'subject'),
+        );
+        self::assertSame(['', 'grpq', 'grpq', 'epq', ''], array_column($info['endpoints'], 'queue_group'));
+
+        // sid 8 = $SRV.STATS.<name>.
+        $transport->pushReadChunk("MSG \$SRV.STATS.echo 8 _INBOX.stats 0\r\n\r\n");
+        $client->processIncoming()->await();
+        $stats = $this->decodePublishedBody($transport->writes, '_INBOX.stats');
+        self::assertIsArray($stats['endpoints'] ?? null);
+        self::assertSame(['', 'grpq', 'grpq', 'epq', ''], array_column($stats['endpoints'], 'queue_group'));
+
+        self::assertSame(
+            [null, 'grpq', 'grpq', 'epq', null],
+            array_column($service->statsSnapshot()['endpoints'], 'queue_group'),
+        );
     }
 
     public function testRunPassesCancellationIntoSocketRead(): void
