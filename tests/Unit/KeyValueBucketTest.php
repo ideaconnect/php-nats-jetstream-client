@@ -554,7 +554,7 @@ final class KeyValueBucketTest extends TestCase
             self::assertSame('Key already exists: theme', $e->getMessage());
             self::assertSame(400, $e->getCode());
             self::assertSame(10071, $e->getErrCode());
-            self::assertContains(10164, self::errCodesOfPreviousChain($e));
+            self::assertSame([10071, 10164], self::errCodesOfPreviousChain($e));
         }
         self::assertStringContainsString('Nats-Expected-Last-Subject-Sequence:5', $transport->writes[5]);
     }
