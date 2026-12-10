@@ -1766,6 +1766,42 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * On a service never started, a stop() or drain() called and not awaited, then start() awaited, then the stop:
+     * the start() returns without throwing and subscribes nothing, the service is not started, and the done handler
+     * has run once. A start() after the stop has ended starts the service with svc.early subscribed once (#355). The
+     * stop used to end before the start() ran, with nothing to release, and that start() then started the service.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testAStartCalledBeforeAStopOfAServiceNeverStartedHasEndedSubscribesNothing(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        // Answers a flush should one be written: neither stop here has anything to release, so neither writes a PING.
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        $doneCalls = 0;
+        $service->onDone(static function () use (&$doneCalls): void {
+            $doneCalls++;
+        });
+
+        $stopping = $stop($service);
+        $service->start()->await();
+        $stopping->await();
+
+        self::assertFalse(self::isStarted($service));
+        self::assertStringNotContainsString('SUB svc.early ', implode('', $transport->writes));
+        self::assertSame(1, $doneCalls);
+
+        $service->start()->await();
+        self::assertTrue(self::isStarted($service));
+        self::assertSame(['13'], self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
      * Verifies grouped hierarchy API prefixes endpoint subjects correctly.
      */
     public function testGroupedEndpointHierarchy(): void

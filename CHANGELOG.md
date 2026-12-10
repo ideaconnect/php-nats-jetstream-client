@@ -30,7 +30,10 @@ of the next release that names the release and the entry it corrects.
   `start()` is subscribing now waits for that start's `SUB` writes, then releases everything, so once both have ended
   the service is stopped and nothing of it is subscribed; it used to end first, with nothing to release yet, and the
   `start()` then left the service started. If that `start()` fails, its own caller gets the failure, not the stop. A
-  `start()` called while a stop is running still returns at once.
+  `start()` called before a stop has ended returns at once and subscribes nothing, now also when that stop has nothing
+  to release (a service that was not started): a `stop()` or `drain()` called and not awaited, then `start()`, used to
+  start the service, since the stop ended before the `start()` ran. The service now stays stopped, as `start()`'s
+  docblock and the README have said since #348: await the stop, then start again.
 
 ### Changed
 
