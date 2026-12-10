@@ -18,6 +18,37 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.44.0] - 2026-12-10
+
+### Added
+
+- `[feature]` `ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT` (10164, nats-server
+  `JSStreamWrongLastSequenceConstantErr`, `400 wrong last sequence`; nats.go
+  `JSErrCodeStreamWrongLastSequenceConstant`): the refusal a replicated stream sends from nats-server 2.11 on when a
+  write with `Nats-Expected-Last-Subject-Sequence` arrives while another write to the same subject is still being
+  proposed. `STREAM_WRONG_LAST_SEQUENCE` (10071) has a docblock now as well. `JetStreamContext::publish()` with
+  `expectedLastSubjectSequence` passes either code on unchanged, as its docblock and the README now say (#347).
+
+### Fixed
+
+- `[bugfix]` A revision conflict on a replicated KeyValue bucket (`num_replicas` above 1) has the same err_code as on
+  a single replica (#347). nats-server 2.11+ refuses a compare-and-set that races another write to the same key with
+  err_code 10164 instead of 10071, and the client knew only 10071: `createKey()` passed such a 10164 on instead of
+  re-reading the key, so a lost race came out as the server's `wrong last sequence` and not as
+  `Key already exists: KEY`, and a create over a delete tombstone that met a 10164 was not tried again; `update()`,
+  `delete()` and `purge()` with an expected revision passed it on, so a caller checking
+  `getErrCode() === ApiErrCode::STREAM_WRONG_LAST_SEQUENCE` missed part of the conflicts. Measured on a three-node
+  cluster with 20 concurrent writers per call: on 2.11.17, 2.12.15, 2.14.10 and 2.15.3 each of these calls had losers
+  that got 10164 (`createKey()` 18 to 39 of 57 over three rounds, the others 3 to 11 of 19); on 2.10.29, and on an
+  R1 bucket of every release, none did. A 10164 is now thrown again as a `JetStreamException` with the same message,
+  code 400 and err_code 10071, and the server's error as `getPrevious()`: `update()`, `delete()` and `purge()` throw
+  that, and `createKey()` re-reads the key as after a 10071. A 10071 and every other error pass as they came. A
+  caller that matched 10164 by its number reads it from `getPrevious()` now. `createKey()`'s second attempt, against
+  the tombstone's revision (or 0 when the re-read finds nothing), now turns a conflict into the same
+  `Key already exists: KEY` error (400 / 10071) with the server's error as the previous, where it used to pass the
+  server's `wrong last sequence: N` on, on every bucket. `createKey()` still makes one re-read and one second attempt,
+  as before. README: the KeyValue section's paragraph on revision conflicts.
+
 ## [2.43.0] - 2026-12-05
 
 ### Added

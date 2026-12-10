@@ -392,6 +392,11 @@ final class KeyValueBucket
     /**
      * Updates a key only when expected last revision matches.
      *
+     * A revision conflict throws a {@see JetStreamException} with code 400 and err_code 10071
+     * ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE}) on every bucket. On a replicated bucket the server may refuse it
+     * with err_code 10164 ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT}) instead: that error is in
+     * `getPrevious()`.
+     *
      * @return Future<PubAck>
      */
     public function update(string $key, string $value, int $expectedRevision): Future
@@ -416,7 +421,9 @@ final class KeyValueBucket
      *
      * @param int|string|null $tombstoneTtl Optional TTL for the delete marker.
      * @param int|null $expectedRevision Optional compare-and-delete: only delete when this is the key's
-     *                                   current revision (else the server rejects with a JetStreamException).
+     *                                   current revision (else the server rejects with a JetStreamException,
+     *                                   400 / err_code 10071 on every bucket; on a replicated bucket the
+     *                                   server's err_code 10164 is in `getPrevious()`).
      * @return Future<PubAck>
      */
     public function delete(string $key, int|string|null $tombstoneTtl = null, ?int $expectedRevision = null): Future
@@ -442,7 +449,9 @@ final class KeyValueBucket
      *
      * @param int|string|null $tombstoneTtl Optional TTL for the purge marker.
      * @param int|null $expectedRevision Optional compare-and-purge: only purge when this is the key's
-     *                                   current revision (else the server rejects with a JetStreamException).
+     *                                   current revision (else the server rejects with a JetStreamException,
+     *                                   400 / err_code 10071 on every bucket; on a replicated bucket the
+     *                                   server's err_code 10164 is in `getPrevious()`).
      * @return Future<PubAck>
      */
     public function purge(string $key, int|string|null $tombstoneTtl = null, ?int $expectedRevision = null): Future
@@ -732,6 +741,13 @@ final class KeyValueBucket
      * record is a delete/purge tombstone; otherwise a {@see JetStreamException} ("key exists") is
      * thrown. Named `createKey` to avoid colliding with the bucket-level {@see create()}.
      *
+     * The "key exists" error is `Key already exists: KEY`, code 400, err_code 10071
+     * ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE}) on every bucket, also when another writer
+     * wins the race against a tombstone between the re-read and the second attempt. On a replicated
+     * bucket the server may refuse a lost race with err_code 10164
+     * ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT}): it is taken as the same conflict, and
+     * when it refused the second attempt it is in the `getPrevious()` chain.
+     *
      * @param int|string|null $ttl Optional per-key TTL (`Nats-TTL`; requires `allow_msg_ttl`).
      * @return Future<PubAck>
      */
@@ -753,19 +769,21 @@ final class KeyValueBucket
             // delete/purge tombstone: recreate the key against that tombstone's revision.
             $entry = $this->get($key)->await();
             if ($entry !== null && $entry->operation !== 'DEL' && $entry->operation !== 'PURGE') {
-                // Shaped like the server's own rejection (code 400 / err_code 10071, nats.go
-                // ErrKeyExists) so getCode() keeps a single taxonomy (#154).
-                throw new JetStreamException(
-                    'Key already exists: ' . $key,
-                    400,
-                    null,
-                    ApiErrCode::STREAM_WRONG_LAST_SEQUENCE,
-                );
+                throw self::keyExistsException($key, null);
             }
 
             $revision = $entry !== null ? ($entry->revision ?? 0) : 0;
 
-            return $this->putExpectingSubjectSeq($key, $value, $revision, $ttl)->await();
+            try {
+                return $this->putExpectingSubjectSeq($key, $value, $revision, $ttl)->await();
+            } catch (JetStreamException $e) {
+                if (!$this->isWrongLastSequenceError($e)) {
+                    throw $e;
+                }
+
+                // Another writer got in between the re-read and this attempt (#347).
+                throw self::keyExistsException($key, $e);
+            }
         });
     }
 
@@ -1317,6 +1335,8 @@ final class KeyValueBucket
      * which an exclusive create uses to detect that the key already has a record. Falls back to
      * description wording only when the envelope carried no err_code (an old server) - the server's
      * getCode() is the HTTP-like 400, never 10071, and wording changes between versions (#154).
+     * A replicated bucket's err_code 10164 arrives here as 10071 already: {@see publishWithHeadersAck()}
+     * throws it again so (#347).
      */
     private function isWrongLastSequenceError(JetStreamException $e): bool
     {
@@ -1328,6 +1348,25 @@ final class KeyValueBucket
     }
 
     /**
+     * The "key exists" error of {@see createKey()}: shaped like the server's own rejection (code 400 /
+     * err_code 10071, nats.go ErrKeyExists) so getCode() keeps a single taxonomy (#154).
+     */
+    private static function keyExistsException(string $key, ?JetStreamException $previous): JetStreamException
+    {
+        return new JetStreamException(
+            'Key already exists: ' . $key,
+            400,
+            $previous,
+            ApiErrCode::STREAM_WRONG_LAST_SEQUENCE,
+        );
+    }
+
+    /**
+     * Publishes with headers and returns the ack. A write with `Nats-Expected-Last-Subject-Sequence` that loses
+     * a race on a replicated bucket can be refused with err_code 10164 instead of 10071 (nats-server 2.11+): that
+     * error is thrown again as 10071, with the same message and code and the server's error as the previous, so
+     * that a revision conflict has one err_code on every bucket (#347). Every other error passes as it came.
+     *
      * @param array<string,string> $headers
      * @return Future<PubAck>
      */
@@ -1340,7 +1379,20 @@ final class KeyValueBucket
 
             $data = $this->decodeReply($message->payload);
 
-            $this->throwIfApiError($data, 'JetStream publish error');
+            try {
+                $this->throwIfApiError($data, 'JetStream publish error');
+            } catch (JetStreamException $e) {
+                if ($e->getErrCode() !== ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT) {
+                    throw $e;
+                }
+
+                throw new JetStreamException(
+                    $e->getMessage(),
+                    $e->getCode(),
+                    $e,
+                    ApiErrCode::STREAM_WRONG_LAST_SEQUENCE,
+                );
+            }
 
             return PubAck::fromArray($data);
         });
