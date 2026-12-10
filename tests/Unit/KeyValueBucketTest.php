@@ -455,7 +455,7 @@ final class KeyValueBucketTest extends TestCase
 
     /**
      * Verifies the "Key already exists" collision exception keeps the server taxonomy: the HTTP-like
-     * 400 in getCode() and the API err_code 10071 in getErrCode() (#154).
+     * 400 in getCode() and the API err_code 10071 in getErrCode() (#154), with no previous exception (#352).
      */
     public function testCreateKeyExistsExceptionCarriesBothCodes(): void
     {
@@ -480,13 +480,14 @@ final class KeyValueBucketTest extends TestCase
             self::assertStringContainsString('Key already exists', $e->getMessage());
             self::assertSame(400, $e->getCode());
             self::assertSame(10071, $e->getErrCode());
+            self::assertNull($e->getPrevious());
         }
     }
 
     /**
      * A replicated bucket refuses a lost exclusive create with err_code 10164 (nats-server 2.11+): createKey() takes it
      * as the conflict it is, re-reads the key, finds a live value and throws its "Key already exists" error with
-     * 400 / 10071 (#347).
+     * 400 / 10071 and no previous exception (#347, #352).
      */
     public function testCreateKeyTakesErrCode10164AsAConflictAndThrowsKeyExists(): void
     {
@@ -504,6 +505,7 @@ final class KeyValueBucketTest extends TestCase
             self::assertSame('Key already exists: theme', $e->getMessage());
             self::assertSame(400, $e->getCode());
             self::assertSame(10071, $e->getErrCode());
+            self::assertNull($e->getPrevious());
         }
     }
 
