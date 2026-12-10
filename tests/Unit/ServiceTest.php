@@ -1231,6 +1231,35 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * One late subscribe overtaken by a drain() and a stop() together releases its own sid: nothing stays subscribed
+     * after both, nor after the next start() and stop() (#348 review). Two stops that each moved the run generation
+     * back and forth would leave it at the value the add read, and the sid would be kept past both stops.
+     */
+    public function testLateSubscribeOvertakenByADrainAndAStopIsReleased(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $adding = async(static function () use ($service): void {
+            $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+        });
+        $draining = $service->drain();
+        $stopping = $service->stop();
+        $draining->await();
+        $stopping->await();
+        $adding->await();
+        $leftAfterTheStops = self::sidsStillSubscribedFor($transport, 'svc.late');
+
+        $service->start()->await();
+        $service->stop()->await();
+        $leftAfterARestart = self::sidsStillSubscribedFor($transport, 'svc.late');
+
+        self::assertSame([], $leftAfterTheStops);
+        self::assertSame([], $leftAfterARestart);
+    }
+
+    /**
      * Verifies grouped hierarchy API prefixes endpoint subjects correctly.
      */
     public function testGroupedEndpointHierarchy(): void
