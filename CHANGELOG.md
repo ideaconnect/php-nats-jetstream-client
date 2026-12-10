@@ -18,6 +18,22 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `Service::addEndpoint()` (and `ServiceGroup::addEndpoint()`) on a started service subscribes the endpoint
+  before it returns, as ADR-32 (revision 6) and nats.go's `AddEndpoint()` do (#348). It used to only store it: `$SRV.INFO`
+  and `$SRV.STATS` listed the endpoint at once while nothing subscribed its subject, so requests to it got
+  "No responders" until the service was stopped and started again. When that subscribe throws (a subject the client
+  refuses, a closed connection), `addEndpoint()` now throws it and the endpoint is not added, where a dead endpoint
+  used to be listed. In the same lines: an endpoint added while `start()` is subscribing is subscribed by that
+  `start()` (it used to be left out); a late subscribe that `stop()` or `drain()` overtakes releases its own sid
+  (it used to stay subscribed while the service was stopped, and be subscribed twice by the next `start()`); an
+  unsupported handler makes `addEndpoint()` throw before anything is stored (the endpoint used to stay listed, its
+  subject taken, and `start()` subscribed it); and an endpoint on a subject of digits only, such as `123`, no longer
+  makes `start()` fail with a `TypeError`.
+
 ## [2.44.0] - 2026-12-10
 
 ### Added
