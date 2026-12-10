@@ -838,9 +838,13 @@ final class NatsClient
      * Creates a services-framework runtime bound to this client.
      *
      * @param array<string,string> $metadata
+     * @param ?string $queueGroup Queue group of the service's endpoints and groups that set none (ADR-32): `q` by
+     *        default, `null` or `''` for no queue group; see {@see Service::__construct()}.
+     *
+     * @throws \InvalidArgumentException When the name, the version or the queue group is invalid.
      */
-    public function service(string $name, string $version, ?string $description = null, array $metadata = []): Service
+    public function service(string $name, string $version, ?string $description = null, array $metadata = [], ?string $queueGroup = Service::DEFAULT_QUEUE_GROUP): Service
     {
-        return new Service($this, $name, $version, $description, $metadata);
+        return new Service($this, $name, $version, $description, $metadata, $queueGroup);
     }
 }

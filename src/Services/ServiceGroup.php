@@ -12,36 +12,65 @@ use IDCT\NATS\Core\NatsMessage;
 final class ServiceGroup
 {
     /**
+     * The group's queue group for its endpoints and nested groups that set none: {@see Service::INHERIT_QUEUE_GROUP}
+     * for the service's, `null` for no queue group.
+     */
+    private readonly ?string $queueGroup;
+
+    /**
      * Creates a grouped endpoint registrar using a fixed subject prefix.
      *
      * @param Service $service Service runtime that owns subscriptions.
      * @param string $prefix Subject token prefix (dot-joined) applied to added endpoints.
+     * @param ?string $queueGroup The group's queue group (ADR-32): {@see Service::INHERIT_QUEUE_GROUP} (the default) for
+     *        the service's, `null` or `''` for no queue group, any other string for that queue group.
+     *
+     * @throws \InvalidArgumentException When the queue group contains whitespace.
      */
     public function __construct(
         private readonly Service $service,
         private readonly string $prefix,
-    ) {}
+        ?string $queueGroup = Service::INHERIT_QUEUE_GROUP,
+    ) {
+        $this->queueGroup = Service::queueGroupSetting($queueGroup);
+    }
 
     /**
      * @param callable(NatsMessage):(string|array<string,mixed>|null)|ServiceEndpointHandlerInterface|class-string<ServiceEndpointHandlerInterface>|object $handler
+     * @param ?string $queueGroup The endpoint's queue group: {@see Service::INHERIT_QUEUE_GROUP} (the default) for the
+     *        group's, `null` or `''` for no queue group, any other string for that queue group.
      * @param array<string,mixed>|null $schema
      * @param array<string,string> $metadata Per-endpoint metadata, forwarded to the underlying endpoint (#40).
      * @param (callable(ServiceEndpoint):array<string,mixed>)|null $statsHandler Per-endpoint stats supplier, forwarded (#40/#50).
      */
-    public function addEndpoint(string $name, string $subject, callable|object|string $handler, ?string $queueGroup = Service::DEFAULT_QUEUE_GROUP, ?array $schema = null, array $metadata = [], ?callable $statsHandler = null): self
+    public function addEndpoint(string $name, string $subject, callable|object|string $handler, ?string $queueGroup = Service::INHERIT_QUEUE_GROUP, ?array $schema = null, array $metadata = [], ?callable $statsHandler = null): self
     {
         $fullSubject = $this->joinSubject($this->prefix, $subject);
-        $this->service->addEndpoint($name, $fullSubject, $handler, $queueGroup, $schema, $metadata, $statsHandler);
+        $this->service->addEndpoint($name, $fullSubject, $handler, $this->ownOrInherited($queueGroup), $schema, $metadata, $statsHandler);
 
         return $this;
     }
 
     /**
      * Creates nested endpoint group within current prefix.
+     *
+     * @param ?string $queueGroup The nested group's queue group: {@see Service::INHERIT_QUEUE_GROUP} (the default) for
+     *        this group's, `null` or `''` for no queue group, any other string for that queue group.
+     *
+     * @throws \InvalidArgumentException When the queue group contains whitespace.
      */
-    public function addGroup(string $name): self
+    public function addGroup(string $name, ?string $queueGroup = Service::INHERIT_QUEUE_GROUP): self
     {
-        return new self($this->service, $this->joinSubject($this->prefix, $name));
+        return new self($this->service, $this->joinSubject($this->prefix, $name), $this->ownOrInherited($queueGroup));
+    }
+
+    /**
+     * The queue group given to an endpoint or a nested group, or this group's when it sets none. A `null` (no queue
+     * group) of either is kept: it is a setting, not the absence of one.
+     */
+    private function ownOrInherited(?string $queueGroup): ?string
+    {
+        return $queueGroup === Service::INHERIT_QUEUE_GROUP ? $this->queueGroup : $queueGroup;
     }
 
     private function joinSubject(string $prefix, string $subject): string
