@@ -1529,7 +1529,7 @@ $client->disconnect()->await();
 
 > 📄 **Runnable example:** [`examples/services-framework.php`](examples/services-framework.php)
 
-_Verified by: [ServiceTest](tests/Unit/ServiceTest.php); [NatsClientIntegrationTest](tests/Integration/NatsClientIntegrationTest.php) (`testServiceDiscoveryAndEndpoint`, `testServiceMultipleEndpoints`, `testServiceGroupedEndpointsHierarchy`, `testServiceEndpointsLoadBalanceAcrossInstances`); [features/services/](features/services/)._
+_Verified by: [ServiceTest](tests/Unit/ServiceTest.php); [NatsClientIntegrationTest](tests/Integration/NatsClientIntegrationTest.php) (`testServiceDiscoveryAndEndpoint`, `testServiceMultipleEndpoints`, `testServiceGroupedEndpointsHierarchy`, `testServiceEndpointsLoadBalanceAcrossInstances`, `testServiceDiscoverySendsEmptyStringNotNull`); [features/services/](features/services/)._
 
 ```php
 <?php
@@ -1575,9 +1575,9 @@ $serviceClient->disconnect()->await();
 // $service->run(timeoutSeconds: 30.0)->await();
 ```
 
-Services expose runtime helpers: `statsSnapshot()` returns the current `io.nats.micro.v1.stats_response` array (per-endpoint `num_requests` / `num_errors` / `last_error` / `processing_time` / `average_processing_time`), `reset()` zeroes those counters, and `withRequestValidator()` enables opt-in per-request validation for endpoints declared with a `schema`. The validator receives the message and the endpoint schema and returns `null` to accept or a string rejection reason (which becomes a `VALIDATION_ERROR` error reply). A validator that throws is answered like a handler that throws: the requester gets a `HANDLER_ERROR` reply without the exception's text, which the endpoint keeps as its `last_error` and counts in `num_errors` (a `ServiceError` it throws is sent as chosen).
+Services expose runtime helpers: `statsSnapshot()` returns the current `io.nats.micro.v1.stats_response` array (per-endpoint `num_requests` / `num_errors` / `last_error` / `processing_time` / `average_processing_time`) with `null` for an endpoint's `queue_group` when it has none and for `last_error` before the endpoint has failed, `reset()` zeroes those counters, and `withRequestValidator()` enables opt-in per-request validation for endpoints declared with a `schema`. The validator receives the message and the endpoint schema and returns `null` to accept or a string rejection reason (which becomes a `VALIDATION_ERROR` error reply). A validator that throws is answered like a handler that throws: the requester gets a `HANDLER_ERROR` reply without the exception's text, which the endpoint keeps as its `last_error` and counts in `num_errors` (a `ServiceError` it throws is sent as chosen). ADR-32 types `description`, `queue_group` and `last_error` as strings, so the `$SRV.INFO` and `$SRV.STATS` wire replies send `""` instead of `null` for a service without a description and for an endpoint without a queue group or without an error yet (#349).
 
-_Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testStatsIncludeDetailedMetrics`, `testResetClearsStats`, `testRequestValidatorCanRejectRequests`, `testRequestValidatorThatThrowsIsAnsweredLikeAHandlerThatThrows`, `testRequestValidatorThatThrowsAServiceErrorGetsTheReplyItChose`)._
+_Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testStatsIncludeDetailedMetrics`, `testResetClearsStats`, `testRequestValidatorCanRejectRequests`, `testRequestValidatorThatThrowsIsAnsweredLikeAHandlerThatThrows`, `testRequestValidatorThatThrowsAServiceErrorGetsTheReplyItChose`, `testInfoSendsEmptyStringForNullDescriptionAndQueueGroup`, `testStatsSendsEmptyStringForNullQueueGroupAndLastError`, `testDiscoveryKeepsTheStringZeroUnchanged`, `testDiscoveryLeavesOtherNullsAndOtherRepliesAlone`, `testStatsSnapshotKeepsNullForNoQueueGroupAndNoError`)._
 
 ```php
 <?php
