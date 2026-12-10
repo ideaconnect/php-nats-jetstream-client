@@ -25,6 +25,14 @@ final class Service
     /** Default endpoint queue group per the NATS micro spec; instances load-balance requests. */
     public const DEFAULT_QUEUE_GROUP = 'q';
 
+    /**
+     * "Not set": a group or an endpoint given this value uses its parent's queue group (ADR-32), the service's for an
+     * endpoint or a group added to the service, and {@see DEFAULT_QUEUE_GROUP} for the service itself. It contains
+     * whitespace, so it can never be a queue name (ADR-6 `queue-name`), unlike `null` or `''` (no queue group) and
+     * any other string (that queue group).
+     */
+    public const INHERIT_QUEUE_GROUP = ' inherit ';
+
     /** @var array<int, int> */
     private array $subscriptionSids = [];
 
@@ -64,6 +72,9 @@ final class Service
     private readonly string $id;
     private readonly string $startedAt;
 
+    /** The service's queue group, used by every endpoint and group that sets none: `null` for no queue group. */
+    private readonly ?string $queueGroup;
+
     /**
      * Creates a service runtime bound to a NATS client.
      *
@@ -72,6 +83,10 @@ final class Service
      * @param string $version Service semantic version exposed by discovery and stats endpoints.
      * @param ?string $description Optional human-readable description returned by INFO responses.
      * @param array<string,string> $metadata
+     * @param ?string $queueGroup Queue group of the endpoints and groups that set none (ADR-32): `q` by default (also
+     *        for {@see INHERIT_QUEUE_GROUP}, as the service has no parent), `null` or `''` for no queue group.
+     *
+     * @throws \InvalidArgumentException When the name, the version or the queue group is invalid.
      */
     public function __construct(
         private readonly NatsClient $client,
@@ -79,6 +94,7 @@ final class Service
         private readonly string $version,
         private readonly ?string $description = null,
         private readonly array $metadata = [],
+        ?string $queueGroup = self::DEFAULT_QUEUE_GROUP,
     ) {
         // The name is interpolated into discovery subjects ($SRV.PING.<name>, $SRV.INFO.<name>, ...),
         // so a dot/space/wildcard would crash start() mid-loop or over-subscribe to unrelated
@@ -90,6 +106,9 @@ final class Service
         if (preg_match('/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/', $version) !== 1) {
             throw new \InvalidArgumentException('Service version must be a semantic version, e.g. "1.2.3"');
         }
+
+        $queueGroup = self::queueGroupSetting($queueGroup);
+        $this->queueGroup = $queueGroup === self::INHERIT_QUEUE_GROUP ? self::DEFAULT_QUEUE_GROUP : $queueGroup;
 
         $this->id = bin2hex(random_bytes(8));
         // RFC3339 with microseconds, matching the Go/JS micro clients' sub-second precision. The
@@ -108,16 +127,21 @@ final class Service
      * stores the endpoint, and the next {@see start()} subscribes it.
      *
      * @param callable(NatsMessage):(string|array<string,mixed>|null)|ServiceEndpointHandlerInterface|class-string<ServiceEndpointHandlerInterface>|object $handler
+     * @param ?string $queueGroup The endpoint's queue group: {@see INHERIT_QUEUE_GROUP} (the default) for the service's,
+     *        `null` or `''` for no queue group, any other string for that queue group.
      * @param array<string,mixed>|null $schema Optional JSON Schema for the endpoint.
      * @param array<string,string> $metadata Optional per-endpoint metadata advertised in $SRV.INFO.
      * @param (callable(ServiceEndpoint):array<string,mixed>)|null $statsHandler Optional supplier of
      *        extra per-endpoint data merged into $SRV.STATS (nats.go StatsHandler).
+     *
+     * @throws \InvalidArgumentException When the name, the subject, the queue group or the handler is invalid, or the
+     *         subject is taken (before anything is stored).
      */
-    public function addEndpoint(string $name, string $subject, callable|object|string $handler, ?string $queueGroup = self::DEFAULT_QUEUE_GROUP, ?array $schema = null, array $metadata = [], ?callable $statsHandler = null): self
+    public function addEndpoint(string $name, string $subject, callable|object|string $handler, ?string $queueGroup = self::INHERIT_QUEUE_GROUP, ?array $schema = null, array $metadata = [], ?callable $statsHandler = null): self
     {
         // Per the NATS micro spec endpoints share a queue group ("q" by default) so multiple
         // service instances load-balance requests. Pass null or '' to opt out (fan-out: every
-        // instance receives every request).
+        // instance receives every request). An endpoint that sets none uses the service's (ADR-32).
         // ADR-32 requires endpoint names to satisfy the same token rules as the service name
         // (nats.go micro rejects invalid names at registration); an invalid name would otherwise
         // be advertised verbatim in $SRV.INFO/$SRV.STATS to conformant tooling.
@@ -135,7 +159,9 @@ final class Service
             throw new \InvalidArgumentException(sprintf('An endpoint is already registered for subject "%s"', $subject));
         }
 
-        $resolvedQueueGroup = ($queueGroup === null || $queueGroup === '') ? null : $queueGroup;
+        // Checked here, before anything is stored, rather than by the SUB that start() or a late subscribe writes.
+        $queueGroup = self::queueGroupSetting($queueGroup);
+        $resolvedQueueGroup = $queueGroup === self::INHERIT_QUEUE_GROUP ? $this->queueGroup : $queueGroup;
         $endpoint = new ServiceEndpoint(
             $name,
             $subject,
@@ -231,10 +257,42 @@ final class Service
 
     /**
      * Creates grouped endpoint builder with subject prefix.
+     *
+     * @param ?string $queueGroup The group's queue group, used by its endpoints and nested groups that set none:
+     *        {@see INHERIT_QUEUE_GROUP} (the default) for the service's, `null` or `''` for no queue group, any other
+     *        string for that queue group.
+     *
+     * @throws \InvalidArgumentException When the queue group contains whitespace.
      */
-    public function addGroup(string $name): ServiceGroup
+    public function addGroup(string $name, ?string $queueGroup = self::INHERIT_QUEUE_GROUP): ServiceGroup
     {
-        return new ServiceGroup($this, $name);
+        return new ServiceGroup($this, $name, $queueGroup);
+    }
+
+    /**
+     * What a queue group given to a service, a group or an endpoint stands for: {@see INHERIT_QUEUE_GROUP} for "not
+     * set", `null` for no queue group (`null` or `''`), or the name. A name is an ADR-6 `queue-name`, so one that
+     * contains whitespace is refused here, at the call that gives it, rather than by the `SUB` that would carry it.
+     *
+     * @internal For {@see ServiceGroup}; not part of the supported API.
+     *
+     * @throws \InvalidArgumentException When the name contains whitespace.
+     */
+    public static function queueGroupSetting(?string $queueGroup): ?string
+    {
+        if ($queueGroup === self::INHERIT_QUEUE_GROUP) {
+            return $queueGroup;
+        }
+
+        if ($queueGroup === null || $queueGroup === '') {
+            return null;
+        }
+
+        if (preg_match('/\s/', $queueGroup) === 1) {
+            throw new \InvalidArgumentException(sprintf('Service queue group must not contain whitespace, got "%s"', $queueGroup));
+        }
+
+        return $queueGroup;
     }
 
     /**

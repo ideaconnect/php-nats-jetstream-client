@@ -18,6 +18,23 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.45.0] - 2026-12-10
+
+### Added
+
+- `[feature]` A queue group for a whole service or a group, as in ADR-32 (#350): `NatsClient::service()` and
+  `Service::__construct()` take a `queueGroup` (`q` by default), and so do `Service::addGroup()` and
+  `ServiceGroup::addGroup()`. A group's queue group overrides the service's; a nested group and an endpoint that set
+  none take their parent's, and "no queue group" (`null` or `''`) passes down the same way, while a level that sets a
+  name of its own keeps it. "Not set" is the new constant `Service::INHERIT_QUEUE_GROUP`, now the default of both
+  `addGroup()` and both `addEndpoint()`; it contains whitespace, so it can never be a queue name. With nothing set
+  anywhere every endpoint still subscribes in `q`, and an explicit `'q'`, `null` or `''` keeps its meaning. `$SRV.INFO`,
+  `$SRV.STATS` and `statsSnapshot()` report the queue group each endpoint resolved to. The check of a queue group
+  moved to the call that gives it: one that contains whitespace now throws an `\InvalidArgumentException` at
+  `service()`, `new Service()`, `addGroup()` or `addEndpoint()`, before anything is stored, where it used to fail with
+  a `ProtocolException` ("Queue group must not contain whitespace") at `start()`'s `SUB`, and, since 2.44.2, at
+  `addEndpoint()` on a started service.
+
 ## [2.44.2] - 2026-12-10
 
 ### Fixed

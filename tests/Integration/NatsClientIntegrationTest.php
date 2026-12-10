@@ -21,6 +21,7 @@ use IDCT\NATS\Exception\NatsException;
 use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Services\BasicJsonSchemaValidator;
+use IDCT\NATS\Services\Service;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\SeveringTransport;
 use IDCT\NATS\Transport\AmpSocketTransport;
@@ -2022,6 +2023,101 @@ final class NatsClientIntegrationTest extends TestCase
         $serviceB->stop()->await();
         $a->disconnect()->await();
         $b->disconnect()->await();
+        $requester->disconnect()->await();
+    }
+
+    /**
+     * ADR-32 queue groups set on the service and on a group decide who answers, live (#350). Two instances of a service
+     * created with no queue group both answer one request. Two instances whose group sets a queue group split the
+     * requests: each is answered once, and together they handle each request once. An instance in a group's queue
+     * group and one whose group sets none (so `q`) both answer one request: this is the case that fails when the
+     * group's setting is ignored, as two instances in `q` would split the requests just like two in the group's.
+     */
+    public function testServiceAndGroupQueueGroupsDecideWhichInstancesAnswer(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = bin2hex(random_bytes(3));
+        $fanSubject = 'svc.qg.' . $suffix . '.fan';
+        $splitPrefix = 'svc.qg.' . $suffix . '.split';
+        $mixedPrefix = 'svc.qg.' . $suffix . '.mixed';
+        $groupQueue = 'grp-' . $suffix;
+        $requests = 10;
+
+        /** @var array<string, NatsClient> $instances */
+        $instances = [];
+        /** @var array<string, array<string, Service>> $services */
+        $services = [];
+        foreach (['a', 'b'] as $instance) {
+            $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+            $client->connect()->await();
+            $instances[$instance] = $client;
+            $reply = static fn(NatsMessage $message): string => $instance;
+
+            $services[$instance]['fan'] = $client->service('qg-fan-' . $suffix, '1.0.0', queueGroup: null)
+                ->addEndpoint('work', $fanSubject, $reply);
+
+            $split = $client->service('qg-split-' . $suffix, '1.0.0');
+            $split->addGroup($splitPrefix, $groupQueue)->addEndpoint('work', 'work', $reply);
+            $services[$instance]['split'] = $split;
+
+            // Instance a's group is in the group's queue group; instance b's sets none, so its endpoint takes q.
+            $mixed = $client->service('qg-mixed-' . $suffix, '1.0.0');
+            $mixed->addGroup($mixedPrefix, $instance === 'a' ? $groupQueue : Service::INHERIT_QUEUE_GROUP)
+                ->addEndpoint('work', 'work', $reply);
+            $services[$instance]['mixed'] = $mixed;
+
+            foreach ($services[$instance] as $service) {
+                $service->start()->await();
+            }
+
+            // Once the PONG is back the server has processed every SUB, so no request below meets "No responders".
+            $client->flush()->await();
+        }
+
+        $requester = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $requester->connect()->await();
+
+        $pumps = array_map(fn(NatsClient $client): array => $this->pumpInBackground($client), $instances);
+        $repliesPerSplitRequest = [];
+        try {
+            $fanReplies = $requester->requestMany($fanSubject, 'fan', null, 2, 2_000)->await();
+            $mixedReplies = $requester->requestMany($mixedPrefix . '.work', 'mixed', null, 2, 2_000)->await();
+            for ($i = 0; $i < $requests; $i++) {
+                // A second reply, if any, would come within the 300 ms the collection waits for it.
+                $repliesPerSplitRequest[] = count($requester->requestMany($splitPrefix . '.work', "r{$i}", null, 2, 300)->await());
+            }
+        } finally {
+            foreach ($pumps as [$pump, $pumping]) {
+                $pump->cancel();
+                $pumping->await();
+            }
+        }
+
+        $payloads = static function (array $replies): array {
+            $payloads = array_map(static fn(NatsMessage $message): string => $message->payload, $replies);
+            sort($payloads);
+
+            return $payloads;
+        };
+        self::assertSame(['a', 'b'], $payloads($fanReplies), 'no queue group on the service: every instance answers');
+        self::assertSame(['a', 'b'], $payloads($mixedReplies), "the group's queue group is not q: both instances answer");
+        self::assertSame(array_fill(0, $requests, 1), $repliesPerSplitRequest, "the group's queue group: one instance answers");
+
+        $handled = 0;
+        foreach ($services as $instanceServices) {
+            $handled += (int) ($instanceServices['split']->statsSnapshot()['endpoints'][0]['num_requests'] ?? 0);
+        }
+        self::assertSame($requests, $handled, 'together the instances handle each request once');
+
+        foreach ($services as $instanceServices) {
+            foreach ($instanceServices as $service) {
+                $service->stop()->await();
+            }
+        }
+        foreach ($instances as $client) {
+            $client->disconnect()->await();
+        }
         $requester->disconnect()->await();
     }
 

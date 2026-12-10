@@ -1575,6 +1575,46 @@ $serviceClient->disconnect()->await();
 // $service->run(timeoutSeconds: 30.0)->await();
 ```
 
+Every endpoint subscribes in a queue group, so the instances of a service share its requests: each request goes to
+one instance. The default queue group is `q`, as in the NATS micro spec; `null` or `''` means no queue group, so every
+instance answers every request (fan-out, for example a cache-invalidation or a status service). As in ADR-32, a queue
+group can be set at three levels: on the service (`$client->service(..., queueGroup: 'v2')` or
+`new Service(..., queueGroup: 'v2')`), on a group (`addGroup('orders', 'orders-workers')`, on the service or on a
+group), and on an endpoint (`addEndpoint(..., queueGroup: 'audit')`). A level that sets none uses its parent's: an
+endpoint takes its group's, a nested group its group's, and an endpoint or a group added to the service takes the
+service's. "No queue group" passes down the same way, and a level below that sets a name of its own keeps it. "Not set"
+is `Service::INHERIT_QUEUE_GROUP`, the default of `addGroup()` and `addEndpoint()`; given to the service it means `q`.
+It contains whitespace, so it can never be a queue name, while an explicit `'q'`, `null` or `''` keeps its meaning at
+every level. A queue group is checked at the call that gives it (`service()`, `new Service()`, `addGroup()` and
+`addEndpoint()`, on the service or on a group): one that contains whitespace is not a queue name (ADR-6), and the call
+throws an `\InvalidArgumentException` before anything is stored. `$SRV.INFO`, `$SRV.STATS` and `statsSnapshot()`
+report the queue group each endpoint resolved to.
+
+_Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testServiceQueueGroupReachesEveryEndpointBelowIt`, `testGroupQueueGroupOverridesTheServiceAndPassesToNestedGroups`, `testEndpointQueueGroupOverridesItsGroupAndTheService`, `testNoQueueGroupOnTheServicePassesDownToEndpointsThatSetNone`, `testNoQueueGroupOnAGroupPassesDownToItsEndpointsAndNestedGroups`, `testNoQueueGroupOnAnEndpointOverridesANamedServiceAndGroup`, `testExplicitDefaultQueueGroupIsNotTakenForNotSet`, `testNothingSetAnywhereGivesTheDefaultQueueGroup`, `testInheritQueueGroupOnTheServiceGivesTheDefaultQueueGroup`, `testInheritQueueGroupCanNeverBeAQueueName`, `testServiceWithAQueueGroupThatHasWhitespaceThrowsAtTheCall`, `testQueueGroupWithWhitespaceThrowsAtTheCallAndStoresNothing`, `testInfoAndStatsReportTheResolvedQueueGroups`, `testAddEndpointOnAStartedServiceSubscribesWithTheResolvedQueueGroup`); [NatsClientIntegrationTest::testServiceAndGroupQueueGroupsDecideWhichInstancesAnswer](tests/Integration/NatsClientIntegrationTest.php)._
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Core\NatsMessage;
+
+$client = new NatsClient(new NatsOptions());
+$client->connect()->await();
+
+// Every instance of this service answers every request: no queue group on the service...
+$service = $client->service('cache', '1.0.0', queueGroup: null)
+	->addEndpoint('invalidate', 'cache.invalidate', static fn (NatsMessage $message): string => 'ok');
+
+// ...except in this group, whose instances share the requests in the queue group "cache-stats".
+$service->addGroup('cache.stats', 'cache-stats')
+	->addEndpoint('hits', 'hits', static fn (NatsMessage $message): string => '42');
+
+$service->start()->await();
+```
+
 Services expose runtime helpers: `statsSnapshot()` returns the current `io.nats.micro.v1.stats_response` array (per-endpoint `num_requests` / `num_errors` / `last_error` / `processing_time` / `average_processing_time`) with `null` for an endpoint's `queue_group` when it has none and for `last_error` before the endpoint has failed, `reset()` zeroes those counters, and `withRequestValidator()` enables opt-in per-request validation for endpoints declared with a `schema`. The validator receives the message and the endpoint schema and returns `null` to accept or a string rejection reason (which becomes a `VALIDATION_ERROR` error reply). A validator that throws is answered like a handler that throws: the requester gets a `HANDLER_ERROR` reply without the exception's text, which the endpoint keeps as its `last_error` and counts in `num_errors` (a `ServiceError` it throws is sent as chosen). ADR-32 types `description`, `queue_group` and `last_error` as strings, so the `$SRV.INFO` and `$SRV.STATS` wire replies send `""` instead of `null` for a service without a description and for an endpoint without a queue group or without an error yet (#349).
 
 _Verified by: [ServiceTest](tests/Unit/ServiceTest.php) (`testStatsIncludeDetailedMetrics`, `testResetClearsStats`, `testRequestValidatorCanRejectRequests`, `testRequestValidatorThatThrowsIsAnsweredLikeAHandlerThatThrows`, `testRequestValidatorThatThrowsAServiceErrorGetsTheReplyItChose`, `testInfoSendsEmptyStringForNullDescriptionAndQueueGroup`, `testStatsSendsEmptyStringForNullQueueGroupAndLastError`, `testDiscoveryKeepsTheStringZeroUnchanged`, `testDiscoveryLeavesOtherNullsAndOtherRepliesAlone`, `testStatsSnapshotKeepsNullForNoQueueGroupAndNoError`)._
