@@ -18,6 +18,18 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.44.1] - 2026-12-10
+
+### Fixed
+
+- `[bugfix]` The `$SRV.INFO` and `$SRV.STATS` discovery replies sent JSON `null` for a service's
+  `description` and an endpoint's `queue_group` and `last_error` when unset, instead of the empty
+  string ADR-32 requires for all three fields. async-nats 0.53.0's service types refuse to decode
+  such a reply (`invalid type: null, expected a string`) for a service with default settings.
+  `encodeDiscoveryPayload()` now sends `''` wherever the payload has one of these three keys set to
+  `null`, so a consumer that used to check for `null` now gets `''` instead; `statsSnapshot()`, the
+  public PHP API, is unchanged and keeps returning `null` (#349).
+
 ## [2.44.0] - 2026-12-10
 
 ### Added

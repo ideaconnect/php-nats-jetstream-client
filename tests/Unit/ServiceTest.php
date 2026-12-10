@@ -14,6 +14,7 @@ use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Services\BasicJsonSchemaValidator;
+use IDCT\NATS\Services\Service;
 use IDCT\NATS\Services\ServiceEndpoint;
 use IDCT\NATS\Services\ServiceEndpointHandlerInterface;
 use IDCT\NATS\Tests\Support\FakeTransport;
@@ -415,6 +416,242 @@ final class ServiceTest extends TestCase
         $client->service('echo', '1.0.0', null, $metadata)
             ->addEndpoint('echo', 'svc.echo', static fn(NatsMessage $message): string => $message->payload, metadata: $metadata)
             ->start()->await();
+    }
+
+    /**
+     * Extracts and JSON-decodes the body of the first PUB to the given reply subject. Used to tell
+     * apart a published `null` from a published `""`, which `assertStringContainsString()` cannot
+     * (#349): `decodePublishedBody()` in `tests/Unit/Mutation/Service_3MutationTest.php` is the model.
+     *
+     * @param list<string> $writes
+     * @return array<string,mixed>
+     */
+    private function decodePublishedBody(array $writes, string $replySubject): array
+    {
+        $joined = implode('', $writes);
+        $needle = 'PUB ' . $replySubject . ' ';
+        $start = strpos($joined, $needle);
+        self::assertNotFalse($start, "No PUB to {$replySubject} was written.");
+
+        // PUB <subject> <len>\r\n<body>\r\n - skip past the header line to the body.
+        $headerEnd = strpos($joined, "\r\n", $start);
+        self::assertNotFalse($headerEnd);
+        $bodyStart = $headerEnd + 2;
+        $bodyEnd = strpos($joined, "\r\n", $bodyStart);
+        self::assertNotFalse($bodyEnd);
+        $body = substr($joined, $bodyStart, $bodyEnd - $bodyStart);
+
+        /** @var array<string,mixed> $decoded */
+        $decoded = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+
+        return $decoded;
+    }
+
+    /**
+     * Starts an "echo" service with no description and four endpoints covering every queue-group
+     * shape: the default queue group, an explicit `null`, an explicit `''`, and a named group. The
+     * "default-qg" handler always throws "boom", so a test that requests it can pin the resulting
+     * `last_error`; it is never invoked by a test that only reads discovery replies.
+     */
+    private function startFourQueueGroupService(NatsClient $client): Service
+    {
+        return $client->service('echo', '1.0.0')
+            ->addEndpoint('default-qg', 'svc.default-qg', static function (): string {
+                throw new \RuntimeException('boom');
+            })
+            ->addEndpoint('null-qg', 'svc.null-qg', static fn(NatsMessage $message): string => $message->payload, queueGroup: null)
+            ->addEndpoint('empty-qg', 'svc.empty-qg', static fn(NatsMessage $message): string => $message->payload, queueGroup: '')
+            ->addEndpoint('named-qg', 'svc.named-qg', static fn(NatsMessage $message): string => $message->payload, queueGroup: 'qg');
+    }
+
+    /**
+     * #349: ADR-32 types INFO's top-level `description` and each endpoint's `queue_group` as
+     * strings, and async-nats 0.53.0 refuses a JSON `null` there. A service without a description,
+     * and every queue-group shape (default, explicit `null`, explicit `''`, named), must send `""`
+     * on the wire where the PHP value is `null` - never omit or add a key.
+     */
+    public function testInfoSendsEmptyStringForNullDescriptionAndQueueGroup(): void
+    {
+        $transport = new FakeTransport([
+            ...$this->infoAndPong(),
+            // sid 5 = $SRV.INFO.<name>.
+            "MSG \$SRV.INFO.echo 5 _INBOX.info 0\r\n\r\n",
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $this->startFourQueueGroupService($client);
+        $service->start()->await();
+
+        $client->processIncoming()->await();
+
+        $info = $this->decodePublishedBody($transport->writes, '_INBOX.info');
+
+        self::assertSame('', $info['description'] ?? null);
+        // Comparing whole entries (not just queue_group) is what catches an extra last_error key.
+        self::assertSame([
+            ['name' => 'default-qg', 'subject' => 'svc.default-qg', 'queue_group' => 'q', 'metadata' => []],
+            ['name' => 'null-qg', 'subject' => 'svc.null-qg', 'queue_group' => '', 'metadata' => []],
+            ['name' => 'empty-qg', 'subject' => 'svc.empty-qg', 'queue_group' => '', 'metadata' => []],
+            ['name' => 'named-qg', 'subject' => 'svc.named-qg', 'queue_group' => 'qg', 'metadata' => []],
+        ], $info['endpoints'] ?? null);
+    }
+
+    /**
+     * #349: STATS has the same queue_group contract as INFO, plus `last_error`, which must be `""`
+     * for an endpoint that has not failed, the failing handler's message once it has, and `""`
+     * again for every endpoint after reset() - never `null` on the wire.
+     */
+    public function testStatsSendsEmptyStringForNullQueueGroupAndLastError(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $this->startFourQueueGroupService($client);
+        $service->start()->await();
+
+        // sid 8 = $SRV.STATS.<name>, requested before any request is made.
+        $transport->pushReadChunk("MSG \$SRV.STATS.echo 8 _INBOX.stats1 0\r\n\r\n");
+        $client->processIncoming()->await();
+        $stats1 = $this->decodePublishedBody($transport->writes, '_INBOX.stats1');
+
+        self::assertSame(['q', '', '', 'qg'], array_column($stats1['endpoints'], 'queue_group'));
+        self::assertSame(['', '', '', ''], array_column($stats1['endpoints'], 'last_error'));
+
+        // sid 13 = the "default-qg" endpoint (endpoints start at 13, in the order they were added);
+        // its handler always throws "boom".
+        $transport->pushReadChunk("MSG svc.default-qg 13 _INBOX.req 5\r\nhello\r\n");
+        $client->processIncoming()->await();
+
+        $transport->pushReadChunk("MSG \$SRV.STATS.echo 8 _INBOX.stats2 0\r\n\r\n");
+        $client->processIncoming()->await();
+        $stats2 = $this->decodePublishedBody($transport->writes, '_INBOX.stats2');
+
+        self::assertSame(['boom', '', '', ''], array_column($stats2['endpoints'], 'last_error'));
+
+        $service->reset();
+
+        $transport->pushReadChunk("MSG \$SRV.STATS.echo 8 _INBOX.stats3 0\r\n\r\n");
+        $client->processIncoming()->await();
+        $stats3 = $this->decodePublishedBody($transport->writes, '_INBOX.stats3');
+
+        self::assertSame(['', '', '', ''], array_column($stats3['endpoints'], 'last_error'));
+        self::assertSame(['q', '', '', 'qg'], array_column($stats3['endpoints'], 'queue_group'));
+    }
+
+    /**
+     * #349: the string "0" is falsy to `?:` and `empty()`, which must not be mistaken for the
+     * substitution's `=== null` check - a service and endpoint using "0" as a real value must pass
+     * it through unchanged on every discovery reply.
+     */
+    public function testDiscoveryKeepsTheStringZeroUnchanged(): void
+    {
+        $transport = new FakeTransport([
+            ...$this->infoAndPong(),
+            // sid 5 = $SRV.INFO.<name>.
+            "MSG \$SRV.INFO.echo 5 _INBOX.info 0\r\n\r\n",
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('echo', '1.0.0', '0')
+            ->addEndpoint('echo', 'svc.echo', static function (): string {
+                throw new \RuntimeException('0');
+            }, queueGroup: '0');
+        $service->start()->await();
+
+        $client->processIncoming()->await();
+        $info = $this->decodePublishedBody($transport->writes, '_INBOX.info');
+
+        self::assertSame('0', $info['description'] ?? null);
+        self::assertSame('0', $info['endpoints'][0]['queue_group'] ?? null);
+
+        // sid 13 = the "echo" endpoint; its handler always throws "0".
+        $transport->pushReadChunk("MSG svc.echo 13 _INBOX.req 5\r\nhello\r\n");
+        $client->processIncoming()->await();
+
+        // sid 8 = $SRV.STATS.<name>.
+        $transport->pushReadChunk("MSG \$SRV.STATS.echo 8 _INBOX.stats 0\r\n\r\n");
+        $client->processIncoming()->await();
+        $stats = $this->decodePublishedBody($transport->writes, '_INBOX.stats');
+
+        self::assertSame('0', $stats['endpoints'][0]['queue_group'] ?? null);
+        self::assertSame('0', $stats['endpoints'][0]['last_error'] ?? null);
+    }
+
+    /**
+     * #349: the null-to-empty-string substitution is scoped to description/queue_group/last_error
+     * only. A declared schema or custom stats data that happens to contain a null must reach the
+     * wire unchanged, and the PING/SCHEMA replies - which carry none of the three fields - must not
+     * gain a stray key (the `??=` wrong shape would add "description" to PING and "last_error" to
+     * every INFO entry).
+     */
+    public function testDiscoveryLeavesOtherNullsAndOtherRepliesAlone(): void
+    {
+        $schema = ['type' => ['string', 'null'], 'default' => null];
+
+        $transport = new FakeTransport([
+            ...$this->infoAndPong(),
+            // sids 2/5/8/11 = $SRV.PING/$SRV.INFO/$SRV.STATS/$SRV.SCHEMA.<name>.
+            "MSG \$SRV.PING.echo 2 _INBOX.ping 0\r\n\r\n",
+            "MSG \$SRV.INFO.echo 5 _INBOX.info 0\r\n\r\n",
+            "MSG \$SRV.STATS.echo 8 _INBOX.stats 0\r\n\r\n",
+            "MSG \$SRV.SCHEMA.echo 11 _INBOX.schema 0\r\n\r\n",
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('echo', '1.0.0')
+            ->addEndpoint(
+                'echo',
+                'svc.echo',
+                static fn(NatsMessage $message): string => $message->payload,
+                schema: $schema,
+                statsHandler: static fn(): array => ['note' => null],
+            );
+        $service->start()->await();
+
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+
+        $ping = $this->decodePublishedBody($transport->writes, '_INBOX.ping');
+        self::assertSame(['type', 'name', 'id', 'version', 'metadata'], array_keys($ping));
+
+        $info = $this->decodePublishedBody($transport->writes, '_INBOX.info');
+        self::assertSame($schema, $info['endpoints'][0]['schema'] ?? null);
+
+        $stats = $this->decodePublishedBody($transport->writes, '_INBOX.stats');
+        self::assertSame(['note' => null], $stats['endpoints'][0]['data'] ?? null);
+
+        $schemaResponse = $this->decodePublishedBody($transport->writes, '_INBOX.schema');
+        self::assertSame(['name', 'subject', 'schema'], array_keys($schemaResponse['endpoints'][0]));
+    }
+
+    /**
+     * #349: statsSnapshot() is a public, documented PHP API (unlike the $SRV.STATS wire reply) and
+     * keeps returning `null` for "no queue group" and "no error yet" - testResetClearsStats() and
+     * HandlerFailureDuringOperationTest stay green because of this.
+     */
+    public function testStatsSnapshotKeepsNullForNoQueueGroupAndNoError(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $this->startFourQueueGroupService($client);
+        $service->start()->await();
+
+        $endpoints = $service->statsSnapshot()['endpoints'];
+        self::assertSame(['q', null, null, 'qg'], array_column($endpoints, 'queue_group'));
+        self::assertSame([null, null, null, null], array_column($endpoints, 'last_error'));
     }
 
     public function testInfoIncludesEndpointSchema(): void
