@@ -865,19 +865,15 @@ final class Service
 
         if (isset($payload['endpoints']) && is_array($payload['endpoints'])) {
             foreach ($payload['endpoints'] as $index => $endpoint) {
-                if (!is_array($endpoint)) {
-                    continue;
-                }
-
-                if (array_key_exists('queue_group', $endpoint) && $endpoint['queue_group'] === null) {
+                if (is_array($endpoint) && array_key_exists('queue_group', $endpoint) && $endpoint['queue_group'] === null) {
                     $payload['endpoints'][$index]['queue_group'] = '';
                 }
 
-                if (array_key_exists('last_error', $endpoint) && $endpoint['last_error'] === null) {
+                if (is_array($endpoint) && array_key_exists('last_error', $endpoint) && $endpoint['last_error'] === null) {
                     $payload['endpoints'][$index]['last_error'] = '';
                 }
 
-                if (is_array($endpoint['metadata'] ?? null) && array_is_list($endpoint['metadata'])) {
+                if (is_array($endpoint) && is_array($endpoint['metadata'] ?? null) && array_is_list($endpoint['metadata'])) {
                     $payload['endpoints'][$index]['metadata'] = (object) $endpoint['metadata'];
                 }
             }
