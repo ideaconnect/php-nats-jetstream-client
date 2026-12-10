@@ -31,6 +31,18 @@ final class Service
     /** Whether start() has fully completed; distinct from the SID list so a partial failure is not mistaken for "running". */
     private bool $started = false;
 
+    /**
+     * Changed by every stop() and drain() when it clears $started, so that an endpoint subscribed by addEndpoint() on a
+     * started service can tell whether the service was stopped while its SUB was written.
+     */
+    private int $runGeneration = 0;
+
+    /**
+     * stop() and drain() calls that have not ended yet: a start() meanwhile returns at once, as it did before #348.
+     * Each drops it before it calls the done handler, which may start the service again.
+     */
+    private int $stopsRunning = 0;
+
     /** @var array<string, ServiceEndpoint> */
     private array $endpoints = [];
 
@@ -89,6 +101,12 @@ final class Service
     /**
      * Registers a request handler endpoint.
      *
+     * It can be called before or after {@see start()}. On a started service it subscribes the endpoint before it
+     * returns, so it suspends the caller for the `SUB` write, as nats.go's `AddEndpoint()` does. It throws what that
+     * subscribe throws, and the endpoint is then not added: `$SRV.INFO` and `$SRV.STATS` never list it, and the same
+     * subject can be added again. During and after {@see stop()} or {@see drain()}, and before {@see start()}, it only
+     * stores the endpoint, and the next {@see start()} subscribes it.
+     *
      * @param callable(NatsMessage):(string|array<string,mixed>|null)|ServiceEndpointHandlerInterface|class-string<ServiceEndpointHandlerInterface>|object $handler
      * @param array<string,mixed>|null $schema Optional JSON Schema for the endpoint.
      * @param array<string,string> $metadata Optional per-endpoint metadata advertised in $SRV.INFO.
@@ -126,8 +144,36 @@ final class Service
             $metadata,
             statsHandler: $statsHandler !== null ? \Closure::fromCallable($statsHandler) : null,
         );
+        // Resolved before anything is stored: an unsupported handler must not leave the endpoint listed in INFO and
+        // STATS, its subject taken, and subscribed by the next start().
+        $resolvedHandler = $this->resolveHandler($handler);
         $this->endpoints[$subject] = $endpoint;
-        $this->handlers[$subject] = $this->resolveHandler($handler);
+        $this->handlers[$subject] = $resolvedHandler;
+
+        if (!$this->started) {
+            // start() subscribes it, also when it is subscribing the endpoints stored before this one right now.
+            return $this;
+        }
+
+        // The endpoint is stored before its SUB is written, so that an addEndpoint() of the same subject meanwhile is
+        // refused, and a stop() and start() meanwhile subscribe it with the others.
+        $generation = $this->runGeneration;
+        try {
+            $sid = $this->subscribeEndpoint($endpoint);
+        } catch (\Throwable $e) {
+            unset($this->endpoints[$subject], $this->handlers[$subject]);
+
+            throw $e;
+        }
+
+        if ($generation === $this->runGeneration) {
+            $this->subscriptionSids[] = $sid;
+        } else {
+            // A stop() or drain() began while the SUB was written and has released the sids it found: this one would
+            // stay subscribed while the service is stopped, and be subscribed a second time by the next start().
+            // unsubscribe() does not throw: on a closed or broken connection it only releases the local state.
+            $this->client->unsubscribe($sid)->await();
+        }
 
         return $this;
     }
@@ -194,12 +240,15 @@ final class Service
     /**
      * Starts discovery and endpoint subscriptions.
      *
+     * A start() called while a {@see stop()} or {@see drain()} has not ended returns at once and subscribes nothing:
+     * await that stop first to start the service again.
+     *
      * @return Future<void>
      */
     public function start(): Future
     {
         return async(function (): void {
-            if ($this->started) {
+            if ($this->started || $this->stopsRunning > 0) {
                 return;
             }
 
@@ -214,194 +263,14 @@ final class Service
             try {
                 $this->subscribeDiscovery($sids)->await();
 
-                foreach ($this->endpoints as $subject => $endpoint) {
-                    $sid = $this->client->subscribe(
-                        $subject,
-                        function (NatsMessage $message) use ($subject, $endpoint): void {
-                            $endpoint->requests++;
-                            $started = hrtime(true);
-
-                            // The observer context costs a header parse (see buildObserverContext)
-                            // but is only consumed by observers and by error replies (correlation
-                            // id), so it is resolved lazily and memoized: with no observers and a
-                            // successful handler it is never built at all (#140), and every
-                            // consumer on a request shares the single parse.
-                            $context = null;
-                            $resolveContext = function () use ($message, $subject, &$context): array {
-                                return $context ??= $this->buildObserverContext($message, $subject);
-                            };
-
-                            $this->notifyObservers('request_start', $endpoint, $message, $resolveContext);
-
-                            $validatorFailure = null;
-                            if ($endpoint->schema !== null && $this->requestValidator !== null) {
-                                try {
-                                    $validationError = ($this->requestValidator)($message, $endpoint->schema);
-                                } catch (\Throwable $e) {
-                                    // A validator that throws has not rejected the request, it has failed: the
-                                    // request is answered as when the handler throws, below. The exception used to
-                                    // escape into the read that delivered the request, so the requester got no
-                                    // reply and no error was counted.
-                                    $validationError = null;
-                                    $validatorFailure = $e;
-                                }
-
-                                if ($validationError !== null) {
-                                    $duration = (int) max(0, hrtime(true) - $started);
-                                    $endpoint->errors++;
-                                    $endpoint->lastError = $validationError;
-                                    $endpoint->processingTimeNs += $duration;
-
-                                    $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
-                                        'code' => 'VALIDATION_ERROR',
-                                        'error' => $validationError,
-                                    ]);
-
-                                    try {
-                                        $this->publishResponse(
-                                            $message->replyTo,
-                                            $this->errorPayload(
-                                                code: 'VALIDATION_ERROR',
-                                                message: $validationError,
-                                                correlationId: $this->contextCorrelationId($resolveContext()),
-                                            ),
-                                            $this->serviceErrorHeaders('400', $validationError),
-                                        );
-                                    } catch (\Throwable) {
-                                        // Schema-rejected traffic is often hostile, and this reply
-                                        // path is remotely reachable: an encode/publish failure here
-                                        // must never escape the shared dispatch loop (#97) - it would
-                                        // abort delivery of buffered frames for every subscription on
-                                        // the connection. Best effort: the rejection stands unreplied.
-                                    }
-
-                                    // Emit the terminal request_end on the rejection path too, so an
-                                    // observer that opened a span/timer/gauge on request_start does not
-                                    // leak it for schema-rejected (often hostile) traffic.
-                                    $this->notifyObservers('request_end', $endpoint, $message, $resolveContext, [
-                                        'duration_ns' => $duration,
-                                    ]);
-
-                                    return;
-                                }
-                            }
-
-                            $errorHeaders = null;
-
-                            try {
-                                if ($validatorFailure !== null) {
-                                    // Handled by the catches below, which answer a handler's failure.
-                                    throw $validatorFailure;
-                                }
-
-                                $response = ($this->handlers[$subject])($message);
-                            } catch (ServiceError $serviceError) {
-                                // The handler (or the request validator) explicitly chose to fail with a custom
-                                // code/description (and optional body). Honor it verbatim - this is a deliberate
-                                // error reply, not an internal fault, so the chosen detail IS sent to the caller.
-                                $endpoint->errors++;
-                                $endpoint->lastError = $serviceError->description;
-                                $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
-                                    'code' => $serviceError->serviceErrorCode,
-                                    'error' => $serviceError->description,
-                                ]);
-
-                                $response = $serviceError->body ?? $this->errorPayload(
-                                    code: $serviceError->serviceErrorCode,
-                                    message: $serviceError->description,
-                                    correlationId: $this->contextCorrelationId($resolveContext()),
-                                );
-                                $errorHeaders = $this->serviceErrorHeaders(
-                                    $serviceError->serviceErrorCode,
-                                    $serviceError->description,
-                                );
-                            } catch (\Throwable $e) {
-                                $endpoint->errors++;
-                                $endpoint->lastError = $e->getMessage();
-                                $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
-                                    'code' => 'HANDLER_ERROR',
-                                    'error' => $e->getMessage(),
-                                ]);
-
-                                // Do not leak the raw exception text to the (possibly untrusted)
-                                // requester: it can disclose internal paths, queries, or secrets. The
-                                // requester gets a generic message under the HANDLER_ERROR code; the
-                                // real detail stays server-side in lastError and the request_error event.
-                                $response = $this->errorPayload(
-                                    code: 'HANDLER_ERROR',
-                                    message: 'Internal server error',
-                                    correlationId: $this->contextCorrelationId($resolveContext()),
-                                );
-                                $errorHeaders = $this->serviceErrorHeaders('500', 'Internal server error');
-                            } finally {
-                                $duration = (int) max(0, hrtime(true) - $started);
-                                $endpoint->processingTimeNs += $duration;
-
-                                $this->notifyObservers('request_end', $endpoint, $message, $resolveContext, [
-                                    'duration_ns' => $duration,
-                                ]);
-                            }
-
-                            if ($response === null) {
-                                return;
-                            }
-
-                            try {
-                                $this->publishResponse($message->replyTo, $response, $errorHeaders);
-                            } catch (\JsonException $e) {
-                                // The response cannot be JSON-encoded (e.g. a handler returned binary /
-                                // non-UTF-8 data, or NAN/INF). A JsonException here would otherwise escape
-                                // the shared dispatch loop and abort delivery for every subscription on the
-                                // connection (#97). Treat it like an internal fault: record it and reply
-                                // with a controlled 500, mirroring the handler-exception path. The error
-                                // payload is plain strings, so it always encodes.
-                                $endpoint->errors++;
-                                $endpoint->lastError = $e->getMessage();
-                                $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
-                                    'code' => 'HANDLER_ERROR',
-                                    'error' => $e->getMessage(),
-                                ]);
-
-                                try {
-                                    $this->publishResponse(
-                                        $message->replyTo,
-                                        $this->errorPayload(
-                                            code: 'HANDLER_ERROR',
-                                            message: 'Internal server error',
-                                            correlationId: $this->contextCorrelationId($resolveContext()),
-                                        ),
-                                        $this->serviceErrorHeaders('500', 'Internal server error'),
-                                    );
-                                } catch (\Throwable) {
-                                    // Best effort: never let a reply-publish failure escape the loop.
-                                }
-                            } catch (\Throwable $e) {
-                                // Any OTHER reply failure - a connection-level publish error (the
-                                // connection dropped between request delivery and the reply), a
-                                // header-build failure, ... - previously escaped the subscription
-                                // callback into the shared dispatch loop, aborting delivery for every
-                                // subscription on the connection (#97). The publish path itself is
-                                // broken, so no controlled reply can be attempted either: record the
-                                // fault and move on. A request whose HANDLER already errored counted
-                                // its one error (and emitted its request_error, with the handler's
-                                // own code) above - counting the failed error-reply write again would
-                                // let $SRV.STATS report num_errors > num_requests. Only count/emit
-                                // here when the handler succeeded ($errorHeaders === null) and the
-                                // reply write is the sole fault of the request.
-                                $endpoint->lastError = $e->getMessage();
-                                if ($errorHeaders === null) {
-                                    $endpoint->errors++;
-                                    $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
-                                        'code' => 'HANDLER_ERROR',
-                                        'error' => $e->getMessage(),
-                                    ]);
-                                }
-                            }
-                        },
-                        $endpoint->queueGroup,
-                    )->await();
-
-                    $sids[] = $sid;
+                // An endpoint added while this loop runs only stores itself ($started is still false), so the loop
+                // goes on until every stored endpoint is subscribed, not over a copy taken before the first SUB.
+                $subscribed = [];
+                while (($missing = array_diff_key($this->endpoints, $subscribed)) !== []) {
+                    foreach ($missing as $key => $endpoint) {
+                        $sids[] = $this->subscribeEndpoint($endpoint);
+                        $subscribed[$key] = true;
+                    }
                 }
             } catch (\Throwable $e) {
                 // Roll back any subscriptions made so far so a retried start() is not blocked and no
@@ -423,6 +292,201 @@ final class Service
     }
 
     /**
+     * Subscribes one endpoint with the queue group stored on it and returns the sid. The subject is the endpoint's,
+     * not the key of {@see $endpoints}: PHP turns a subject of digits only ("123", a valid subject) into an int key.
+     */
+    private function subscribeEndpoint(ServiceEndpoint $endpoint): int
+    {
+        $subject = $endpoint->subject;
+
+        return $this->client->subscribe(
+            $subject,
+            function (NatsMessage $message) use ($subject, $endpoint): void {
+                $endpoint->requests++;
+                $started = hrtime(true);
+
+                // The observer context costs a header parse (see buildObserverContext)
+                // but is only consumed by observers and by error replies (correlation
+                // id), so it is resolved lazily and memoized: with no observers and a
+                // successful handler it is never built at all (#140), and every
+                // consumer on a request shares the single parse.
+                $context = null;
+                $resolveContext = function () use ($message, $subject, &$context): array {
+                    return $context ??= $this->buildObserverContext($message, $subject);
+                };
+
+                $this->notifyObservers('request_start', $endpoint, $message, $resolveContext);
+
+                $validatorFailure = null;
+                if ($endpoint->schema !== null && $this->requestValidator !== null) {
+                    try {
+                        $validationError = ($this->requestValidator)($message, $endpoint->schema);
+                    } catch (\Throwable $e) {
+                        // A validator that throws has not rejected the request, it has failed: the
+                        // request is answered as when the handler throws, below. The exception used to
+                        // escape into the read that delivered the request, so the requester got no
+                        // reply and no error was counted.
+                        $validationError = null;
+                        $validatorFailure = $e;
+                    }
+
+                    if ($validationError !== null) {
+                        $duration = (int) max(0, hrtime(true) - $started);
+                        $endpoint->errors++;
+                        $endpoint->lastError = $validationError;
+                        $endpoint->processingTimeNs += $duration;
+
+                        $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
+                            'code' => 'VALIDATION_ERROR',
+                            'error' => $validationError,
+                        ]);
+
+                        try {
+                            $this->publishResponse(
+                                $message->replyTo,
+                                $this->errorPayload(
+                                    code: 'VALIDATION_ERROR',
+                                    message: $validationError,
+                                    correlationId: $this->contextCorrelationId($resolveContext()),
+                                ),
+                                $this->serviceErrorHeaders('400', $validationError),
+                            );
+                        } catch (\Throwable) {
+                            // Schema-rejected traffic is often hostile, and this reply
+                            // path is remotely reachable: an encode/publish failure here
+                            // must never escape the shared dispatch loop (#97) - it would
+                            // abort delivery of buffered frames for every subscription on
+                            // the connection. Best effort: the rejection stands unreplied.
+                        }
+
+                        // Emit the terminal request_end on the rejection path too, so an
+                        // observer that opened a span/timer/gauge on request_start does not
+                        // leak it for schema-rejected (often hostile) traffic.
+                        $this->notifyObservers('request_end', $endpoint, $message, $resolveContext, [
+                            'duration_ns' => $duration,
+                        ]);
+
+                        return;
+                    }
+                }
+
+                $errorHeaders = null;
+
+                try {
+                    if ($validatorFailure !== null) {
+                        // Handled by the catches below, which answer a handler's failure.
+                        throw $validatorFailure;
+                    }
+
+                    $response = ($this->handlers[$subject])($message);
+                } catch (ServiceError $serviceError) {
+                    // The handler (or the request validator) explicitly chose to fail with a custom
+                    // code/description (and optional body). Honor it verbatim - this is a deliberate
+                    // error reply, not an internal fault, so the chosen detail IS sent to the caller.
+                    $endpoint->errors++;
+                    $endpoint->lastError = $serviceError->description;
+                    $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
+                        'code' => $serviceError->serviceErrorCode,
+                        'error' => $serviceError->description,
+                    ]);
+
+                    $response = $serviceError->body ?? $this->errorPayload(
+                        code: $serviceError->serviceErrorCode,
+                        message: $serviceError->description,
+                        correlationId: $this->contextCorrelationId($resolveContext()),
+                    );
+                    $errorHeaders = $this->serviceErrorHeaders(
+                        $serviceError->serviceErrorCode,
+                        $serviceError->description,
+                    );
+                } catch (\Throwable $e) {
+                    $endpoint->errors++;
+                    $endpoint->lastError = $e->getMessage();
+                    $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
+                        'code' => 'HANDLER_ERROR',
+                        'error' => $e->getMessage(),
+                    ]);
+
+                    // Do not leak the raw exception text to the (possibly untrusted)
+                    // requester: it can disclose internal paths, queries, or secrets. The
+                    // requester gets a generic message under the HANDLER_ERROR code; the
+                    // real detail stays server-side in lastError and the request_error event.
+                    $response = $this->errorPayload(
+                        code: 'HANDLER_ERROR',
+                        message: 'Internal server error',
+                        correlationId: $this->contextCorrelationId($resolveContext()),
+                    );
+                    $errorHeaders = $this->serviceErrorHeaders('500', 'Internal server error');
+                } finally {
+                    $duration = (int) max(0, hrtime(true) - $started);
+                    $endpoint->processingTimeNs += $duration;
+
+                    $this->notifyObservers('request_end', $endpoint, $message, $resolveContext, [
+                        'duration_ns' => $duration,
+                    ]);
+                }
+
+                if ($response === null) {
+                    return;
+                }
+
+                try {
+                    $this->publishResponse($message->replyTo, $response, $errorHeaders);
+                } catch (\JsonException $e) {
+                    // The response cannot be JSON-encoded (e.g. a handler returned binary /
+                    // non-UTF-8 data, or NAN/INF). A JsonException here would otherwise escape
+                    // the shared dispatch loop and abort delivery for every subscription on the
+                    // connection (#97). Treat it like an internal fault: record it and reply
+                    // with a controlled 500, mirroring the handler-exception path. The error
+                    // payload is plain strings, so it always encodes.
+                    $endpoint->errors++;
+                    $endpoint->lastError = $e->getMessage();
+                    $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
+                        'code' => 'HANDLER_ERROR',
+                        'error' => $e->getMessage(),
+                    ]);
+
+                    try {
+                        $this->publishResponse(
+                            $message->replyTo,
+                            $this->errorPayload(
+                                code: 'HANDLER_ERROR',
+                                message: 'Internal server error',
+                                correlationId: $this->contextCorrelationId($resolveContext()),
+                            ),
+                            $this->serviceErrorHeaders('500', 'Internal server error'),
+                        );
+                    } catch (\Throwable) {
+                        // Best effort: never let a reply-publish failure escape the loop.
+                    }
+                } catch (\Throwable $e) {
+                    // Any OTHER reply failure - a connection-level publish error (the
+                    // connection dropped between request delivery and the reply), a
+                    // header-build failure, ... - previously escaped the subscription
+                    // callback into the shared dispatch loop, aborting delivery for every
+                    // subscription on the connection (#97). The publish path itself is
+                    // broken, so no controlled reply can be attempted either: record the
+                    // fault and move on. A request whose HANDLER already errored counted
+                    // its one error (and emitted its request_error, with the handler's
+                    // own code) above - counting the failed error-reply write again would
+                    // let $SRV.STATS report num_errors > num_requests. Only count/emit
+                    // here when the handler succeeded ($errorHeaders === null) and the
+                    // reply write is the sole fault of the request.
+                    $endpoint->lastError = $e->getMessage();
+                    if ($errorHeaders === null) {
+                        $endpoint->errors++;
+                        $this->notifyObservers('request_error', $endpoint, $message, $resolveContext, [
+                            'code' => 'HANDLER_ERROR',
+                            'error' => $e->getMessage(),
+                        ]);
+                    }
+                }
+            },
+            $endpoint->queueGroup,
+        )->await();
+    }
+
+    /**
      * Stops service subscriptions.
      *
      * @return Future<void>
@@ -430,6 +494,12 @@ final class Service
     public function stop(): Future
     {
         return async(function (): void {
+            // Before the first await: an addEndpoint() from here on only stores, and one whose SUB is still being
+            // written sees the new generation and releases its own sid.
+            $this->started = false;
+            $this->runGeneration++;
+            $this->stopsRunning++;
+
             try {
                 foreach ($this->subscriptionSids as $sid) {
                     try {
@@ -444,6 +514,7 @@ final class Service
                 // Always clear state so a subsequent start() can re-subscribe cleanly.
                 $this->subscriptionSids = [];
                 $this->started = false;
+                $this->stopsRunning--;
                 $this->markDone();
             }
         });
@@ -481,6 +552,12 @@ final class Service
     public function drain(): Future
     {
         return async(function (): void {
+            // As in stop(), before the first await.
+            $wasStarted = $this->started;
+            $this->started = false;
+            $this->runGeneration++;
+            $this->stopsRunning++;
+
             try {
                 foreach ($this->subscriptionSids as $sid) {
                     try {
@@ -490,7 +567,7 @@ final class Service
                     }
                 }
 
-                if ($this->started) {
+                if ($wasStarted) {
                     try {
                         // Flush so the UNSUBs are processed server-side before we consider the drain
                         // complete (no new request will be delivered after this resolves). What its reads
@@ -504,6 +581,7 @@ final class Service
             } finally {
                 $this->subscriptionSids = [];
                 $this->started = false;
+                $this->stopsRunning--;
                 $this->markDone();
             }
         });

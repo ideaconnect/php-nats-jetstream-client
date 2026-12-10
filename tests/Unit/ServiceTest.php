@@ -7,16 +7,20 @@ namespace IDCT\NATS\Tests\Unit;
 use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\DeferredCancellation;
+use Amp\Future;
 use Amp\TimeoutCancellation;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsMessage;
+use IDCT\NATS\Exception\ConnectionException;
+use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Services\BasicJsonSchemaValidator;
 use IDCT\NATS\Services\Service;
 use IDCT\NATS\Services\ServiceEndpoint;
 use IDCT\NATS\Services\ServiceEndpointHandlerInterface;
+use IDCT\NATS\Tests\Support\CompletionHoldingTransport;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
@@ -812,6 +816,476 @@ final class ServiceTest extends TestCase
         $writes = implode('', $transport->writes);
         self::assertStringContainsString("UNSUB 1\r\n", $writes);
         self::assertStringContainsString("UNSUB 13\r\n", $writes);
+    }
+
+    /**
+     * Connects a client on the transport and starts the service "svc" with one endpoint, svc.early: the discovery
+     * subscriptions take the sids 1-12, svc.early 13, so the first endpoint added after start() gets 14 (#348).
+     *
+     * @return array{NatsClient, Service}
+     */
+    private function startServiceWithAnEarlyEndpoint(FakeTransport $transport): array
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+        $service->start()->await();
+
+        return [$client, $service];
+    }
+
+    /**
+     * The sids of the SUBs written so far for the subject that no UNSUB has released (#348).
+     *
+     * @return list<string>
+     */
+    private static function sidsStillSubscribedFor(FakeTransport $transport, string $subject): array
+    {
+        $writes = implode('', $transport->writes);
+        preg_match_all('/(?<!UN)SUB ' . preg_quote($subject, '/') . ' (?:\S+ )?(\d+)\r\n/', $writes, $subscribed);
+        preg_match_all('/UNSUB (\d+)\r\n/', $writes, $released);
+
+        return array_values(array_diff($subscribed[1], $released[1]));
+    }
+
+    /**
+     * An endpoint added to a started service is subscribed before addEndpoint() returns, once, with its queue group,
+     * without subscribing the earlier endpoint again; a request to it gets the handler's reply, and INFO lists it
+     * (#348). It used to be listed by INFO and STATS while nothing subscribed it.
+     */
+    public function testAddEndpointOnAStartedServiceSubscribesItBeforeReturning(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [$client, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        // The request and the INFO request arrive only once the late SUB is on the wire, as a server sends them.
+        $transport->enqueueOnWriteContaining["SUB svc.late q 14\r\n"] = [
+            "MSG svc.late 14 _INBOX.req 5\r\nhello\r\n",
+            "MSG \$SRV.INFO.svc 5 _INBOX.info 0\r\n\r\n",
+        ];
+
+        $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(1, substr_count($writes, 'SUB svc.late '));
+        self::assertStringContainsString("SUB svc.late q 14\r\n", $writes);
+        self::assertSame(1, substr_count($writes, 'SUB svc.early '));
+
+        $client->processIncoming()->await();
+        $client->processIncoming()->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertStringContainsString("PUB _INBOX.req 10\r\nlate:hello\r\n", $writes);
+        self::assertStringContainsString('PUB _INBOX.info ', $writes);
+        self::assertStringContainsString('"subject":"svc.late"', $writes);
+    }
+
+    /**
+     * A late subscribe that the client refuses (a subject with whitespace) makes addEndpoint() throw, and leaves
+     * nothing behind: INFO and STATS list only the earlier endpoint, and the same subject fails the same way again
+     * instead of being "already registered" (#348).
+     */
+    public function testAddEndpointWhoseLateSubscribeIsRefusedThrowsAndLeavesNothingBehind(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [$client, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+
+        $this->assertLateAddFailsTwiceAndLeavesNothingBehind($service, 'svc.bad subject', ProtocolException::class, 'Subject must not contain whitespace');
+        self::assertStringNotContainsString('SUB svc.bad', implode('', $transport->writes));
+
+        $transport->pushReadChunk("MSG \$SRV.INFO.svc 5 _INBOX.info 0\r\n\r\n");
+        $client->processIncoming()->await();
+        $writes = implode('', $transport->writes);
+        self::assertStringContainsString('PUB _INBOX.info ', $writes);
+        self::assertStringContainsString('"subject":"svc.early"', $writes);
+        self::assertStringNotContainsString('svc.bad', $writes);
+    }
+
+    /**
+     * A late subscribe on a client closed after start() makes addEndpoint() throw "Connection is not open" and leaves
+     * nothing behind, twice in a row (#348).
+     */
+    public function testAddEndpointOnAStartedServiceWhoseClientIsClosedThrowsAndLeavesNothingBehind(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [$client, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $client->disconnect()->await();
+
+        $this->assertLateAddFailsTwiceAndLeavesNothingBehind($service, 'svc.late', ConnectionException::class, 'Connection is not open');
+        self::assertStringNotContainsString('SUB svc.late', implode('', $transport->writes));
+    }
+
+    /**
+     * @param class-string<\Throwable> $expectedClass
+     */
+    private function assertLateAddFailsTwiceAndLeavesNothingBehind(Service $service, string $subject, string $expectedClass, string $expectedMessage): void
+    {
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $thrown = null;
+            try {
+                $service->addEndpoint('late', $subject, static fn(NatsMessage $message): string => 'late:' . $message->payload);
+            } catch (\Throwable $e) {
+                $thrown = $e;
+            }
+
+            self::assertInstanceOf($expectedClass, $thrown, 'attempt ' . $attempt);
+            self::assertStringContainsString($expectedMessage, $thrown->getMessage(), 'attempt ' . $attempt);
+            self::assertSame(
+                ['svc.early'],
+                array_column($service->statsSnapshot()['endpoints'], 'subject'),
+                'attempt ' . $attempt,
+            );
+        }
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(Service): void, string}>
+     */
+    public static function lateEndpointRegistrations(): iterable
+    {
+        yield 'Service::addEndpoint()' => [
+            static function (Service $service): void {
+                $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+            },
+            'svc.late',
+        ];
+
+        yield 'ServiceGroup::addEndpoint()' => [
+            static function (Service $service): void {
+                $service->addGroup('g')->addEndpoint('late', 'late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+            },
+            'g.late',
+        ];
+    }
+
+    /**
+     * stop() releases an endpoint added after start(), and the next start() subscribes it exactly once, with the
+     * other endpoints; also for an endpoint added through a group (#348).
+     *
+     * @param \Closure(Service): void $addLate
+     */
+    #[DataProvider('lateEndpointRegistrations')]
+    public function testStopReleasesALateEndpointAndTheNextStartSubscribesItOnce(\Closure $addLate, string $subject): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+
+        $addLate($service);
+        self::assertStringContainsString("SUB {$subject} q 14\r\n", implode('', $transport->writes));
+
+        $service->stop()->await();
+        self::assertStringContainsString("UNSUB 14\r\n", implode('', $transport->writes));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, $subject));
+
+        $service->start()->await();
+
+        // Discovery takes the sids 15-26 again, svc.early 27, the late endpoint 28.
+        $writes = implode('', $transport->writes);
+        self::assertSame(2, substr_count($writes, "SUB {$subject} "));
+        self::assertStringContainsString("SUB {$subject} q 28\r\n", $writes);
+        self::assertSame(2, substr_count($writes, 'SUB svc.early '));
+        self::assertSame(['28'], self::sidsStillSubscribedFor($transport, $subject));
+    }
+
+    /**
+     * The late SUB uses the queue group stored on the endpoint, never addEndpoint()'s raw argument: null and '' both
+     * subscribe without one, a name subscribes with it (#348).
+     */
+    public function testAddEndpointOnAStartedServiceSubscribesWithTheStoredQueueGroup(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        $service->addEndpoint('n', 'svc.n', $handler, null);
+        $service->addEndpoint('e', 'svc.e', $handler, '');
+        $service->addEndpoint('c', 'svc.c', $handler, 'custom');
+
+        $writes = implode('', $transport->writes);
+        self::assertStringContainsString("SUB svc.n 14\r\n", $writes);
+        self::assertStringContainsString("SUB svc.e 15\r\n", $writes);
+        self::assertStringContainsString("SUB svc.c custom 16\r\n", $writes);
+    }
+
+    /**
+     * An endpoint added while start() is subscribing the endpoints stored before it is subscribed by that start(),
+     * once, and released by stop() (#348). start() used to go over a copy of the endpoints taken before its first SUB,
+     * while addEndpoint() only stored it, so it was never subscribed.
+     */
+    public function testEndpointAddedWhileStartIsSubscribingIsSubscribedByThatStart(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+        $transport->onWrite = static function (string $bytes) use ($service): array {
+            if (str_contains($bytes, 'SUB svc.early ')) {
+                $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+            }
+
+            return [];
+        };
+
+        $service->start()->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(1, substr_count($writes, 'SUB svc.late '));
+        self::assertStringContainsString("SUB svc.late q 14\r\n", $writes);
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.late'));
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(Service): Future<void>}>
+     */
+    public static function waysToStopAService(): iterable
+    {
+        yield 'stop()' => [static fn(Service $service): Future => $service->stop()];
+        yield 'drain()' => [static fn(Service $service): Future => $service->drain()];
+    }
+
+    /**
+     * A late subscribe that stop() or drain() overtakes (begun before them, its SUB still being written) is released
+     * by addEndpoint() itself, so nothing stays subscribed while the service is stopped, and the next start()
+     * subscribes the endpoint once (#348). Its sid would otherwise land in the list after the stop has read and
+     * cleared it.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testLateSubscribeThatAStopOvertakesIsReleased(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        // Answers drain()'s flush; stop() sends no PING.
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $adding = async(static function () use ($service): void {
+            $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+        });
+        $stop($service)->await();
+        $adding->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(1, substr_count($writes, 'SUB svc.late '), 'the late SUB was on its way when the stop began');
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.late'));
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->start()->await();
+        self::assertSame(2, substr_count(implode('', $transport->writes), 'SUB svc.late '));
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, 'svc.late'));
+    }
+
+    /**
+     * An endpoint added while stop() or drain() is releasing the subscriptions is only stored: nothing stays
+     * subscribed while the service is stopped, and the next start() subscribes it once (#348).
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testEndpointAddedWhileAStopReleasesTheSubscriptionsIsOnlyStored(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $adding = null;
+        $transport->onWrite = static function (string $bytes) use ($service, &$adding): array {
+            if (str_contains($bytes, "UNSUB 13\r\n")) {
+                $adding = async(static function () use ($service): void {
+                    $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+                });
+            }
+
+            return [];
+        };
+
+        $stop($service)->await();
+        self::assertInstanceOf(Future::class, $adding);
+        $adding->await();
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.late'));
+
+        $service->start()->await();
+        self::assertCount(1, self::sidsStillSubscribedFor($transport, 'svc.late'));
+        self::assertSame(
+            ['svc.early', 'svc.late'],
+            array_column($service->statsSnapshot()['endpoints'], 'subject'),
+        );
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function beforeAndAfterStart(): iterable
+    {
+        yield 'before start()' => [false];
+        yield 'after start()' => [true];
+    }
+
+    /**
+     * An unsupported handler (an object that is neither callable nor a handler) makes addEndpoint() throw before
+     * anything is stored: STATS lists only the earlier endpoint and no SUB is written for its subject (#348). The
+     * endpoint used to be stored before the handler was resolved, so it stayed listed, its subject taken, and start()
+     * subscribed it.
+     */
+    #[DataProvider('beforeAndAfterStart')]
+    public function testAddEndpointWithAnUnsupportedHandlerStoresNothing(bool $startFirst): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+        if ($startFirst) {
+            $service->start()->await();
+        }
+
+        $thrown = null;
+        try {
+            $service->addEndpoint('bad', 'svc.bad', new ServiceTestInvalidClassHandler());
+        } catch (\InvalidArgumentException $e) {
+            $thrown = $e;
+        }
+
+        if (!$startFirst) {
+            $service->start()->await();
+        }
+
+        self::assertInstanceOf(\InvalidArgumentException::class, $thrown);
+        self::assertStringContainsString('Unsupported service endpoint handler', $thrown->getMessage());
+        self::assertSame(['svc.early'], array_column($service->statsSnapshot()['endpoints'], 'subject'));
+        self::assertStringNotContainsString('SUB svc.bad', implode('', $transport->writes));
+    }
+
+    /**
+     * An endpoint on a subject of digits only ("123", a valid subject) is subscribed and answers a request (#348).
+     * PHP stores such an array key as an int, and start() passed it to subscribe(string) and failed with a TypeError.
+     */
+    public function testEndpointOnASubjectOfDigitsOnlyIsSubscribedAndAnswers(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+        $transport->enqueueOnWriteContaining["SUB 123 q 13\r\n"] = ["MSG 123 13 _INBOX.req 5\r\nhello\r\n"];
+
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('digits', '123', static fn(NatsMessage $message): string => 'digits:' . $message->payload);
+        $service->start()->await();
+        $client->processIncoming()->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertStringContainsString("SUB 123 q 13\r\n", $writes);
+        self::assertStringContainsString("PUB _INBOX.req 12\r\ndigits:hello\r\n", $writes);
+    }
+
+    /**
+     * A start() called while stop() or drain() is still releasing the subscriptions returns at once, so nothing is
+     * left subscribed once the next stop() is done (#348 review). With $started cleared before the stop's first
+     * await, such a start() subscribed everything, the stop's finally then forgot those sids, and no later stop()
+     * released them.
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testStartDuringAStopLeavesNothingSubscribedAfterTheNextStop(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $stopping = $stop($service);
+        $service->start()->await();
+        $stopping->await();
+        $service->stop()->await();
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
+     * The same with a stop() whose last UNSUB (svc.early's sid 13) completes only after the start() called meanwhile
+     * has ended: nothing is left subscribed once the next stop() is done (#348 review).
+     */
+    public function testStartDuringAStopWhoseLastUnsubIsHeldLeavesNothingSubscribedAfterTheNextStop(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $holding = new CompletionHoldingTransport($transport);
+        $client = $this->own(new NatsClient(new NatsOptions(), $holding));
+        $client->connect()->await();
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+        $service->start()->await();
+        $holding->holdCompletionOfNextWriteContaining("UNSUB 13\r\n", 0.3);
+
+        $stopping = $service->stop();
+        $service->start()->await();
+        $stopping->await();
+        $service->stop()->await();
+
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+    }
+
+    /**
+     * One late subscribe overtaken by a drain() and a stop() together releases its own sid: nothing stays subscribed
+     * after both, nor after the next start() and stop() (#348 review). Two stops that each moved the run generation
+     * back and forth would leave it at the value the add read, and the sid would be kept past both stops.
+     */
+    public function testLateSubscribeOvertakenByADrainAndAStopIsReleased(): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+
+        $adding = async(static function () use ($service): void {
+            $service->addEndpoint('late', 'svc.late', static fn(NatsMessage $message): string => 'late:' . $message->payload);
+        });
+        $draining = $service->drain();
+        $stopping = $service->stop();
+        $draining->await();
+        $stopping->await();
+        $adding->await();
+        $leftAfterTheStops = self::sidsStillSubscribedFor($transport, 'svc.late');
+
+        $service->start()->await();
+        $service->stop()->await();
+        $leftAfterARestart = self::sidsStillSubscribedFor($transport, 'svc.late');
+
+        self::assertSame([], $leftAfterTheStops);
+        self::assertSame([], $leftAfterARestart);
+    }
+
+    /**
+     * A done handler that starts the service again and awaits it restarts it after stop() or drain(), as before
+     * #348: the stop no longer counts as running when it calls the handler, so that start() subscribes everything,
+     * and the next stop() releases it (#348 review).
+     *
+     * @param \Closure(Service): Future<void> $stop
+     */
+    #[DataProvider('waysToStopAService')]
+    public function testDoneHandlerThatAwaitsStartRestartsTheService(\Closure $stop): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        [, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
+        $calls = 0;
+        $service->onDone(static function (Service $service) use (&$calls): void {
+            if ($calls++ === 0) {
+                $service->start()->await();
+            }
+        });
+
+        $stop($service)->await();
+        // Discovery takes the sids 14-25 again, svc.early 26.
+        self::assertSame(['26'], self::sidsStillSubscribedFor($transport, 'svc.early'));
+
+        $service->stop()->await();
+        self::assertSame([], self::sidsStillSubscribedFor($transport, 'svc.early'));
+        self::assertSame(2, $calls);
     }
 
     /**
