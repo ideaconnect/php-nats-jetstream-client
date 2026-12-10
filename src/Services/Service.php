@@ -664,6 +664,11 @@ final class Service
     /**
      * Returns current service statistics payload.
      *
+     * Each endpoint's `queue_group` is `null` when it has no queue group, and `last_error` is `null`
+     * before the endpoint has failed; {@see encodeDiscoveryPayload()} sends `''` for both on the
+     * `$SRV.STATS` wire reply (#349). This method itself is unchanged and keeps returning `null` to
+     * PHP callers.
+     *
      * @return array<string,mixed>
      */
     public function statsSnapshot(): array
@@ -909,16 +914,33 @@ final class Service
      * the wire boundary only, so {@see statsSnapshot()} keeps returning plain arrays to PHP callers.
      * The ObjectStore twin of this interop class was #109 and #299.
      *
+     * Also turns a top-level `description` and, per endpoint, `queue_group` and `last_error` from
+     * `null` into `''` when the key is present: ADR-32 types all three as `string`, and async-nats
+     * 0.53.0 refuses a JSON `null` there (#349). A missing key is left missing, and every other
+     * `null` in the payload (a declared schema, custom stats `data`) is left alone.
+     *
      * @param array<string,mixed> $payload
      */
     private function encodeDiscoveryPayload(array $payload): string
     {
+        if (array_key_exists('description', $payload) && $payload['description'] === null) {
+            $payload['description'] = '';
+        }
+
         if (is_array($payload['metadata'] ?? null) && array_is_list($payload['metadata'])) {
             $payload['metadata'] = (object) $payload['metadata'];
         }
 
         if (isset($payload['endpoints']) && is_array($payload['endpoints'])) {
             foreach ($payload['endpoints'] as $index => $endpoint) {
+                if (is_array($endpoint) && array_key_exists('queue_group', $endpoint) && $endpoint['queue_group'] === null) {
+                    $payload['endpoints'][$index]['queue_group'] = '';
+                }
+
+                if (is_array($endpoint) && array_key_exists('last_error', $endpoint) && $endpoint['last_error'] === null) {
+                    $payload['endpoints'][$index]['last_error'] = '';
+                }
+
                 if (is_array($endpoint) && is_array($endpoint['metadata'] ?? null) && array_is_list($endpoint['metadata'])) {
                     $payload['endpoints'][$index]['metadata'] = (object) $endpoint['metadata'];
                 }

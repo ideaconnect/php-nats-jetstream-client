@@ -663,6 +663,96 @@ final class NatsClientIntegrationTest extends TestCase
     }
 
     /**
+     * #349: ADR-32 types description/queue_group/last_error as strings, and async-nats 0.53.0
+     * refuses a JSON null there. Against a real server, a service without a description and
+     * endpoints on the default queue group and an explicit null queue group must send "" for all
+     * three fields on the wire, never null.
+     */
+    public function testServiceDiscoverySendsEmptyStringNotNull(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = bin2hex(random_bytes(3));
+        $serviceName = 'svc-' . $suffix;
+        $subjectDefault = 'svc.' . $suffix . '.default';
+        $subjectNull = 'svc.' . $suffix . '.null';
+
+        $serviceClient = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $requester = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+
+        $serviceClient->connect()->await();
+        $requester->connect()->await();
+
+        $service = $serviceClient->service($serviceName, '1.0.0')
+            ->addEndpoint('default-qg', $subjectDefault, static fn(NatsMessage $message): string => 'ok:' . $message->payload)
+            ->addEndpoint('null-qg', $subjectNull, static fn(NatsMessage $message): string => 'ok:' . $message->payload, queueGroup: null);
+        $service->start()->await();
+
+        $servicePumpCancellation = new DeferredCancellation();
+        $servicePump = async(static function () use ($serviceClient, $servicePumpCancellation): void {
+            $cancellation = $servicePumpCancellation->getCancellation();
+
+            try {
+                while (!$cancellation->isRequested()) {
+                    $serviceClient->processIncoming($cancellation)->await();
+                }
+            } catch (CancelledException) {
+            }
+        });
+
+        try {
+            $subjects = [
+                '$SRV.INFO.' . $serviceName,
+                '$SRV.STATS.' . $serviceName,
+            ];
+
+            $responses = [];
+            foreach ($subjects as $discoverySubject) {
+                $response = null;
+                for ($attempt = 0; $attempt < 10; $attempt++) {
+                    try {
+                        $response = $requester->request($discoverySubject, '', 2_000)->await();
+                        break;
+                    } catch (NatsException $e) {
+                        if ($attempt === 9 || !str_contains($e->getMessage(), 'No responders')) {
+                            throw $e;
+                        }
+
+                        delay(0.1);
+                    }
+                }
+
+                self::assertInstanceOf(NatsMessage::class, $response);
+                /** @var NatsMessage $responseMessage */
+                $responseMessage = $response;
+                $decoded = json_decode((string) $responseMessage->payload, true);
+
+                self::assertIsArray($decoded);
+                $responses[$discoverySubject] = $decoded;
+            }
+        } finally {
+            $servicePumpCancellation->cancel();
+            $servicePump->await();
+        }
+
+        $info = $responses['$SRV.INFO.' . $serviceName] ?? null;
+        self::assertIsArray($info);
+        self::assertSame('', $info['description'] ?? null);
+        self::assertIsArray($info['endpoints'] ?? null);
+        self::assertSame(['q', ''], array_column($info['endpoints'], 'queue_group'));
+
+        $stats = $responses['$SRV.STATS.' . $serviceName] ?? null;
+        self::assertIsArray($stats);
+        self::assertIsArray($stats['endpoints'] ?? null);
+        self::assertSame(['q', ''], array_column($stats['endpoints'], 'queue_group'));
+        self::assertSame(['', ''], array_column($stats['endpoints'], 'last_error'));
+
+        $service->stop()->await();
+        $requester->disconnect()->await();
+        $serviceClient->disconnect()->await();
+    }
+
+    /**
      * Verifies service dispatches correctly across multiple registered endpoints.
      */
     public function testServiceMultipleEndpoints(): void
