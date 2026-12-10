@@ -165,11 +165,8 @@ final class Service
         } else {
             // A stop() or drain() began while the SUB was written and has released the sids it found: this one would
             // stay subscribed while the service is stopped, and be subscribed a second time by the next start().
-            try {
-                $this->client->unsubscribe($sid)->await();
-            } catch (\Throwable) {
-                // Best effort, as in stop(): the connection may already be gone.
-            }
+            // unsubscribe() does not throw: on a closed or broken connection it only releases the local state.
+            $this->client->unsubscribe($sid)->await();
         }
 
         return $this;
