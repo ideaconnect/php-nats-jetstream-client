@@ -28,15 +28,21 @@ of the next release that names the release and the entry it corrects.
   the consumer unpaused without a word, and on any release for a create-or-update of an existing consumer that has
   no pause, which the server leaves as it is. Change a pause with `pauseConsumer()`.
 
+### Added
+
+- `[feature]` The `consumer_pause` key of `FeatureSupport::REQUIREMENTS` (2.11), a JetStream API feature like
+  `consumer_reset`, and `pause_until` among its config fields: `FeatureSupport::requiredVersion()` answers
+  `"2.11"` for both (#360).
+
 ### Fixed
 
 - `[bugfix]` `createConsumer(..., ['pause_until' => ...])` on a server before NATS 2.11 returned an unpaused
   consumer that delivered at once, instead of failing like every other version-gated config field (#266) does
-  (#360). `pause_until` is now in `FeatureSupport::CONFIG_FIELDS` (2.11), and `pauseConsumer()`/`resumeConsumer()`
-  are documented with the `consumer_pause` API feature (2.11): a server before that does not answer
-  `$JS.API.CONSUMER.PAUSE` at all, so the call fails with the request timeout, as it already did. Also documented:
-  a create-or-update of an existing consumer never changes its pause, on every release, which is the server's own
-  rule, not a version gap.
+  (#360). `pause_until` is now one of the config fields of `FeatureSupport::REQUIREMENTS` (2.11), and
+  `pauseConsumer()`/`resumeConsumer()` are documented with the `consumer_pause` API feature (2.11): a server
+  before that does not answer `$JS.API.CONSUMER.PAUSE` at all, so the call fails with the request timeout, as it
+  already did. Also documented: a create-or-update of an existing consumer never changes its pause, on every
+  release, which is the server's own rule, not a version gap.
 
 ## [2.46.0] - 2026-12-11
 

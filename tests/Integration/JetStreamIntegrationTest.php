@@ -2353,7 +2353,7 @@ final class JetStreamIntegrationTest extends TestCase
 
     /**
      * Verifies createConsumer() with pause_until (NATS 2.11+, #360): creating a new consumer paused
-     * suppresses pull delivery until the server confirms the field, and creating an already-existing,
+     * comes back with a reply that confirms the field, and a pull gets nothing, and creating an already-existing,
      * unpaused consumer again with pause_until throws UnsupportedFeatureException, since a create-or-
      * update never changes a consumer's pause - the consumer is left as it was, without a pause.
      */

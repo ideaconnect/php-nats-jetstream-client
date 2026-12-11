@@ -2005,7 +2005,7 @@ call (the consumer exists without a pause); creating an already-paused consumer 
 still ahead or already past, succeeds and keeps the old pause. Change a pause with `pauseConsumer()` /
 `resumeConsumer()`, not by creating the consumer again.
 
-_Verified by: [FeatureSupportTest](tests/Unit/FeatureSupportTest.php); [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testPauseConsumerSendsCorrectPayload`, `testResumeConsumerSendsEmptyBody`, `testCreateConsumerFailsWhenReplyDropsPauseUntil`, `testCreateConsumerWithPauseUntilSucceedsWhenReplyConfirmsIt`); [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamPauseAndResumeConsumer`, `testCreateConsumerWithPauseUntil`, `testCreateConsumerWithPauseUntilOnAnExistingUnpausedConsumer`); [features/jetstream-core/consumer_helpers.feature](features/jetstream-core/consumer_helpers.feature)._
+_Verified by: [FeatureSupportTest](tests/Unit/FeatureSupportTest.php) (`testRequestedFieldsForPauseUntil`, `testAssertHonoredForPauseUntil`); [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testPauseConsumerSendsCorrectPayload`, `testResumeConsumerSendsEmptyBody`, `testCreateConsumerFailsWhenReplyDropsPauseUntil`, `testCreateConsumerWithPauseUntilSucceedsWhenReplyConfirmsIt`); [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamPauseAndResumeConsumer`, `testJetStreamCreateConsumerWithPauseUntil`); [features/jetstream-core/consumer_helpers.feature](features/jetstream-core/consumer_helpers.feature)._
 
 ```php
 <?php
