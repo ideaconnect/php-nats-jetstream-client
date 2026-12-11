@@ -168,7 +168,9 @@ a server without a feature shows up depends on the feature:
   config matches the request, and the dropped field can make it match, so it may hold messages from
   before the call. A reply without a config confirms nothing (`... the state of stream "X" is unknown
   ...`). Either way, inspect it (`getStream()`, `getConsumer()`) before you change or delete it, and do
-  not delete it as a rollback.
+  not delete it as a rollback. `pause_until` also fails on any release when the call updates an existing
+  consumer that has no pause, because a create-or-update never changes a consumer's pause (see
+  [Consumer Pause/Resume](#consumer-pauseresume)).
 
   A strict server's own `unknown field "X"` rejection is mapped to the same exception (nothing was set
   up then). Each carries the feature name, the required version, and the version the connected server
@@ -188,6 +190,10 @@ a server without a feature shows up depends on the feature:
   with an `UnsupportedFeatureException` for the feature `direct_get_batch`. KV `getAll()` and Object
   Store `list()` always try the batched request first, and fall back to one Direct Get per key or
   object on that exception, as they do on a stream without `allow_direct`.
+- **Consumer pause** (`pauseConsumer()`, `resumeConsumer()`): a server before 2.11 does not answer
+  `$JS.API.CONSUMER.PAUSE` at all. The request is sent whatever version INFO reports, so on such a
+  server the call waits out the request timeout and fails with a `TimeoutException`. See
+  [Consumer Pause/Resume](#consumer-pauseresume) for `pause_until` and the create-or-update rule.
 - **Consumer reset** (`resetConsumer()`): a server before 2.14 does not answer
   `$JS.API.CONSUMER.RESET` at all. The request is sent whatever version INFO reports, so on such a
   server the call waits out the request timeout and fails with a `TimeoutException`, as it does on 2.14
@@ -211,6 +217,7 @@ a server without a feature shows up depends on the feature:
 | Subject delete markers | KV/Object Store `watch()`/`get()` (handled automatically) | 2.11 | `subject_delete_marker_ttl`, `Nats-Marker-Reason` |
 | Pull priority groups | `fetchBatch(..., $pull)`, `PullConsumerIterator::setGroup/setPriority/...`, `unpinConsumer()` | 2.11 (`prioritized` 2.12) | `priority_groups`/`priority_policy`, `Nats-Pin-Id` |
 | Batched / multi Direct Get | `directGetBatch()`, `directGetLastForSubjects()` | 2.11 | `allow_direct` |
+| Consumer pause | `pauseConsumer()`, `resumeConsumer()`, `createConsumer(..., ['pause_until' => ...])` | 2.11 | `pause_until`, `$JS.API.CONSUMER.PAUSE` |
 | Scheduled publishing, one-off `@at` | `publishScheduled()` (with `scheduleTtl`), `Schedule::at/atTimestamp` | 2.12 | `allow_msg_schedules`, `Nats-Schedule`, `Nats-Schedule-Target`, `Nats-Schedule-TTL` |
 | Scheduled publishing, recurring (`@every`/cron/aliases), `timeZone`, `source`, `rollup` | `publishScheduled()`, `Schedule::every/cron/predefined` | 2.14 | `allow_msg_schedules`, `Nats-Schedule-Time-Zone`, `Nats-Schedule-Source`, `Nats-Schedule-Rollup` |
 | Atomic batch publish | `batch()` -> `BatchPublisher` | 2.12 | `allow_atomic`, `Nats-Batch-*` |
@@ -241,7 +248,7 @@ try {
 }
 ```
 
-You can also query the requirement programmatically: `IDCT\NATS\JetStream\FeatureSupport::requiredVersion('allow_atomic')` returns `"2.12"`, and `requiredVersion('schedule_every')` returns `"2.14"` (likewise `schedule_cron`, `schedule_source`, `schedule_time_zone` and `schedule_rollup`), and the API features answer too: `requiredVersion('direct_get_batch')` is `"2.11"` (the version its `UnsupportedFeatureException` names) and `requiredVersion('consumer_reset')` is `"2.14"`. `FeatureSupport::requestedFields($config)` lists the version-gated fields a stream or consumer config asks for (config fields only: the `schedule_*` scheduler features and the API features are never among them). `FeatureSupport::serverIsOlderThan()` and `JetStreamContext::supportsBatchedDirectGet()` compare the connected server's INFO version and are deprecated by ADR-44: the library no longer calls them, and they will be removed in the next major release. To check what the servers support, read `accountInfo()->apiLevel` (above).
+You can also query the requirement programmatically: `IDCT\NATS\JetStream\FeatureSupport::requiredVersion('allow_atomic')` returns `"2.12"`, and `requiredVersion('schedule_every')` returns `"2.14"` (likewise `schedule_cron`, `schedule_source`, `schedule_time_zone` and `schedule_rollup`), and the API features answer too: `requiredVersion('direct_get_batch')` is `"2.11"` (the version its `UnsupportedFeatureException` names), `requiredVersion('consumer_pause')` is `"2.11"` and `requiredVersion('consumer_reset')` is `"2.14"`. `FeatureSupport::requestedFields($config)` lists the version-gated fields a stream or consumer config asks for (config fields only: the `schedule_*` scheduler features and the API features are never among them). `FeatureSupport::serverIsOlderThan()` and `JetStreamContext::supportsBatchedDirectGet()` compare the connected server's INFO version and are deprecated by ADR-44: the library no longer calls them, and they will be removed in the next major release. To check what the servers support, read `accountInfo()->apiLevel` (above).
 
 ## PHP Support Policy
 
@@ -1986,7 +1993,19 @@ the server-side ephemeral consumer to expire on its own instead of deleting it.
 
 > 📄 **Runnable example:** [`examples/consumer-pause-resume.php`](examples/consumer-pause-resume.php)
 
-_Verified by: [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testPauseConsumerSendsCorrectPayload`, `testResumeConsumerSendsEmptyBody`); [JetStreamIntegrationTest::testJetStreamPauseAndResumeConsumer](tests/Integration/JetStreamIntegrationTest.php); [features/jetstream-core/consumer_helpers.feature](features/jetstream-core/consumer_helpers.feature)._
+Pausing and resuming a consumer needs NATS server 2.11+. A consumer can also be created paused:
+`createConsumer(..., ['pause_until' => ...])` sets the `pause_until` config field, which the same 2.11+
+applies to. Before 2.11 such a create fails with an `UnsupportedFeatureException` for `pause_until`
+instead of silently delivering at once - the consumer exists, but unpaused - and `pauseConsumer()` /
+`resumeConsumer()` get no answer at all from `$JS.API.CONSUMER.PAUSE`, so they fail with a
+`TimeoutException` after the request timeout. A create-or-update of an existing consumer never changes
+its pause: the server always keeps the pause the consumer already has, whatever `pause_until` the
+request carries. Creating an unpaused consumer again with a future `pause_until` therefore fails the
+call (the consumer exists without a pause); creating an already-paused consumer again, with its pause
+still ahead or already past, succeeds and keeps the old pause. Change a pause with `pauseConsumer()` /
+`resumeConsumer()`, not by creating the consumer again.
+
+_Verified by: [FeatureSupportTest](tests/Unit/FeatureSupportTest.php); [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testPauseConsumerSendsCorrectPayload`, `testResumeConsumerSendsEmptyBody`, `testCreateConsumerFailsWhenReplyDropsPauseUntil`, `testCreateConsumerWithPauseUntilSucceedsWhenReplyConfirmsIt`); [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamPauseAndResumeConsumer`, `testCreateConsumerWithPauseUntil`, `testCreateConsumerWithPauseUntilOnAnExistingUnpausedConsumer`); [features/jetstream-core/consumer_helpers.feature](features/jetstream-core/consumer_helpers.feature)._
 
 ```php
 <?php

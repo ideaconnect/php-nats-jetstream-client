@@ -53,6 +53,9 @@ final class FeatureSupport
         'priority_groups' => '2.11',
         'priority_policy' => '2.11',
         'priority_timeout' => '2.11',
+        // The client does not read the clock, so a past time or Go's zero time also asks for the
+        // feature: `asksForFeature()` treats any non-empty, non-"none" string as a request.
+        'pause_until' => '2.11',
         'allow_msg_schedules' => '2.12',
         'allow_atomic' => '2.12',
         'allow_msg_counter' => '2.12',
@@ -83,9 +86,9 @@ final class FeatureSupport
     /**
      * Minimum NATS server version per JetStream API call (or request form) that came after the API's first
      * release. An older server does not reject such a request with an error of its own: it does not answer
-     * the consumer reset at all, so the call times out, and it answers a batched Direct Get as it would a
-     * plain one (ADR-31), which {@see JetStreamContext::directGetBatch()} reads from the reply. These keys
-     * are not config fields either.
+     * the consumer reset or the consumer pause at all, so the call times out, and it answers a batched
+     * Direct Get as it would a plain one (ADR-31), which {@see JetStreamContext::directGetBatch()} reads
+     * from the reply. These keys are not config fields either.
      *
      * @var array<string,string>
      */
@@ -95,6 +98,9 @@ final class FeatureSupport
         'direct_get_batch' => '2.11',
         // $JS.API.CONSUMER.RESET (ADR-60), JetStreamContext::resetConsumer().
         'consumer_reset' => '2.14',
+        // $JS.API.CONSUMER.PAUSE, JetStreamContext::pauseConsumer() and resumeConsumer(). Documentation
+        // only: the request is still sent whatever INFO reports (ADR-44).
+        'consumer_pause' => '2.11',
     ];
 
     /**

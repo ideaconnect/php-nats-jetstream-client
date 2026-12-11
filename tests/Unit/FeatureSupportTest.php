@@ -19,6 +19,7 @@ final class FeatureSupportTest extends TestCase
     {
         self::assertSame('2.10', FeatureSupport::requiredVersion('filter_subjects'));
         self::assertSame('2.11', FeatureSupport::requiredVersion('allow_msg_ttl'));
+        self::assertSame('2.11', FeatureSupport::requiredVersion('pause_until'));
         self::assertSame('2.12', FeatureSupport::requiredVersion('allow_atomic'));
         self::assertSame('2.14', FeatureSupport::requiredVersion('allow_batched'));
         self::assertNull(FeatureSupport::requiredVersion('not_a_real_field'));
@@ -150,7 +151,7 @@ final class FeatureSupportTest extends TestCase
         self::assertSame([], FeatureSupport::requestedFields($scheduleKeys));
         self::assertSame(['allow_msg_schedules'], FeatureSupport::requestedFields($scheduleKeys + ['allow_msg_schedules' => true]));
         self::assertSame(
-            ['filter_subjects', 'allow_msg_ttl', 'subject_delete_marker_ttl', 'priority_groups', 'priority_policy', 'priority_timeout', 'allow_msg_schedules', 'allow_atomic', 'allow_msg_counter', 'allow_batched'],
+            ['filter_subjects', 'allow_msg_ttl', 'subject_delete_marker_ttl', 'priority_groups', 'priority_policy', 'priority_timeout', 'pause_until', 'allow_msg_schedules', 'allow_atomic', 'allow_msg_counter', 'allow_batched'],
             FeatureSupport::requestedFields(array_fill_keys(array_keys(FeatureSupport::REQUIREMENTS), true)),
         );
 
@@ -165,17 +166,19 @@ final class FeatureSupportTest extends TestCase
 
     /**
      * Verifies the JetStream API features are in the registry, so every feature name an UnsupportedFeatureException
-     * of the library carries has its version there (`direct_get_batch` 2.11, #272; `consumer_reset` 2.14, #274), and
-     * that neither is a config field: a config carrying them asks for nothing, and a strict server's "unknown field"
-     * rejection of one is not mapped.
+     * of the library carries has its version there (`direct_get_batch` 2.11, #272; `consumer_pause` 2.11, #360;
+     * `consumer_reset` 2.14, #274), and that none of them is a config field: a config carrying them asks for
+     * nothing, and a strict server's "unknown field" rejection of one is not mapped.
      */
     public function testApiFeaturesAreInTheRegistryButAreNotConfigFields(): void
     {
         self::assertSame('2.11', FeatureSupport::requiredVersion('direct_get_batch'));
+        self::assertSame('2.11', FeatureSupport::requiredVersion('consumer_pause'));
         self::assertSame('2.14', FeatureSupport::requiredVersion('consumer_reset'));
 
-        self::assertSame([], FeatureSupport::requestedFields(['direct_get_batch' => true, 'consumer_reset' => true]));
+        self::assertSame([], FeatureSupport::requestedFields(['direct_get_batch' => true, 'consumer_pause' => true, 'consumer_reset' => true]));
         self::assertNull(FeatureSupport::unsupportedFromApiError('invalid JSON: json: unknown field "direct_get_batch"', 400, '2.12.0'));
+        self::assertNull(FeatureSupport::unsupportedFromApiError('invalid JSON: json: unknown field "consumer_pause"', 400, '2.12.0'));
         self::assertNull(FeatureSupport::unsupportedFromApiError('invalid JSON: json: unknown field "consumer_reset"', 400, '2.12.0'));
     }
 
@@ -386,5 +389,57 @@ final class FeatureSupportTest extends TestCase
         FeatureSupport::assertHonored(['max_msgs' => 5], null, 'synadia-custom', 'stream "S"');
 
         $this->addToAssertionCount(5);
+    }
+
+    /**
+     * Verifies pause_until asks for its feature for a future time, a past time and Go's zero time alike:
+     * the client does not read the clock, and `asksForFeature()` treats any non-empty, non-"none" string
+     * as a request. null and '' ask for nothing, like any other gated field at its default (#360).
+     */
+    public function testRequestedFieldsForPauseUntil(): void
+    {
+        foreach (['2030-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '0001-01-01T00:00:00Z'] as $pauseUntil) {
+            self::assertSame(
+                ['pause_until'],
+                FeatureSupport::requestedFields(['pause_until' => $pauseUntil, 'max_deliver' => 3]),
+                $pauseUntil,
+            );
+        }
+
+        self::assertSame([], FeatureSupport::requestedFields(['pause_until' => null, 'max_deliver' => 3]));
+        self::assertSame([], FeatureSupport::requestedFields(['pause_until' => '', 'max_deliver' => 3]));
+    }
+
+    /**
+     * Verifies the reply check refuses a consumer create whose reply drops pause_until, naming the field,
+     * the required version and the create-or-update target, and passes a reply that echoes the value even
+     * for a past time, since the server returns whatever it stored for that field (#360).
+     */
+    public function testAssertHonoredForPauseUntil(): void
+    {
+        try {
+            FeatureSupport::assertHonored(
+                ['pause_until' => '2030-01-01T00:00:00Z'],
+                ['durable_name' => 'PROC'],
+                '2.10.29',
+                'consumer "PROC" on stream "ORDERS"',
+            );
+            self::fail('Expected UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('pause_until', $e->feature);
+            self::assertSame('2.11', $e->requiredVersion);
+            self::assertSame(
+                'The "pause_until" feature requires NATS server 2.11+, and the server (connected server reports 2.10.29) ignored the field: consumer "PROC" on stream "ORDERS" exists without it (it may have existed before this request: inspect it before changing or deleting it)',
+                $e->getMessage(),
+            );
+        }
+
+        FeatureSupport::assertHonored(
+            ['pause_until' => '2020-01-01T00:00:00Z'],
+            ['durable_name' => 'PROC', 'pause_until' => '2020-01-01T00:00:00Z'],
+            '2.15.3',
+            'consumer "PROC" on stream "ORDERS"',
+        );
+        $this->addToAssertionCount(1);
     }
 }
