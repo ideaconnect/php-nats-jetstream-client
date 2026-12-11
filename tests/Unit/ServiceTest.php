@@ -1408,6 +1408,12 @@ final class ServiceTest extends TestCase
                 },
                 'dots.echo',
             ],
+            "ServiceGroup::addEndpoint() under addGroup('grp.*')" => [
+                static function (Service $service): void {
+                    $service->addGroup('grp.*')->addEndpoint('echo', 'echo', static fn(NatsMessage $m): string => $m->payload);
+                },
+                'grp.*.echo',
+            ],
         ];
     }
 
@@ -1424,10 +1430,10 @@ final class ServiceTest extends TestCase
     }
 
     /**
-     * A wildcard endpoint subject (`svc.*`, `svc.>`) and a group whose name needs trimming (`.dots.`) or is a
-     * single token (`grp`) are still accepted and subscribed, before and after start() (#359): a check that
-     * refused wildcards, or that checked a group's name before it is trimmed, would turn these red instead of
-     * the tests above.
+     * A wildcard endpoint subject (`svc.*`, `svc.>`), a group's own name holding a wildcard token (`grp.*`), and a
+     * group whose name needs trimming (`.dots.`) or is a single token (`grp`) are still accepted and subscribed,
+     * before and after start() (#359): a check that refused wildcards, or that checked a group's name before it
+     * is trimmed, would turn these red instead of the tests above.
      *
      * @param \Closure(Service): void $addIt
      */
