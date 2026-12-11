@@ -1222,10 +1222,14 @@ final class JetStreamContext
      * Creates or updates a durable consumer for a stream.
      *
      * Version-gated `$options`: `filter_subjects` requires NATS 2.10+, `priority_groups`/
-     * `priority_policy` require 2.11+. When the server's reply does not confirm such a field (the
-     * returned config lacks it, or the reply carries no config; an older server drops the field, #266),
-     * the call fails with an UnsupportedFeatureException. The request is always sent: the connected
-     * server's version decides nothing (ADR-44, #272).
+     * `priority_policy`/`pause_until` require 2.11+. When the server's reply does not confirm such a
+     * field (the returned config lacks it, or the reply carries no config; an older server drops the
+     * field, #266), the call fails with an UnsupportedFeatureException. The request is always sent: the
+     * connected server's version decides nothing (ADR-44, #272). `pause_until` on an existing consumer is
+     * special: a create-or-update never changes a consumer's pause, so the server echoes back the
+     * consumer's own pause instead of the one just sent. The call then fails when that consumer has no
+     * pause, and succeeds (keeping the old pause) when it has one. Change a pause with
+     * {@see pauseConsumer()}/{@see resumeConsumer()}.
      *
      * @param array<string,mixed> $options Additional consumer config fields (max_deliver, ack_wait, etc.).
      * @return Future<ConsumerInfo>
@@ -2228,7 +2232,11 @@ final class JetStreamContext
     }
 
     /**
-     * Pauses a consumer until a specified time.
+     * Pauses a consumer until a specified time (`$JS.API.CONSUMER.PAUSE`, NATS server 2.11+).
+     *
+     * The request is sent whatever version the connected server reports in INFO (ADR-44, #272). A server
+     * before 2.11 does not answer it at all, so there the call fails with the request timeout (a
+     * {@see TimeoutException}).
      *
      * @param string $pauseUntil ISO 8601 timestamp (e.g. '2026-03-12T00:00:00Z').
      * @return Future<array<string,mixed>>
@@ -2245,7 +2253,11 @@ final class JetStreamContext
     }
 
     /**
-     * Resumes a paused consumer immediately.
+     * Resumes a paused consumer immediately (`$JS.API.CONSUMER.PAUSE`, NATS server 2.11+).
+     *
+     * The request is sent whatever version the connected server reports in INFO (ADR-44, #272). A server
+     * before 2.11 does not answer it at all, so there the call fails with the request timeout (a
+     * {@see TimeoutException}).
      *
      * @return Future<array<string,mixed>>
      */
@@ -5787,7 +5799,7 @@ final class JetStreamContext
 
     /**
      * Sends a consumer create (create-or-update) request with the checks of {@see requestStreamChange()}
-     * for the version-gated consumer fields (`filter_subjects`, `priority_*`, #266).
+     * for the version-gated consumer fields (`filter_subjects`, `priority_*`, `pause_until`, #266).
      *
      * @param array<string,mixed> $config The consumer config.
      */

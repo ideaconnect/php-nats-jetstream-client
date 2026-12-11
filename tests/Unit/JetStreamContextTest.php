@@ -2560,6 +2560,47 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
+     * Verifies createConsumer() fails for pause_until on a server that drops it from its reply (#360);
+     * run on `main` first, it fails there too, since `pause_until` was not a version-gated field yet.
+     */
+    public function testCreateConsumerFailsWhenReplyDropsPauseUntil(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.10.29', [
+            '{"stream_name":"ORDERS","name":"PROC","config":{"durable_name":"PROC","ack_policy":"explicit"}}',
+        ]);
+
+        try {
+            $js->createConsumer('ORDERS', 'PROC', null, ['pause_until' => '2030-01-01T00:00:00Z'])->await();
+            self::fail('Expected UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('pause_until', $e->feature);
+            self::assertSame('2.11', $e->requiredVersion);
+            self::assertSame(
+                'The "pause_until" feature requires NATS server 2.11+, and the server (connected server reports 2.10.29) ignored the field: consumer "PROC" on stream "ORDERS" exists without it (it may have existed before this request: inspect it before changing or deleting it)',
+                $e->getMessage(),
+            );
+        }
+
+        self::assertCount(1, self::jsApiWrites($transport));
+    }
+
+    /**
+     * Verifies createConsumer() with pause_until succeeds, returning the ConsumerInfo, when the reply
+     * confirms the field (#360).
+     */
+    public function testCreateConsumerWithPauseUntilSucceedsWhenReplyConfirmsIt(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.11.17', [
+            '{"stream_name":"ORDERS","name":"PROC","config":{"durable_name":"PROC","ack_policy":"explicit","pause_until":"2030-01-01T00:00:00Z"},"paused":true}',
+        ]);
+
+        $info = $js->createConsumer('ORDERS', 'PROC', null, ['pause_until' => '2030-01-01T00:00:00Z'])->await();
+
+        self::assertSame('PROC', $info->name);
+        self::assertCount(1, self::jsApiWrites($transport));
+    }
+
+    /**
      * Verifies the reply check names the consumer the reply describes, not the one the request asked
      * for, when the two differ: the message reports what the reply shows (#266).
      */
