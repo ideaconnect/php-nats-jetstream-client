@@ -206,6 +206,7 @@ a server without a feature shows up depends on the feature:
 | --- | --- | --- | --- |
 | Named consumer create (all consumer helpers) | `createConsumer()`, `createEphemeralConsumer()`, ordered/push/pull subscribe helpers | 2.9 | n/a |
 | Multi-subject consumer filters | `createConsumer(..., ['filter_subjects' => [...]])` | 2.10 | `filter_subjects` |
+| KV keys and watch on several key patterns | `KeyValueBucket::keys(filter: [...])`, `listKeys(filter: [...])`, `watch($handler, [...])` | 2.10 | `filter_subjects` (one pattern is a `filter_subject`, 2.9) |
 | Per-message / KV TTL | `publish(..., ttl:)`, `KeyValueBucket::put(..., ttl:)`, `delete/purge(..., tombstoneTtl:)` | 2.11 | `allow_msg_ttl`, `Nats-TTL` |
 | Subject delete markers | KV/Object Store `watch()`/`get()` (handled automatically) | 2.11 | `subject_delete_marker_ttl`, `Nats-Marker-Reason` |
 | Pull priority groups | `fetchBatch(..., $pull)`, `PullConsumerIterator::setGroup/setPriority/...`, `unpinConsumer()` | 2.11 (`prioritized` 2.12) | `priority_groups`/`priority_policy`, `Nats-Pin-Id` |
@@ -1138,6 +1139,25 @@ _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testGetF
 A revision conflict has one err_code on every bucket: `createKey()` of a key that exists, `update()` against a revision that is no longer the key's latest, and `delete()`/`purge()` with an `$expectedRevision` that is not, fail with a `JetStreamException` with code 400 and err_code 10071 (`ApiErrCode::STREAM_WRONG_LAST_SEQUENCE`). Check `getErrCode()` against that constant, not the message: `createKey()`'s is `Key already exists: KEY`, the others carry the server's wording. On a replicated bucket (`num_replicas` above 1) nats-server 2.11+ refuses a write that races another write to the same key with err_code 10164 (`ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT`) instead; `update()`, `delete()` and `purge()` throw it again as 10071, with the server's own error in `getPrevious()`. `createKey()` takes a 10164 as it takes a 10071: it reads the key again, and when the key exists it throws `Key already exists` with no previous exception. A conflict on its second attempt, against a delete tombstone that another writer replaced in the meantime, is `Key already exists` too, with that attempt's 10071 in `getPrevious()`. When the server refused that attempt with a 10164, that 10071 is the bucket's, and the 10164 is its `getPrevious()`, one level further down. `JetStreamContext::publish()` with `expectedLastSubjectSequence` passes the server's error on unchanged: on a replicated stream compare `getErrCode()` with both constants.
 
 _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testCreateKeyExistsExceptionCarriesBothCodes`, `testCreateKeyTakesErrCode10164AsAConflictAndThrowsKeyExists`, `testCreateKeyRecreatesOverATombstoneAfterErrCode10164`, `testCreateKeyThrowsKeyExistsWhenItsSecondAttemptGetsErrCode10164`, `testCreateKeyThrowsKeyExistsWhenItsSecondAttemptGetsErrCode10071`, `testCreateKeyPassesOnAnotherErrorOfItsSecondAttempt`, `testARevisionConflictWithErrCode10164IsThrownAs10071WithTheServersErrorAsPrevious`, `testARevisionConflictWithErrCode10071IsPassedOnUnchanged`, `testAnotherErrorOfAWriteWithAnExpectedRevisionIsPassedOnUnchanged`)._
+
+#### Listing and watching some of the keys
+
+`keys()` and its alias `listKeys()` take a key pattern, or a list of them, as `filter`: `keys(filter: 'tenant.42.>')` lists the live keys under `tenant.42.` only, and the server replays only those keys' latest records, not every key's. `watch()` takes a list as well as one pattern: `watch($handler, ['config.>', 'flags.*'])` follows both with one consumer, so their updates arrive in the order they were written, which two watches do not give. The filter is the second parameter of `keys()` and `listKeys()`, after the progress timeout, so pass it by name.
+
+```php
+$tenantKeys = $kv->keys(filter: 'tenant.42.>')->await();
+$someKeys = $kv->keys(filter: ['config.>', 'flags.*'])->await();
+
+$sid = $kv->watch(static function (KeyValueEntry $entry): void {
+	echo $entry->key . '=' . ($entry->value ?? '<deleted>') . PHP_EOL;
+}, ['config.>', 'flags.*'])->await();
+```
+
+A pattern is a key whose `.`-separated tokens may also be `*` (any one token) and, as the last token only, `>` (one or more tokens). Every pattern is checked before anything is sent: an empty pattern or token, a `>` before the last token, a character outside `[-/_=a-zA-Z0-9]`, or an empty list fails with a `JetStreamException` without an err_code. An empty list is not "every key" (nats.go's `WatchFiltered()` reads it that way): a list built from data that came back empty would list or watch the whole bucket. Pass `'>'` for every key. The string form of `watch()` is checked too; it used to send a malformed pattern as it was, and the server refused it with err_code 10052.
+
+One pattern goes to the server as the consumer's `filter_subject`, as before. More than one go as `filter_subjects`, which needs NATS 2.10+: a server that drops the field fails the call with an `UnsupportedFeatureException` instead of listing or watching the whole bucket. Patterns that overlap are left to the server, and its answer depends on the release. One pattern that covers another (`['a.>', 'a.1']`, `['>', 'c.1']`) or one given twice is refused with err_code 10138 ("consumer subject filters cannot overlap") by 2.10.29, 2.11.17, 2.12.15 and 2.14.10. Two that only share some keys (`['a.*', '*.1']`) are refused with 10138 by 2.10.29 and 2.11.17, while 2.12.15 and 2.14.10 accept them and deliver a key both match once.
+
+_Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testKeysSendsOnePatternAsTheSingleFilterSubject`, `testKeysSendsSeveralPatternsAsFilterSubjectsUnderTheBucketPrefix`, `testKeysWithSeveralPatternsFailsWhenTheReplyDropsFilterSubjects`, `testKeysRefusesAnInvalidPatternBeforeSendingAnything`, `testWatchRefusesAnInvalidPatternBeforeSendingAnything`, `testWatchSendsSeveralPatternsAsFilterSubjectsOfOneConsumer`, `testWatchSendsAListOfOnePatternAsTheSingleFilterSubject`, `testATwoPatternWatchRecreatedByItsWatchdogKeepsBothFilters`, `testATwoPatternWatchRecreatedAfterAGapKeepsBothFilters`, `testListKeysPassesItsFilterAndTimeoutOn`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueKeysWithKeyPatterns`, `testJetStreamKeyValueWatchOfTwoKeyPatterns`)._
 
 #### Mirrored and sourced KV buckets
 

@@ -1853,6 +1853,97 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * keys() and listKeys() with a key pattern or a list of them (#361) list only the matching live keys:
+     * one pattern rides the consumer's `filter_subject`, two ride `filter_subjects`, and the deleted
+     * `a.3` stays out. The patterns share no key, so every server release gives the same answer. Two
+     * patterns where one covers the other are refused by the server with err_code 10138 ("consumer
+     * subject filters cannot overlap").
+     */
+    public function testJetStreamKeyValueKeysWithKeyPatterns(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'kfilt' . strtolower(bin2hex(random_bytes(2)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $kv = $client->jetStream()->keyValue($bucket);
+        $kv->create()->await();
+
+        foreach (['a.1', 'a.2', 'a.3', 'b.1', 'c.1'] as $key) {
+            $kv->put($key, 'v-' . $key)->await();
+        }
+        $kv->delete('a.3')->await();
+
+        $one = $kv->keys(filter: 'a.>')->await();
+        sort($one);
+        self::assertSame(['a.1', 'a.2'], $one);
+
+        $two = $kv->keys(filter: ['a.>', 'c.*'])->await();
+        sort($two);
+        self::assertSame(['a.1', 'a.2', 'c.1'], $two);
+
+        $alias = $kv->listKeys(filter: ['a.>', 'c.*'])->await();
+        sort($alias);
+        self::assertSame(['a.1', 'a.2', 'c.1'], $alias, 'listKeys() must pass the filter on');
+
+        self::assertSame([], $kv->keys(filter: 'd.>')->await(), 'a pattern that matches nothing lists nothing');
+
+        try {
+            $kv->keys(filter: ['a.>', 'a.1'])->await();
+            self::fail('expected the server to refuse overlapping filters');
+        } catch (JetStreamException $e) {
+            self::assertSame(10138, $e->getErrCode(), $e->getMessage());
+        }
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
+     * A watch of two key patterns (#361) follows both with one ordered consumer on `filter_subjects`: of
+     * the puts to `a.1`, `b.1` and `c.1` it delivers those of `a.1` and `c.1`, in that order, and none of
+     * `b.1`, which was written between them.
+     */
+    public function testJetStreamKeyValueWatchOfTwoKeyPatterns(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'wfilt' . strtolower(bin2hex(random_bytes(2)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $kv = $js->keyValue($bucket);
+        $kv->create()->await();
+
+        /** @var list<string> $seen */
+        $seen = [];
+        $sid = $kv->watch(static function (KeyValueEntry $entry) use (&$seen): void {
+            $seen[] = $entry->key . '=' . $entry->value;
+        }, ['a.>', 'c.*'])->await();
+
+        $kv->put('a.1', 'one')->await();
+        $kv->put('b.1', 'other')->await();
+        $kv->put('c.1', 'three')->await();
+
+        $cancellation = new TimeoutCancellation(4.0);
+        try {
+            while (count($seen) < 2) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        // One consumer delivers in stream order, so b.1's update would have come before c.1's.
+        self::assertSame(['a.1=one', 'c.1=three'], $seen);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Behavior-preservation guard for #110: Object Store list() must return the identical objects and
      * honour the deleted filter with a deleted object present - excluded by default, included with
      * includeDeleted: true. Protocol-agnostic, so it passes on both the per-subject fan-out and the
