@@ -1669,30 +1669,34 @@ final class KeyValueBucketTest extends TestCase
 
     /**
      * Patterns keys() and watch() refuse before anything is sent (#361): an empty list, and patterns with
-     * an empty token, a `>` before the last token or a character outside the key set.
+     * an empty token, a `>` before the last token or a character outside the key set, each with the
+     * message it gets.
      *
-     * @return iterable<string, array{string|list<string>}>
+     * @return iterable<string, array{string|list<string>, string}>
      */
     public static function invalidKeyPatterns(): iterable
     {
-        yield 'an empty list' => [[]];
-        yield 'an empty pattern' => [''];
-        yield 'an empty token' => ['a..b'];
-        yield 'a trailing dot' => ['a.'];
-        yield 'a > before the last token' => ['a.>.b'];
-        yield 'a space' => ['a b'];
-        yield 'a list with one bad pattern' => [['a.>', 'c..d']];
+        $badPattern = static fn(string $quoted): string => 'Invalid KV key pattern ' . $quoted
+            . ': every "."-separated token must be "*", ">" (as the last token only) or a non-empty run of [-/_=a-zA-Z0-9]';
+
+        yield 'an empty list' => [[], "Invalid KV key pattern list: it must not be empty (use '>' for every key)"];
+        yield 'an empty pattern' => ['', $badPattern("''")];
+        yield 'an empty token' => ['a..b', $badPattern("'a..b'")];
+        yield 'a trailing dot' => ['a.', $badPattern("'a.'")];
+        yield 'a > before the last token' => ['a.>.b', $badPattern("'a.>.b'")];
+        yield 'a space' => ['a b', $badPattern("'a b'")];
+        yield 'a list with one bad pattern' => [['a.>', 'c..d'], $badPattern("'c..d'")];
     }
 
     /**
-     * keys() refuses an invalid pattern, or an empty list, with a JetStreamException without an err_code,
-     * and sends no CONSUMER.CREATE (#361). An empty list is not "every key": a list built from data that
-     * came back empty would otherwise list the whole bucket.
+     * keys() refuses an invalid pattern, or an empty list, with a JetStreamException without an err_code
+     * that names the bad pattern, and sends no CONSUMER.CREATE (#361). An empty list is not "every key":
+     * a list built from data that came back empty would otherwise list the whole bucket.
      *
      * @param string|list<string> $filter
      */
     #[DataProvider('invalidKeyPatterns')]
-    public function testKeysRefusesAnInvalidPatternBeforeSendingAnything(string|array $filter): void
+    public function testKeysRefusesAnInvalidPatternBeforeSendingAnything(string|array $filter, string $message): void
     {
         $consumerReply = '{"stream_name":"KV_cfg","name":"KEYS","num_pending":0,'
             . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
@@ -1704,7 +1708,7 @@ final class KeyValueBucketTest extends TestCase
             $client->jetStream()->keyValue('cfg')->keys(filter: $filter)->await();
             self::fail('expected a JetStreamException');
         } catch (JetStreamException $e) {
-            self::assertStringStartsWith('Invalid KV key pattern', $e->getMessage());
+            self::assertSame($message, $e->getMessage());
             self::assertNull($e->getErrCode());
         }
 
@@ -1718,7 +1722,7 @@ final class KeyValueBucketTest extends TestCase
      * @param string|list<string> $pattern
      */
     #[DataProvider('invalidKeyPatterns')]
-    public function testWatchRefusesAnInvalidPatternBeforeSendingAnything(string|array $pattern): void
+    public function testWatchRefusesAnInvalidPatternBeforeSendingAnything(string|array $pattern, string $message): void
     {
         $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x","ack_policy":"none"}}';
         [$client, $transport] = $this->connectForWatch([$createReply]);
@@ -1727,7 +1731,7 @@ final class KeyValueBucketTest extends TestCase
             $client->jetStream()->keyValue('cfg')->watch(static function (KeyValueEntry $entry): void {}, $pattern)->await();
             self::fail('expected a JetStreamException');
         } catch (JetStreamException $e) {
-            self::assertStringStartsWith('Invalid KV key pattern', $e->getMessage());
+            self::assertSame($message, $e->getMessage());
             self::assertNull($e->getErrCode());
         }
 
