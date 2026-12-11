@@ -25,6 +25,7 @@ use IDCT\NATS\Tests\Support\CompletionHoldingTransport;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
+use IDCT\NATS\Tests\Support\RefusedSubjectEndpoint;
 use IDCT\NATS\Transport\TransportInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -883,16 +884,18 @@ final class ServiceTest extends TestCase
     }
 
     /**
-     * A late subscribe that the client refuses (a subject with whitespace) makes addEndpoint() throw, and leaves
-     * nothing behind: INFO and STATS list only the earlier endpoint, and the same subject fails the same way again
-     * instead of being "already registered" (#348).
+     * On a started service, addEndpoint() with a subject the client cannot subscribe (whitespace) throws an
+     * \InvalidArgumentException at the call, before its SUB, twice in a row (not "already registered" the
+     * second time): INFO and STATS list only the earlier endpoint, and the same subject fails the same way
+     * again instead of being subscribed (#359). It used to throw the connection's ProtocolException from the
+     * SUB itself.
      */
-    public function testAddEndpointWhoseLateSubscribeIsRefusedThrowsAndLeavesNothingBehind(): void
+    public function testAddEndpointWhoseSubjectIsInvalidOnAStartedServiceThrowsAndLeavesNothingBehind(): void
     {
         $transport = new FakeTransport($this->infoAndPong());
         [$client, $service] = $this->startServiceWithAnEarlyEndpoint($transport);
 
-        $this->assertLateAddFailsTwiceAndLeavesNothingBehind($service, 'svc.bad subject', ProtocolException::class, 'Subject must not contain whitespace');
+        $this->assertLateAddFailsTwiceAndLeavesNothingBehind($service, 'svc.bad subject', \InvalidArgumentException::class, 'Subject must not contain whitespace');
         self::assertStringNotContainsString('SUB svc.bad', implode('', $transport->writes));
 
         $transport->pushReadChunk("MSG \$SRV.INFO.svc 5 _INBOX.info 0\r\n\r\n");
@@ -1266,6 +1269,197 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * The calls that can be given an endpoint subject or a group name the client could never subscribe, each with
+     * the subject or name the connection sees (joined and trimmed for a group) and the reason it gives (#359).
+     *
+     * @return array<string, array{\Closure(Service): mixed, string, string}>
+     */
+    private static function callsGivingAnInvalidSubjectOrGroupName(): array
+    {
+        $handler = static fn(NatsMessage $message): string => $message->payload;
+
+        return [
+            'Service::addEndpoint() empty token' => [
+                static fn(Service $service): Service => $service->addEndpoint('bad', 'svc..x', $handler),
+                'svc..x',
+                'Subject must not contain empty tokens',
+            ],
+            'Service::addEndpoint() whitespace' => [
+                static fn(Service $service): Service => $service->addEndpoint('bad', 'svc.bad subject', $handler),
+                'svc.bad subject',
+                'Subject must not contain whitespace',
+            ],
+            'Service::addEndpoint() misplaced >' => [
+                static fn(Service $service): Service => $service->addEndpoint('bad', 'svc.>.x', $handler),
+                'svc.>.x',
+                'Wildcard ">" must be the last token',
+            ],
+            'Service::addEndpoint() trailing dot' => [
+                static fn(Service $service): Service => $service->addEndpoint('bad', 'svc.', $handler),
+                'svc.',
+                'Subject must not contain empty tokens',
+            ],
+            'Service::addEndpoint() partial wildcard' => [
+                static fn(Service $service): Service => $service->addEndpoint('bad', 'svc.a*', $handler),
+                'svc.a*',
+                'Wildcards must occupy an entire token',
+            ],
+            'ServiceGroup::addEndpoint()' => [
+                static fn(Service $service): ServiceGroup => $service->addGroup('grp')->addEndpoint('bad', 'x y', $handler),
+                'grp.x y',
+                'Subject must not contain whitespace',
+            ],
+            'Service::addGroup()' => [
+                static fn(Service $service): ServiceGroup => $service->addGroup('my group'),
+                'my group',
+                'Subject must not contain whitespace',
+            ],
+            'ServiceGroup::addGroup()' => [
+                static fn(Service $service): ServiceGroup => $service->addGroup('grp')->addGroup('a..b'),
+                'grp.a..b',
+                'Subject must not contain empty tokens',
+            ],
+        ];
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(Service): mixed, string, string, bool}>
+     */
+    public static function invalidSubjectsAndGroupNamesBeforeAndAfterStart(): iterable
+    {
+        foreach (self::callsGivingAnInvalidSubjectOrGroupName() as $call => [$giveIt, $invalid, $reason]) {
+            foreach (self::beforeAndAfterStart() as $when => [$startFirst]) {
+                yield "{$call} {$when}" => [$giveIt, $invalid, $reason, $startFirst];
+            }
+        }
+    }
+
+    /**
+     * An endpoint subject or a group name the client could never subscribe (whitespace, an empty token, a `>` not
+     * last, or a `*`/`>` not occupying a whole token) makes the call that gives it throw an
+     * \InvalidArgumentException naming it and the connection's reason, before and after start(), before anything
+     * is stored: STATS lists only the earlier endpoint, and the only endpoint SUB on the wire is its subject, also
+     * by a start() made after the call (#359). It used to be accepted and fail only at start() (or a late
+     * subscribe), with the connection's ProtocolException.
+     *
+     * @param \Closure(Service): mixed $giveIt
+     */
+    #[DataProvider('invalidSubjectsAndGroupNamesBeforeAndAfterStart')]
+    public function testInvalidSubjectOrGroupNameThrowsAtTheCallAndStoresNothing(\Closure $giveIt, string $invalid, string $reason, bool $startFirst): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('svc', '1.0.0')
+            ->addEndpoint('early', 'svc.early', static fn(NatsMessage $message): string => 'early:' . $message->payload);
+        if ($startFirst) {
+            $service->start()->await();
+        }
+
+        $thrown = null;
+        try {
+            $giveIt($service);
+        } catch (\Throwable $e) {
+            $thrown = $e;
+        }
+
+        if (!$startFirst) {
+            $service->start()->await();
+        }
+
+        self::assertInstanceOf(\InvalidArgumentException::class, $thrown);
+        self::assertStringContainsString($invalid, $thrown->getMessage());
+        self::assertStringContainsString($reason, $thrown->getMessage());
+        self::assertSame(['svc.early'], array_column($service->statsSnapshot()['endpoints'], 'subject'));
+        self::assertSame(['svc.early' => 'q'], self::endpointQueueGroupsOnTheWire($transport));
+    }
+
+    /**
+     * The calls that add an endpoint on a wildcard subject, or under a group whose name needs trimming or is a
+     * single token: all still accepted and subscribed (#359's check must not refuse them).
+     *
+     * @return array<string, array{\Closure(Service): void, string}>
+     */
+    private static function callsAddingAWildcardOrDottedSubject(): array
+    {
+        return [
+            'Service::addEndpoint() svc.*' => [
+                static function (Service $service): void {
+                    $service->addEndpoint('star', 'svc.*', static fn(NatsMessage $m): string => $m->payload);
+                },
+                'svc.*',
+            ],
+            'Service::addEndpoint() svc.>' => [
+                static function (Service $service): void {
+                    $service->addEndpoint('tail', 'svc.>', static fn(NatsMessage $m): string => $m->payload);
+                },
+                'svc.>',
+            ],
+            "ServiceGroup::addEndpoint() under addGroup('grp')" => [
+                static function (Service $service): void {
+                    $service->addGroup('grp')->addEndpoint('star', '*', static fn(NatsMessage $m): string => $m->payload);
+                },
+                'grp.*',
+            ],
+            "ServiceGroup::addEndpoint() under addGroup('.dots.')" => [
+                static function (Service $service): void {
+                    $service->addGroup('.dots.')->addEndpoint('echo', 'echo', static fn(NatsMessage $m): string => $m->payload);
+                },
+                'dots.echo',
+            ],
+            "ServiceGroup::addEndpoint() under addGroup('grp.*')" => [
+                static function (Service $service): void {
+                    $service->addGroup('grp.*')->addEndpoint('echo', 'echo', static fn(NatsMessage $m): string => $m->payload);
+                },
+                'grp.*.echo',
+            ],
+        ];
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(Service): void, string, bool}>
+     */
+    public static function wildcardAndDottedSubjectsBeforeAndAfterStart(): iterable
+    {
+        foreach (self::callsAddingAWildcardOrDottedSubject() as $call => [$addIt, $subject]) {
+            foreach (self::beforeAndAfterStart() as $when => [$startFirst]) {
+                yield "{$call} {$when}" => [$addIt, $subject, $startFirst];
+            }
+        }
+    }
+
+    /**
+     * A wildcard endpoint subject (`svc.*`, `svc.>`), a group's own name holding a wildcard token (`grp.*`), and a
+     * group whose name needs trimming (`.dots.`) or is a single token (`grp`) are still accepted and subscribed,
+     * before and after start() (#359): a check that refused wildcards, or that checked a group's name before it
+     * is trimmed, would turn these red instead of the tests above.
+     *
+     * @param \Closure(Service): void $addIt
+     */
+    #[DataProvider('wildcardAndDottedSubjectsBeforeAndAfterStart')]
+    public function testWildcardAndDottedSubjectsAreStillAcceptedAndSubscribed(\Closure $addIt, string $subject, bool $startFirst): void
+    {
+        $transport = new FakeTransport($this->infoAndPong());
+        $client = $this->own(new NatsClient(new NatsOptions(), $transport));
+        $client->connect()->await();
+
+        $service = $client->service('svc', '1.0.0');
+        if ($startFirst) {
+            $service->start()->await();
+        }
+
+        $addIt($service);
+
+        if (!$startFirst) {
+            $service->start()->await();
+        }
+
+        self::assertSame([$subject], array_column($service->statsSnapshot()['endpoints'], 'subject'));
+        self::assertStringContainsString("SUB {$subject} q ", implode('', $transport->writes));
+    }
+
+    /**
      * An endpoint on a subject of digits only ("123", a valid subject) is subscribed and answers a request (#348).
      * PHP stores such an array key as an int, and start() passed it to subscribe(string) and failed with a TypeError.
      */
@@ -1625,8 +1819,10 @@ final class ServiceTest extends TestCase
     public function testAStartCalledWhileAStartFailsThrowsItsFailureAndALaterStartStartsOnce(): void
     {
         $transport = new FakeTransport($this->infoAndPong());
-        $service = $this->serviceWithAnEarlyEndpoint($transport)
-            ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $message): string => 'no');
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        // addEndpoint() itself now refuses this subject (#359): store it as the old addEndpoint() did, so the
+        // SUB written by start() is still what fails here.
+        RefusedSubjectEndpoint::storeOn($service, 'bad', 'bad subject');
 
         $first = $service->start();
         $second = $service->start();
@@ -1672,8 +1868,10 @@ final class ServiceTest extends TestCase
     public function testAStopCalledWhileAStartFailsLeavesTheFailureToTheStartsCaller(\Closure $stop): void
     {
         $transport = new FakeTransport($this->infoAndPong());
-        $service = $this->serviceWithAnEarlyEndpoint($transport)
-            ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $message): string => 'no');
+        $service = $this->serviceWithAnEarlyEndpoint($transport);
+        // addEndpoint() itself now refuses this subject (#359): store it as the old addEndpoint() did, so the
+        // SUB written by start() is still what fails here.
+        RefusedSubjectEndpoint::storeOn($service, 'bad', 'bad subject');
         $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
         $doneCalls = 0;
         $service->onDone(static function () use (&$doneCalls): void {
@@ -2102,11 +2300,12 @@ final class ServiceTest extends TestCase
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
 
-        // The second endpoint's subject is invalid (whitespace): addEndpoint accepts it, but the
-        // subscribe at start() fails after discovery + the first endpoint already subscribed.
+        // The second endpoint's subject is invalid (whitespace): it is stored the way addEndpoint() used to
+        // store it (#359: addEndpoint() itself now refuses it before anything is stored), so the subscribe at
+        // start() fails after discovery + the first endpoint already subscribed.
         $service = $client->service('echo', '1.0.0')
-            ->addEndpoint('good', 'svc.good', static fn(NatsMessage $message): string => 'ok')
-            ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $message): string => 'no');
+            ->addEndpoint('good', 'svc.good', static fn(NatsMessage $message): string => 'ok');
+        RefusedSubjectEndpoint::storeOn($service, 'bad', 'bad subject');
 
         try {
             $service->start()->await();
@@ -3706,8 +3905,10 @@ final class ServiceTest extends TestCase
 
         // Add a valid endpoint so discovery subscriptions and one endpoint get registered.
         $service = $client->service('echo', '1.0.0')
-            ->addEndpoint('good', 'svc.good', static fn(NatsMessage $m): string => 'ok')
-            ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $m): string => 'no');
+            ->addEndpoint('good', 'svc.good', static fn(NatsMessage $m): string => 'ok');
+        // The bad subject is stored the way addEndpoint() used to store it (#359: addEndpoint() itself now
+        // refuses it before anything is stored).
+        RefusedSubjectEndpoint::storeOn($service, 'bad', 'bad subject');
 
         // Every UNSUB write of the rollback fails; the connection swallows each failure.
         $transport->throwOnWriteContaining = 'UNSUB';

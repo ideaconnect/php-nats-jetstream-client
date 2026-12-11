@@ -10,6 +10,54 @@ namespace IDCT\NATS\Core;
 final class Subject
 {
     /**
+     * Whether `$subject` could be subscribed as a `SUB` (so, is usable as an endpoint subject or a group's
+     * subject prefix): the reason it could not, or `null` when it could.
+     *
+     * The rules are those `NatsConnection::validateSubject()` applies to a `SUB` line's subject: not empty, no
+     * whitespace, no empty token, and `*`/`>` only as whole tokens; with `$allowWildcards`, `>` must also be the
+     * last token, and without it neither `*` nor `>` may appear at all.
+     *
+     * @internal For {@see \IDCT\NATS\Connection\NatsConnection} and the Service framework; not part of the
+     *           supported API.
+     */
+    public static function problem(string $subject, bool $allowWildcards = false): ?string
+    {
+        if ($subject === '') {
+            return 'Subject must not be empty';
+        }
+
+        if (preg_match('/[\s\r\n]/', $subject)) {
+            return 'Subject must not contain whitespace';
+        }
+
+        $tokens = explode('.', $subject);
+        foreach ($tokens as $i => $token) {
+            if ($token === '') {
+                return 'Subject must not contain empty tokens';
+            }
+
+            if ($token === '*' || $token === '>') {
+                if (!$allowWildcards) {
+                    return 'Wildcards are not allowed in publish subjects';
+                }
+
+                // ">" must be the last token.
+                if ($token === '>' && $i !== count($tokens) - 1) {
+                    return 'Wildcard ">" must be the last token';
+                }
+
+                continue;
+            }
+
+            if (str_contains($token, '*') || str_contains($token, '>')) {
+                return 'Wildcards must occupy an entire token';
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Whether the filter `$filter` takes the subject `$subject`.
      *
      * `$subject` may be a filter itself: then the answer is whether `$filter` takes every subject that `$subject`

@@ -74,6 +74,32 @@ final class SubjectTest extends TestCase
     }
 
     /**
+     * Each reason {@see Subject::problem()} gives for a subject that could not be subscribed as a `SUB`, and
+     * `null` for one that could, with and without wildcards allowed (#359).
+     *
+     * @return iterable<string, array{string, bool, ?string}>
+     */
+    public static function subjectsAndTheirProblem(): iterable
+    {
+        yield 'empty subject' => ['', false, 'Subject must not be empty'];
+        yield 'whitespace' => ['a b', false, 'Subject must not contain whitespace'];
+        yield 'empty token' => ['a..b', false, 'Subject must not contain empty tokens'];
+        yield 'a wildcard token, wildcards not allowed' => ['a.*', false, 'Wildcards are not allowed in publish subjects'];
+        yield 'a misplaced >, wildcards allowed' => ['a.>.b', true, 'Wildcard ">" must be the last token'];
+        yield 'a wildcard inside a longer token' => ['a.*b', false, 'Wildcards must occupy an entire token'];
+        yield 'a.b, wildcards not allowed' => ['a.b', false, null];
+        yield 'a.b, wildcards allowed' => ['a.b', true, null];
+        yield 'a.*, wildcards allowed' => ['a.*', true, null];
+        yield 'a.>, wildcards allowed' => ['a.>', true, null];
+    }
+
+    #[DataProvider('subjectsAndTheirProblem')]
+    public function testProblemAnswersEachReasonOrNull(string $subject, bool $allowWildcards, ?string $expected): void
+    {
+        self::assertSame($expected, Subject::problem($subject, $allowWildcards));
+    }
+
+    /**
      * A filter the server accepts and reports back, but which the client's own subject check refuses ("Wildcards
      * must occupy an entire token"), gets an answer instead of an exception.
      */

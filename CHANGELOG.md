@@ -18,7 +18,19 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.47.1] - 2026-12-11
+
+### Fixed
+
+- `[bugfix]` `Service::addEndpoint()` stored an endpoint subject the connection could not subscribe (whitespace,
+  an empty token, or a `>` not used as a whole last token), and `Service::addGroup()`/`ServiceGroup::addGroup()`
+  stored such a group name the same way: the error showed only at `start()` (the connection's `ProtocolException`,
+  rolling back every other endpoint too) or, on a started service, at `addEndpoint()` itself (#359). The check now
+  happens at the call that gives the subject or the name, before anything is stored, and throws an
+  `\InvalidArgumentException` naming it and the reason: a bad subject no longer keeps a `Service` from ever
+  starting. Catching `\InvalidArgumentException` around registration, as the docblock always promised, now
+  actually sees it; code that caught the connection's `ProtocolException` there needs to catch
+  `\InvalidArgumentException` instead. Wildcards (`svc.*`, `svc.>`) are still accepted everywhere they were.
 
 ### Testing & CI
 
