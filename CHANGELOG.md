@@ -18,6 +18,26 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Upgrade notes
+
+- A consumer create that sets `pause_until` now throws an `UnsupportedFeatureException` when the server's reply
+  does not carry the field (#360). This covers `createConsumer()`, `addOrUpdateConsumer()`, `addConsumer()`,
+  `createEphemeralConsumer()` and the push variants. It happens against a server before 2.11, which used to create
+  the consumer unpaused without a word, and on any release for a create-or-update of an existing consumer that has
+  no pause, which the server leaves as it is. Change a pause with `pauseConsumer()`.
+
+### Fixed
+
+- `[bugfix]` `createConsumer(..., ['pause_until' => ...])` on a server before NATS 2.11 returned an unpaused
+  consumer that delivered at once, instead of failing like every other version-gated config field (#266) does
+  (#360). `pause_until` is now in `FeatureSupport::CONFIG_FIELDS` (2.11), and `pauseConsumer()`/`resumeConsumer()`
+  are documented with the `consumer_pause` API feature (2.11): a server before that does not answer
+  `$JS.API.CONSUMER.PAUSE` at all, so the call fails with the request timeout, as it already did. Also documented:
+  a create-or-update of an existing consumer never changes its pause, on every release, which is the server's own
+  rule, not a version gap.
+
 ## [2.46.0] - 2026-12-11
 
 ### Added
