@@ -11,6 +11,7 @@ use IDCT\NATS\Services\ServiceEndpoint;
 use IDCT\NATS\Services\ServiceError;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
+use IDCT\NATS\Tests\Support\RefusedSubjectEndpoint;
 
 /**
  * Targeted tests that kill Infection survivors in src/Services/Service.php (chunk 1).
@@ -538,8 +539,10 @@ final class Service_1MutationTest extends \PHPUnit\Framework\TestCase
         $client = $this->connectedClient($transport);
 
         $service = $client->service('svc', '1.0.0')
-            ->addEndpoint('good', 'svc.good', static fn(NatsMessage $m): string => 'ok')
-            ->addEndpoint('bad', 'bad subject', static fn(NatsMessage $m): string => 'no');
+            ->addEndpoint('good', 'svc.good', static fn(NatsMessage $m): string => 'ok');
+        // The bad subject is stored the way addEndpoint() used to store it (#359: addEndpoint() itself now
+        // refuses it before anything is stored).
+        RefusedSubjectEndpoint::storeOn($service, 'bad', 'bad subject');
 
         $writesBefore = count($transport->writes);
 
