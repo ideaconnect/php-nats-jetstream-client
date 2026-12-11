@@ -13,6 +13,7 @@ use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
+use IDCT\NATS\Core\Subject;
 
 use function Amp\async;
 use function Amp\delay;
@@ -143,8 +144,9 @@ final class Service
      * @param (callable(ServiceEndpoint):array<string,mixed>)|null $statsHandler Optional supplier of
      *        extra per-endpoint data merged into $SRV.STATS (nats.go StatsHandler).
      *
-     * @throws \InvalidArgumentException When the name, the subject, the queue group or the handler is invalid, or the
-     *         subject is taken (before anything is stored).
+     * @throws \InvalidArgumentException When the name, the queue group or the handler is invalid, when the subject
+     *         could not be subscribed (whitespace, an empty token, or a `*`/`>` not used as a whole token with `>`
+     *         last), or when the subject is taken (before anything is stored).
      */
     public function addEndpoint(string $name, string $subject, callable|object|string $handler, ?string $queueGroup = self::INHERIT_QUEUE_GROUP, ?array $schema = null, array $metadata = [], ?callable $statsHandler = null): self
     {
@@ -160,6 +162,13 @@ final class Service
 
         if (trim($subject) === '') {
             throw new \InvalidArgumentException('Service endpoint subject must not be empty');
+        }
+
+        // Checked here, before anything is stored, rather than by the SUB that start() or a late subscribe would
+        // otherwise write: the same rule the connection applies to a SUB, with wildcards allowed (#359).
+        $problem = Subject::problem($subject, allowWildcards: true);
+        if ($problem !== null) {
+            throw new \InvalidArgumentException(sprintf('Service endpoint subject "%s" is invalid: %s', $subject, $problem));
         }
 
         if (isset($this->endpoints[$subject])) {
@@ -271,7 +280,8 @@ final class Service
      *        {@see INHERIT_QUEUE_GROUP} (the default) for the service's, `null` or `''` for no queue group, any other
      *        string for that queue group.
      *
-     * @throws \InvalidArgumentException When the queue group contains whitespace.
+     * @throws \InvalidArgumentException When the queue group contains whitespace, or the name, trimmed of
+     *         surrounding dots, cannot be part of a subject (empty names are allowed; wildcard tokens are).
      */
     public function addGroup(string $name, ?string $queueGroup = self::INHERIT_QUEUE_GROUP): ServiceGroup
     {

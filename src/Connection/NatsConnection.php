@@ -18,6 +18,7 @@ use IDCT\NATS\Connection\Enum\SlowConsumerPolicy;
 use IDCT\NATS\Core\Inbox;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
+use IDCT\NATS\Core\Subject;
 use IDCT\NATS\Exception\AuthenticationException;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\NatsException;
@@ -9513,36 +9514,9 @@ final class NatsConnection
      */
     private function validateSubject(string $subject, bool $allowWildcards = false): void
     {
-        if ($subject === '') {
-            throw new ProtocolException('Subject must not be empty');
-        }
-
-        if (preg_match('/[\s\r\n]/', $subject)) {
-            throw new ProtocolException('Subject must not contain whitespace');
-        }
-
-        $tokens = explode('.', $subject);
-        foreach ($tokens as $i => $token) {
-            if ($token === '') {
-                throw new ProtocolException('Subject must not contain empty tokens');
-            }
-
-            if ($token === '*' || $token === '>') {
-                if (!$allowWildcards) {
-                    throw new ProtocolException('Wildcards are not allowed in publish subjects');
-                }
-
-                // ">" must be the last token.
-                if ($token === '>' && $i !== count($tokens) - 1) {
-                    throw new ProtocolException('Wildcard ">" must be the last token');
-                }
-
-                continue;
-            }
-
-            if (str_contains($token, '*') || str_contains($token, '>')) {
-                throw new ProtocolException('Wildcards must occupy an entire token');
-            }
+        $problem = Subject::problem($subject, $allowWildcards);
+        if ($problem !== null) {
+            throw new ProtocolException($problem);
         }
     }
 
