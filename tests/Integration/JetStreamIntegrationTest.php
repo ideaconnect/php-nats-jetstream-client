@@ -2352,6 +2352,63 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * Verifies createConsumer() with pause_until (NATS 2.11+, #360): creating a new consumer paused
+     * suppresses pull delivery until the server confirms the field, and creating an already-existing,
+     * unpaused consumer again with pause_until throws UnsupportedFeatureException, since a create-or-
+     * update never changes a consumer's pause - the consumer is left as it was, without a pause.
+     */
+    public function testJetStreamCreateConsumerWithPauseUntil(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $stream = 'IT_' . strtoupper(bin2hex(random_bytes(3)));
+        $subject = 'it.' . strtolower($stream) . '.pauseoncreate';
+        $pausedConsumer = 'C_' . strtoupper(bin2hex(random_bytes(2)));
+        $plainConsumer = 'C_' . strtoupper(bin2hex(random_bytes(2)));
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $js->createStream($stream, [$subject])->await();
+        $js->publish($subject, '{"event":"paused-on-create"}')->await();
+
+        $until = gmdate('Y-m-d\TH:i:s\Z', time() + 3600);
+
+        // (a) A consumer created paused confirms pause_until and suppresses pull delivery.
+        $info = $js->createConsumer($stream, $pausedConsumer, $subject, ['pause_until' => $until])->await();
+        self::assertTrue((bool) ($info->raw['paused'] ?? false));
+        self::assertSame($until, $info->raw['config']['pause_until'] ?? null);
+
+        try {
+            $js->fetchBatch($stream, $pausedConsumer, 1, 500)->await();
+            self::fail('Expected paused consumer to suppress pull delivery.');
+        } catch (JetStreamException $e) {
+            self::assertMatchesRegularExpression('/status (404|408)|No messages received within timeout/i', $e->getMessage());
+        }
+
+        // (b) An existing, unpaused consumer created again with pause_until is left as it was: a
+        // create-or-update never changes a consumer's pause.
+        $js->createConsumer($stream, $plainConsumer, $subject)->await();
+
+        try {
+            $js->createConsumer($stream, $plainConsumer, $subject, ['pause_until' => $until])->await();
+            self::fail('Expected UnsupportedFeatureException for pause_until.');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('pause_until', $e->feature);
+        }
+
+        $unchanged = $js->getConsumer($stream, $plainConsumer)->await();
+        self::assertArrayNotHasKey('pause_until', $unchanged->raw['config'] ?? []);
+        self::assertNotTrue($unchanged->raw['paused'] ?? false);
+
+        $js->deleteConsumer($stream, $pausedConsumer)->await();
+        $js->deleteConsumer($stream, $plainConsumer)->await();
+        $js->deleteStream($stream)->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies KV history and TTL options persist and TTL expiration removes key visibility.
      */
     public function testJetStreamKeyValueHistoryAndTtlBehavior(): void
