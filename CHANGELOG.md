@@ -18,6 +18,19 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` Three new `KeyValueBucketTest` tests pin the origin prefix of `keys()` and `watch()` on a
+  cross-domain mirror handle (a `dst` bucket mirroring `src` under domain `HUB`): a single-pattern
+  `keys()`, a two-pattern `keys()` and a two-pattern `watch()` each create their consumer with
+  `filter_subject`/`filter_subjects` under `$KV.src.`, never `$KV.dst.`. `kvConsumerCreateConfigs()`
+  takes a `$stream` parameter (default `KV_cfg`) so it can read a non-default bucket's own
+  CONSUMER.CREATE requests, and `connectForWatch()`'s docblock now says it serves the keys() tests too.
+  A new `invalidKeyPatterns()` row, `"a.>\n"`, pins the `\z` end anchor of `assertValidKeyPattern()`:
+  with `$` in its place a pattern with one trailing newline would be accepted (#363).
+
 ## [2.47.0] - 2026-12-11
 
 ### Upgrade notes

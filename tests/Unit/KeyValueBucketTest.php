@@ -1554,16 +1554,16 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
-     * The decoded `config` of every CONSUMER.CREATE request on the `cfg` bucket's stream, in write order
-     * (#361). Asserting on the decoded config, not on the request's bytes, tells `filter_subject` from a
-     * `filter_subjects` array that holds the same subject.
+     * The decoded `config` of every CONSUMER.CREATE request on $stream's stream (the `cfg` bucket's
+     * `KV_cfg` by default), in write order (#361/#363). Asserting on the decoded config, not on the
+     * request's bytes, tells `filter_subject` from a `filter_subjects` array that holds the same subject.
      *
      * @return list<array<string,mixed>>
      */
-    private static function kvConsumerCreateConfigs(FakeTransport $transport): array
+    private static function kvConsumerCreateConfigs(FakeTransport $transport, string $stream = 'KV_cfg'): array
     {
         $written = implode('', $transport->writes);
-        preg_match_all('/PUB \$JS\.API\.CONSUMER\.CREATE\.KV_cfg\S* \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+        preg_match_all('/PUB \$JS\.API\.CONSUMER\.CREATE\.' . preg_quote($stream, '/') . '\S* \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
 
         $configs = [];
         foreach ($heads as $head) {
@@ -1686,6 +1686,7 @@ final class KeyValueBucketTest extends TestCase
         yield 'a > before the last token' => ['a.>.b', $badPattern("'a.>.b'")];
         yield 'a space' => ['a b', $badPattern("'a b'")];
         yield 'a list with one bad pattern' => [['a.>', 'c..d'], $badPattern("'c..d'")];
+        yield 'a trailing newline' => ["a.>\n", $badPattern("'a.>\n'")];
     }
 
     /**
@@ -1739,7 +1740,8 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
-     * Connects a client for the watch() tests of #361, whose mux requests get $replies in order.
+     * Connects a client for the watch() and keys() tests of #361/#363, whose mux requests get $replies
+     * in order.
      *
      * @param list<string> $replies JSON replies, one per request.
      * @return array{0: NatsClient, 1: FakeTransport}
@@ -1934,6 +1936,92 @@ final class KeyValueBucketTest extends TestCase
         self::assertArrayNotHasKey('filter_subjects', $configs[0]);
 
         $client->disconnect()->await();
+    }
+
+    /**
+     * Connects a client and creates a `dst` KV handle mirroring `src` across the domain HUB, as
+     * {@see testCreateCrossDomainMirrorRoutesWritesAndReadsThroughOrigin} does, for the origin-prefix
+     * tests of #363: the create reply is always `{"config":{"name":"KV_dst"}}`, and $consumerReply
+     * answers the keys()/watch() CONSUMER.CREATE that follows, via {@see connectForWatch()}.
+     *
+     * @return array{0: KeyValueBucket, 1: FakeTransport, 2: NatsClient}
+     */
+    private function connectCrossDomainMirrorHandle(string $consumerReply, bool $blockWhenEmpty = false): array
+    {
+        $createReply = '{"config":{"name":"KV_dst"}}';
+        [$client, $transport] = $this->connectForWatch([$createReply, $consumerReply], blockWhenEmpty: $blockWhenEmpty);
+
+        $kv = $client->jetStream()->keyValue('dst');
+        $kv->create(['mirror' => ['bucket' => 'src', 'domain' => 'HUB']])->await();
+
+        return [$kv, $transport, $client];
+    }
+
+    /**
+     * keys() on a handle that fronts a CROSS-DOMAIN mirror filters its consumer under the ORIGIN's
+     * prefix, not this bucket's own: the mirrored records keep the origin's subjects (#363). The
+     * consumer reports num_pending 0, so keys() short-circuits to [] without subscribing.
+     */
+    public function testKeysOnACrossDomainMirrorHandleFiltersUnderTheOriginPrefix(): void
+    {
+        $consumerReply = '{"stream_name":"KV_dst","name":"KEYS","num_pending":0,'
+            . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
+            . '"deliver_policy":"last_per_subject","headers_only":true,"filter_subject":"$KV.src.a.>"}}';
+
+        [$kv, $transport] = $this->connectCrossDomainMirrorHandle($consumerReply);
+
+        self::assertSame([], $kv->keys(filter: 'a.>')->await());
+
+        $configs = self::kvConsumerCreateConfigs($transport, 'KV_dst');
+        self::assertCount(1, $configs);
+        self::assertSame('$KV.src.a.>', $configs[0]['filter_subject'] ?? null);
+        self::assertArrayNotHasKey('filter_subjects', $configs[0]);
+        self::assertStringNotContainsString('$KV.dst.', json_encode($configs, JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * keys() with two patterns on a CROSS-DOMAIN mirror handle filters ONE consumer under the ORIGIN's
+     * prefix, as `filter_subjects` with no `filter_subject` (#363). The reply echoes `filter_subjects`,
+     * as a 2.10+ server does, so the #266 reply check passes; num_pending 0 short-circuits keys() to [].
+     */
+    public function testKeysWithSeveralPatternsOnACrossDomainMirrorHandleFiltersUnderTheOriginPrefix(): void
+    {
+        $consumerReply = '{"stream_name":"KV_dst","name":"KEYS","num_pending":0,'
+            . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
+            . '"deliver_policy":"last_per_subject","headers_only":true,'
+            . '"filter_subjects":["$KV.src.a.>","$KV.src.c.*"]}}';
+
+        [$kv, $transport] = $this->connectCrossDomainMirrorHandle($consumerReply);
+
+        self::assertSame([], $kv->keys(filter: ['a.>', 'c.*'])->await());
+
+        $configs = self::kvConsumerCreateConfigs($transport, 'KV_dst');
+        self::assertCount(1, $configs);
+        self::assertSame(['$KV.src.a.>', '$KV.src.c.*'], $configs[0]['filter_subjects'] ?? null);
+        self::assertArrayNotHasKey('filter_subject', $configs[0]);
+        self::assertStringNotContainsString('$KV.dst.', json_encode($configs, JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * watch() with two patterns on a CROSS-DOMAIN mirror handle filters ONE ordered consumer under the
+     * ORIGIN's prefix, as `filter_subjects` with no `filter_subject` (#363), as
+     * {@see testWatchSendsSeveralPatternsAsFilterSubjectsOfOneConsumer} does for a plain bucket.
+     */
+    public function testWatchWithSeveralPatternsOnACrossDomainMirrorHandleFiltersUnderTheOriginPrefix(): void
+    {
+        $createReply = '{"stream_name":"KV_dst","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x",'
+            . '"ack_policy":"none","filter_subjects":["$KV.src.a.>","$KV.src.c.*"]}}';
+
+        [$kv, $transport, $client] = $this->connectCrossDomainMirrorHandle($createReply, blockWhenEmpty: true);
+
+        $kv->watch(static function (KeyValueEntry $entry): void {}, ['a.>', 'c.*'])->await();
+        $client->disconnect()->await();
+
+        $configs = self::kvConsumerCreateConfigs($transport, 'KV_dst');
+        self::assertCount(1, $configs);
+        self::assertSame(['$KV.src.a.>', '$KV.src.c.*'], $configs[0]['filter_subjects'] ?? null);
+        self::assertArrayNotHasKey('filter_subject', $configs[0]);
+        self::assertStringNotContainsString('$KV.dst.', json_encode($configs, JSON_THROW_ON_ERROR));
     }
 
     /**
