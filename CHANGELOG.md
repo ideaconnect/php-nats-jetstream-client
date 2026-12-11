@@ -18,6 +18,25 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Added
+
+- `[feature]` KeyValue `keys()` and `listKeys()` take a key pattern or a list of them, and `watch()` takes a list as
+  well as one pattern (ADR-8 revision 6; nats.go `ListKeysFiltered()`, `WatchFiltered()`) (#361). `keys(filter:
+  'tenant.42.>')` lists only the keys under that prefix and replays only their latest records, where `keys()` used to
+  replay every key's. `watch($handler, ['config.>', 'flags.*'])` follows both patterns with one ordered consumer, so
+  their updates arrive in stream order, also after the consumer is recreated. The filter is the second parameter of
+  `keys(?float $progressTimeoutSeconds = null, string|array $filter = '>')` and of `listKeys()`, which takes the same
+  two parameters now, so a timeout passed by position keeps working: pass the filter by name. One pattern is sent as
+  the consumer's `filter_subject`, as before; several as `filter_subjects`, which needs NATS 2.10+ (a server that drops
+  the field fails the call with an `UnsupportedFeatureException`). Every pattern is checked before anything is sent:
+  `*` and, as the last token only, `>` besides the key characters `[-/_=a-zA-Z0-9]`, no empty token. A bad pattern,
+  and an empty list, fail with a `JetStreamException` without an err_code; an empty list is not taken as every key.
+  This applies to `watch()`'s single pattern too, which used to be sent as it was: the server refused a malformed one
+  (an empty token, a `>` before the end) with err_code 10052 after the request. Overlapping patterns are left to the
+  server: it refuses some with err_code 10138, and which ones depends on its release (see the README).
+
 ## [2.45.1] - 2026-12-10
 
 ### Fixed

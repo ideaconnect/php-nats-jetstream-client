@@ -635,16 +635,25 @@ final class KeyValueBucket
      * current value of every matching key first (last_per_subject), or to select history / meta-only /
      * resume-from-revision / ignore-deletes and an end-of-initial-data signal.
      *
+     * `$pattern` is one key pattern or a non-empty list of them (ADR-8 revision 6, nats.go
+     * `WatchFiltered()`), all followed by one ordered consumer, so their updates arrive in stream
+     * order. One pattern is sent as the consumer's `filter_subject`; several as `filter_subjects`,
+     * which needs NATS 2.10+ (an older server's reply fails the call with an
+     * {@see \IDCT\NATS\Exception\UnsupportedFeatureException}). Each pattern is checked before anything
+     * is sent ({@see assertValidKeyPattern()}). Patterns that overlap are left to the server: it refuses
+     * some with err_code 10138.
+     *
      * @param callable(KeyValueEntry):void $handler
+     * @param string|list<string> $pattern
      * @return Future<int> The watch handle sid. The watch rides an ordered consumer whose automatic
      *         recreates rotate the internal sid, so stop it with
      *         {@see JetStreamContext::stopOrderedConsumer()} - a plain `unsubscribe($sid)` only
      *         works until the first recreate.
      */
-    public function watch(callable $handler, string $pattern = '>', ?KeyWatchOptions $options = null): Future
+    public function watch(callable $handler, string|array $pattern = '>', ?KeyWatchOptions $options = null): Future
     {
         return async(function () use ($handler, $pattern, $options): int {
-            $filter = $this->subjectPrefix() . $pattern;
+            [$filter, $filterOptions] = $this->consumerFilterFor($pattern);
 
             // Default (no options) preserves the original live-updates-only behavior (deliver_policy=new,
             // ack-free). Options select history/last-per-subject replay, meta-only, resume-from-revision,
@@ -721,7 +730,9 @@ final class KeyValueBucket
                 },
                 filterSubject: $filter,
                 idleHeartbeatNs: is_int($idleHeartbeat) ? $idleHeartbeat : null,
-                consumerOverrides: $consumerOptions,
+                // Several patterns ride in the overrides as filter_subjects: the ordered consumer keeps
+                // its overrides in every recreate, after a gap and after a watchdog stall alike.
+                consumerOverrides: $consumerOptions + $filterOptions,
                 onConsumerCreated: static function (ConsumerInfo $consumer) use ($onCaughtUp, &$caughtUpFired): void {
                     // End-of-initial-data on an empty / no-match bucket: the consumer starts with nothing
                     // pending, so no delivery will ever arrive to drive the in-handler caught-up check -
@@ -806,22 +817,32 @@ final class KeyValueBucket
      * set of names is identical to `array_keys(getAll())`; the order (stream-sequence order of the
      * latest record per key) is unspecified, as it was before.
      *
+     * `$filter` narrows the listing to the keys matching one key pattern or any of a non-empty list
+     * of them (ADR-8 revision 6, nats.go `ListKeysFiltered()`): `keys(filter: 'user.>')` replays only
+     * those keys' latest records. One pattern is sent as the consumer's `filter_subject`; several as
+     * `filter_subjects`, which needs NATS 2.10+ (an older server's reply fails the call with an
+     * {@see \IDCT\NATS\Exception\UnsupportedFeatureException}). Each pattern is checked before anything
+     * is sent ({@see assertValidKeyPattern()}). Patterns that overlap are left to the server: it refuses
+     * some with err_code 10138.
+     *
      * @param float|null $progressTimeoutSeconds No-progress bound in seconds (null uses the default).
+     * @param string|list<string> $filter A key pattern, or a non-empty list of them; `>` is every key.
      * @return Future<list<string>>
      */
-    public function keys(?float $progressTimeoutSeconds = null): Future
+    public function keys(?float $progressTimeoutSeconds = null, string|array $filter = '>'): Future
     {
         $progressTimeoutSeconds ??= self::KEYS_TIMEOUT_S;
 
-        return async(function () use ($progressTimeoutSeconds): array {
+        return async(function () use ($progressTimeoutSeconds, $filter): array {
+            [$filterSubject, $filterOptions] = $this->consumerFilterFor($filter);
             $deliver = Inbox::generate($this->client->options()->inboxPrefix . '.KV.KEYS');
             $consumer = $this->jetStream->createEphemeralPushConsumer(
                 $this->streamName(),
                 $deliver,
-                $this->subjectPrefix() . '>',
+                $filterSubject,
                 // last_per_subject replays the latest record per key; headers_only strips the value
                 // body so only the KV-Operation/Nats-Sequence headers return (the metaOnly watch path).
-                ['deliver_policy' => 'last_per_subject', 'ack_policy' => 'none', 'headers_only' => true],
+                ['deliver_policy' => 'last_per_subject', 'ack_policy' => 'none', 'headers_only' => true] + $filterOptions,
             )->await();
 
             $pending = (int) ($consumer->raw['num_pending'] ?? 0);
@@ -907,13 +928,15 @@ final class KeyValueBucket
     }
 
     /**
-     * Alias of {@see keys()} (nats.java naming).
+     * Alias of {@see keys()} (nats.java naming), with the same parameters.
      *
+     * @param float|null $progressTimeoutSeconds No-progress bound in seconds (null uses the default).
+     * @param string|list<string> $filter A key pattern, or a non-empty list of them; `>` is every key.
      * @return Future<list<string>>
      */
-    public function listKeys(): Future
+    public function listKeys(?float $progressTimeoutSeconds = null, string|array $filter = '>'): Future
     {
-        return $this->keys();
+        return $this->keys($progressTimeoutSeconds, $filter);
     }
 
     /**
@@ -1444,6 +1467,54 @@ final class KeyValueBucket
         // ADR-8 reserves the "_kv" prefix for internal use.
         if (str_starts_with($key, '_kv')) {
             throw new JetStreamException('Invalid KV key: the "_kv" prefix is reserved (ADR-8)');
+        }
+    }
+
+    /**
+     * Resolves the key pattern(s) of {@see keys()} and {@see watch()} to their consumer filter (#361):
+     * one pattern as the single `filter_subject` argument, as before (NATS 2.9), several as
+     * `filter_subjects` in the consumer options (NATS 2.10+). Each pattern is checked and put under
+     * {@see subjectPrefix()}, so a handle that fronts a mirror filters on the origin's subjects. An
+     * empty list is refused: taken as "every key" (as nats.go's `WatchFiltered()` does), a list built
+     * from data that came back empty would list or watch the whole bucket.
+     *
+     * @param string|list<string> $patterns
+     * @return array{0: string|null, 1: array<string,list<string>>} The `filter_subject` argument and the
+     *         options to add to the consumer config.
+     */
+    private function consumerFilterFor(string|array $patterns): array
+    {
+        if ($patterns === []) {
+            throw new JetStreamException('Invalid KV key pattern list: it must not be empty (use \'>\' for every key)');
+        }
+
+        $subjects = [];
+        foreach ((array) $patterns as $pattern) {
+            self::assertValidKeyPattern($pattern);
+            $subjects[] = $this->subjectPrefix() . $pattern;
+        }
+
+        if (count($subjects) === 1) {
+            return [$subjects[0], []];
+        }
+
+        return [null, ['filter_subjects' => $subjects]];
+    }
+
+    /**
+     * Checks a key pattern of {@see keys()} or {@see watch()} (#361). Split on `.`, every token is `*`,
+     * `>` as the last token only, or a non-empty run of the key characters of {@see assertValidKey()}.
+     * nats.go refuses invalid patterns in `Watch()` as well (`searchKeyValid()`); the server refuses an
+     * empty token or a `>` before the end with err_code 10052, but only once the request is sent.
+     */
+    private static function assertValidKeyPattern(string $pattern): void
+    {
+        if (preg_match('/\A(?:(?:\*|[-\/_=a-zA-Z0-9]+)\.)*(?:\*|>|[-\/_=a-zA-Z0-9]+)\z/', $pattern) !== 1) {
+            throw new JetStreamException(sprintf(
+                'Invalid KV key pattern %s: every "."-separated token must be "*", ">" (as the last token only) '
+                    . 'or a non-empty run of [-/_=a-zA-Z0-9]',
+                var_export($pattern, true),
+            ));
         }
     }
 }

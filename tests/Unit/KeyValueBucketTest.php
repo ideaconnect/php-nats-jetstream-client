@@ -7,6 +7,7 @@ namespace IDCT\NATS\Tests\Unit;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\KeyValue\KeyValueBucket;
 use IDCT\NATS\JetStream\KeyValue\KeyValueEntry;
 use IDCT\NATS\JetStream\KeyValue\KeyWatchOptions;
@@ -1549,6 +1550,385 @@ final class KeyValueBucketTest extends TestCase
         self::assertStringContainsString("UNSUB 2\r\n", implode('', $transport->writes));
 
         // Closed here as well as at tearDown (#183), which joins the close and checks nothing is left running.
+        $client->disconnect()->await();
+    }
+
+    /**
+     * The decoded `config` of every CONSUMER.CREATE request on the `cfg` bucket's stream, in write order
+     * (#361). Asserting on the decoded config, not on the request's bytes, tells `filter_subject` from a
+     * `filter_subjects` array that holds the same subject.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private static function kvConsumerCreateConfigs(FakeTransport $transport): array
+    {
+        $written = implode('', $transport->writes);
+        preg_match_all('/PUB \$JS\.API\.CONSUMER\.CREATE\.KV_cfg\S* \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+
+        $configs = [];
+        foreach ($heads as $head) {
+            $payload = substr($written, $head[0][1] + strlen($head[0][0]), (int) $head[1][0]);
+            $request = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            self::assertIsArray($request);
+            self::assertIsArray($request['config'] ?? null);
+            /** @var array<string,mixed> $config */
+            $config = $request['config'];
+            $configs[] = $config;
+        }
+
+        return $configs;
+    }
+
+    /**
+     * One pattern, a string or a list of one, is sent as the consumer's single `filter_subject`.
+     *
+     * @return iterable<string, array{string|list<string>}>
+     */
+    public static function onePatternForms(): iterable
+    {
+        yield 'a string' => ['user.>'];
+        yield 'a list of one' => [['user.>']];
+    }
+
+    /**
+     * keys() with one key pattern, given as a string or as a list of one, filters its consumer on that
+     * pattern under the bucket's prefix as the single `filter_subject`, which NATS 2.9 takes, and sends no
+     * `filter_subjects` (#361).
+     *
+     * @param string|list<string> $filter
+     */
+    #[DataProvider('onePatternForms')]
+    public function testKeysSendsOnePatternAsTheSingleFilterSubject(string|array $filter): void
+    {
+        $consumerReply = '{"stream_name":"KV_cfg","name":"KEYS","num_pending":0,'
+            . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
+            . '"deliver_policy":"last_per_subject","headers_only":true,"filter_subject":"$KV.cfg.user.>"}}';
+
+        [$client, $transport] = $this->connectForKeys($consumerReply);
+
+        self::assertSame([], $client->jetStream()->keyValue('cfg')->keys(filter: $filter)->await());
+
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(1, $configs);
+        self::assertSame('$KV.cfg.user.>', $configs[0]['filter_subject'] ?? null);
+        self::assertArrayNotHasKey('filter_subjects', $configs[0]);
+    }
+
+    /**
+     * keys() with two key patterns filters ONE consumer on both, each under the bucket's prefix, as
+     * `filter_subjects` with no `filter_subject`, and lists the keys the server replays for them (#361).
+     * The reply echoes `filter_subjects`, as a 2.10+ server does, so the #266 reply check passes.
+     */
+    public function testKeysSendsSeveralPatternsAsFilterSubjectsUnderTheBucketPrefix(): void
+    {
+        $consumerReply = '{"stream_name":"KV_cfg","name":"KEYS","num_pending":2,'
+            . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
+            . '"deliver_policy":"last_per_subject","headers_only":true,'
+            . '"filter_subjects":["$KV.cfg.a.>","$KV.cfg.c.*"]}}';
+        $hdrs = "NATS/1.0\r\nNats-Sequence: 3\r\n\r\n";
+        $h = strlen($hdrs);
+
+        [$client, $transport] = $this->connectForKeys($consumerReply, [
+            sprintf("HMSG \$KV.cfg.a.1 2 \$JS.ACK.KV_cfg.KEYS.1.3.1.0.1 %d %d\r\n%s\r\n", $h, $h, $hdrs),
+            sprintf("HMSG \$KV.cfg.c.1 2 \$JS.ACK.KV_cfg.KEYS.1.5.2.0.0 %d %d\r\n%s\r\n", $h, $h, $hdrs),
+        ]);
+
+        $keys = $client->jetStream()->keyValue('cfg')->keys(filter: ['a.>', 'c.*'])->await();
+
+        self::assertEqualsCanonicalizing(['a.1', 'c.1'], $keys);
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(1, $configs);
+        self::assertSame(['$KV.cfg.a.>', '$KV.cfg.c.*'], $configs[0]['filter_subjects'] ?? null);
+        self::assertArrayNotHasKey('filter_subject', $configs[0]);
+        self::assertSame(true, $configs[0]['headers_only'] ?? null);
+        self::assertSame('last_per_subject', $configs[0]['deliver_policy'] ?? null);
+    }
+
+    /**
+     * A server before 2.10 drops `filter_subjects` and creates a consumer without any filter. keys() with
+     * two patterns must not list the whole bucket then: the #266 reply check finds the field missing
+     * from the reply's config and the call fails with an UnsupportedFeatureException (#361).
+     */
+    public function testKeysWithSeveralPatternsFailsWhenTheReplyDropsFilterSubjects(): void
+    {
+        $consumerReply = '{"stream_name":"KV_cfg","name":"KEYS","num_pending":5,'
+            . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
+            . '"deliver_policy":"last_per_subject","headers_only":true}}';
+
+        [$client, $transport] = $this->connectForKeys($consumerReply, [$this->keysLiveTerminatorFrame('b.1')]);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->keys(filter: ['a.>', 'c.*'])->await();
+            self::fail('expected an UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('filter_subjects', $e->feature);
+        }
+
+        self::assertStringNotContainsString('SUB _INBOX.KV.KEYS', implode('', $transport->writes));
+    }
+
+    /**
+     * Patterns keys() and watch() refuse before anything is sent (#361): an empty list, and patterns with
+     * an empty token, a `>` before the last token or a character outside the key set.
+     *
+     * @return iterable<string, array{string|list<string>}>
+     */
+    public static function invalidKeyPatterns(): iterable
+    {
+        yield 'an empty list' => [[]];
+        yield 'an empty pattern' => [''];
+        yield 'an empty token' => ['a..b'];
+        yield 'a trailing dot' => ['a.'];
+        yield 'a > before the last token' => ['a.>.b'];
+        yield 'a space' => ['a b'];
+        yield 'a list with one bad pattern' => [['a.>', 'c..d']];
+    }
+
+    /**
+     * keys() refuses an invalid pattern, or an empty list, with a JetStreamException without an err_code,
+     * and sends no CONSUMER.CREATE (#361). An empty list is not "every key": a list built from data that
+     * came back empty would otherwise list the whole bucket.
+     *
+     * @param string|list<string> $filter
+     */
+    #[DataProvider('invalidKeyPatterns')]
+    public function testKeysRefusesAnInvalidPatternBeforeSendingAnything(string|array $filter): void
+    {
+        $consumerReply = '{"stream_name":"KV_cfg","name":"KEYS","num_pending":0,'
+            . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
+            . '"deliver_policy":"last_per_subject","headers_only":true}}';
+
+        [$client, $transport] = $this->connectForKeys($consumerReply);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->keys(filter: $filter)->await();
+            self::fail('expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertStringStartsWith('Invalid KV key pattern', $e->getMessage());
+            self::assertNull($e->getErrCode());
+        }
+
+        self::assertStringNotContainsString('CONSUMER.CREATE', implode('', $transport->writes));
+    }
+
+    /**
+     * watch() refuses the same patterns as keys(), the string form included, which used to be sent as it
+     * was, and sends no CONSUMER.CREATE (#361).
+     *
+     * @param string|list<string> $pattern
+     */
+    #[DataProvider('invalidKeyPatterns')]
+    public function testWatchRefusesAnInvalidPatternBeforeSendingAnything(string|array $pattern): void
+    {
+        $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x","ack_policy":"none"}}';
+        [$client, $transport] = $this->connectForWatch([$createReply]);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->watch(static function (KeyValueEntry $entry): void {}, $pattern)->await();
+            self::fail('expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertStringStartsWith('Invalid KV key pattern', $e->getMessage());
+            self::assertNull($e->getErrCode());
+        }
+
+        self::assertStringNotContainsString('CONSUMER.CREATE', implode('', $transport->writes));
+    }
+
+    /**
+     * Connects a client for the watch() tests of #361, whose mux requests get $replies in order.
+     *
+     * @param list<string> $replies JSON replies, one per request.
+     * @return array{0: NatsClient, 1: FakeTransport}
+     */
+    private function connectForWatch(array $replies, bool $blockWhenEmpty = false): array
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ], blockWhenEmpty: $blockWhenEmpty);
+        $frames = [];
+        foreach ($replies as $reply) {
+            $frames[] = sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($reply), $reply);
+        }
+        $this->muxServer($transport, $frames);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000, pingIntervalSeconds: 0), $transport));
+        $client->connect()->await();
+
+        return [$client, $transport];
+    }
+
+    /**
+     * watch() with two key patterns follows both with ONE ordered consumer filtered on `filter_subjects`,
+     * each under the bucket's prefix, with no `filter_subject` (#361).
+     */
+    public function testWatchSendsSeveralPatternsAsFilterSubjectsOfOneConsumer(): void
+    {
+        $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x",'
+            . '"ack_policy":"none","filter_subjects":["$KV.cfg.a.>","$KV.cfg.c.*"]}}';
+        [$client, $transport] = $this->connectForWatch([$createReply], blockWhenEmpty: true);
+
+        $client->jetStream()->keyValue('cfg')->watch(static function (KeyValueEntry $entry): void {}, ['a.>', 'c.*'])->await();
+        $client->disconnect()->await();
+
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(1, $configs);
+        self::assertSame(['$KV.cfg.a.>', '$KV.cfg.c.*'], $configs[0]['filter_subjects'] ?? null);
+        self::assertArrayNotHasKey('filter_subject', $configs[0]);
+        // The ordered watch's own settings are still there beside the filters.
+        self::assertSame('new', $configs[0]['deliver_policy'] ?? null);
+        self::assertSame(true, $configs[0]['flow_control'] ?? null);
+    }
+
+    /**
+     * watch() with a list of one pattern sends it as the single `filter_subject`, as the string form does,
+     * which NATS 2.9 takes, and no `filter_subjects` (#361).
+     */
+    public function testWatchSendsAListOfOnePatternAsTheSingleFilterSubject(): void
+    {
+        $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x",'
+            . '"ack_policy":"none","filter_subject":"$KV.cfg.a.>"}}';
+        [$client, $transport] = $this->connectForWatch([$createReply], blockWhenEmpty: true);
+
+        $client->jetStream()->keyValue('cfg')->watch(static function (KeyValueEntry $entry): void {}, ['a.>'])->await();
+        $client->disconnect()->await();
+
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(1, $configs);
+        self::assertSame('$KV.cfg.a.>', $configs[0]['filter_subject'] ?? null);
+        self::assertArrayNotHasKey('filter_subjects', $configs[0]);
+    }
+
+    /**
+     * A two-pattern watch whose consumer goes silent is recreated by the ordered-consumer watchdog with
+     * both patterns: every CONSUMER.CREATE, the first and each replacement, carries both
+     * `filter_subjects` and no `filter_subject` (#361, the watchdog of #113).
+     */
+    public function testATwoPatternWatchRecreatedByItsWatchdogKeepsBothFilters(): void
+    {
+        $filters = '"filter_subjects":["$KV.cfg.a.>","$KV.cfg.c.*"]';
+        $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x","ack_policy":"none",' . $filters . '}}';
+        $deleteReply = '{"success":true}';
+        $recreateReply = '{"stream_name":"KV_cfg","name":"KVWATCH2","config":{"deliver_subject":"_INBOX.JS.ORD.y","ack_policy":"none",' . $filters . '}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ], blockWhenEmpty: true);
+        $this->muxServer($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createReply), $createReply),
+            sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($deleteReply), $deleteReply),
+            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($recreateReply), $recreateReply),
+        ]);
+
+        $errors = [];
+        $options = new NatsOptions(pingIntervalSeconds: 0, errorListener: static function (\Throwable $e) use (&$errors): void {
+            $errors[] = $e;
+        });
+        $client = $this->own(new NatsClient($options, $transport));
+        $client->connect()->await();
+
+        // 30 ms heartbeat -> the watchdog reacts after ~60 ms of silence.
+        $client->jetStream()->keyValue('cfg')->watch(
+            static function (KeyValueEntry $entry): void {},
+            ['a.>', 'c.*'],
+            new KeyWatchOptions(idleHeartbeat: 30_000_000),
+        )->await();
+
+        $deadlineNs = hrtime(true) + 2_000_000_000;
+        while (substr_count(implode('', $transport->writes), '$JS.API.CONSUMER.CREATE.KV_cfg') < 2 && hrtime(true) < $deadlineNs) {
+            delay(0.01);
+        }
+
+        $client->disconnect()->await();
+
+        self::assertStringContainsString('$JS.API.CONSUMER.DELETE.KV_cfg.KVWATCH', implode('', $transport->writes), 'the silent instance must be replaced');
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertGreaterThanOrEqual(2, count($configs), 'a replacement consumer must be created');
+        foreach ($configs as $i => $config) {
+            self::assertSame(['$KV.cfg.a.>', '$KV.cfg.c.*'], $config['filter_subjects'] ?? null, 'CONSUMER.CREATE #' . ($i + 1));
+            self::assertArrayNotHasKey('filter_subject', $config, 'CONSUMER.CREATE #' . ($i + 1));
+        }
+        self::assertSame([], $errors, 'watchdog recreation is recovery, not an error');
+    }
+
+    /**
+     * A two-pattern watch that misses a delivery is recreated from the last delivered revision + 1 with
+     * both patterns: the replacement's `by_start_sequence` replay is filtered on both `filter_subjects`
+     * (#361, the gap recovery of the ordered consumer).
+     */
+    public function testATwoPatternWatchRecreatedAfterAGapKeepsBothFilters(): void
+    {
+        $filters = '"filter_subjects":["$KV.cfg.a.>","$KV.cfg.c.*"]';
+        $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x","ack_policy":"none",' . $filters . '}}';
+        $deleteReply = '{"success":true}';
+        $recreateReply = '{"stream_name":"KV_cfg","name":"KVWATCH2","config":{"deliver_subject":"_INBOX.JS.ORD.y","ack_policy":"none",' . $filters . '}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createReply), $createReply),
+            sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($deleteReply), $deleteReply),
+            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($recreateReply), $recreateReply),
+        ], [
+            '_INBOX.JS.ORD' => [
+                // In order: consumer seq 1, stream seq (revision) 7.
+                "MSG \$KV.cfg.a.1 2 \$JS.ACK.KV_cfg.KVWATCH.1.7.1.0.1 2\r\nv1\r\n",
+                // Gap: consumer seq 3 where 2 was expected, so the consumer is recreated from revision 8.
+                "MSG \$KV.cfg.c.1 2 \$JS.ACK.KV_cfg.KVWATCH.3.9.3.0.0 2\r\nv3\r\n",
+            ],
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000, pingIntervalSeconds: 0), $transport));
+        $client->connect()->await();
+
+        $revisions = [];
+        $client->jetStream()->keyValue('cfg')->watch(static function (KeyValueEntry $entry) use (&$revisions): void {
+            $revisions[] = $entry->revision;
+        }, ['a.>', 'c.*'])->await();
+
+        for ($i = 0; $i < 8; $i++) {
+            $client->processIncoming()->await();
+        }
+
+        self::assertSame([7], $revisions);
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(2, $configs, 'exactly one recreate');
+        self::assertSame('by_start_sequence', $configs[1]['deliver_policy'] ?? null);
+        self::assertSame(8, $configs[1]['opt_start_seq'] ?? null);
+        foreach ($configs as $i => $config) {
+            self::assertSame(['$KV.cfg.a.>', '$KV.cfg.c.*'], $config['filter_subjects'] ?? null, 'CONSUMER.CREATE #' . ($i + 1));
+            self::assertArrayNotHasKey('filter_subject', $config, 'CONSUMER.CREATE #' . ($i + 1));
+        }
+    }
+
+    /**
+     * listKeys(), the alias of keys(), passes both of its arguments on: the filter reaches the consumer
+     * and the caller's progress timeout bounds the stalled replay (#361).
+     */
+    public function testListKeysPassesItsFilterAndTimeoutOn(): void
+    {
+        $consumerReply = '{"stream_name":"KV_cfg","name":"KEYS","num_pending":1,'
+            . '"config":{"deliver_subject":"_INBOX.KV.KEYS.x","ack_policy":"none",'
+            . '"deliver_policy":"last_per_subject","headers_only":true,"filter_subject":"$KV.cfg.c.*"}}';
+
+        [$client, $transport] = $this->connectForKeys($consumerReply);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->listKeys(0.05, filter: 'c.*')->await();
+            self::fail('expected a stalled-replay JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertStringStartsWith('Key enumeration stalled', $e->getMessage());
+            self::assertStringContainsString('0.050 s', $e->getMessage());
+        }
+
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(1, $configs);
+        self::assertSame('$KV.cfg.c.*', $configs[0]['filter_subject'] ?? null);
+        self::assertArrayNotHasKey('filter_subjects', $configs[0]);
+
         $client->disconnect()->await();
     }
 
