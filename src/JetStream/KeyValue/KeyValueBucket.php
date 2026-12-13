@@ -836,13 +836,17 @@ final class KeyValueBucket
         return async(function () use ($progressTimeoutSeconds, $filter): array {
             /** @var list<string> $keys */
             $keys = [];
-            foreach ($this->replayLatestRecords($filter, $progressTimeoutSeconds) as $record) {
-                // Exclude DEL/PURGE tombstones (and server delete-markers) - the same records getAll()
-                // omits - using only the headers; the value body is never fetched.
-                if ($record['operation'] !== 'DEL' && $record['operation'] !== 'PURGE') {
-                    $keys[] = $record['key'];
-                }
-            }
+            $this->replayLatestRecords(
+                $filter,
+                $progressTimeoutSeconds,
+                static function (string $key, string $operation) use (&$keys): void {
+                    // Exclude DEL/PURGE tombstones (and server delete-markers) - the same records getAll()
+                    // omits - using only the headers; the value body is never fetched.
+                    if ($operation !== 'DEL' && $operation !== 'PURGE') {
+                        $keys[] = $key;
+                    }
+                },
+            );
 
             return $keys;
         });
@@ -907,7 +911,18 @@ final class KeyValueBucket
                 ));
             }
 
-            $records = $this->replayLatestRecords('>', $progressTimeoutSeconds);
+            // Only the markers are kept, not a record for every live key.
+            /** @var list<array{key: string, sequence: int, timestampNanos: int}> $markers */
+            $markers = [];
+            $this->replayLatestRecords(
+                '>',
+                $progressTimeoutSeconds,
+                static function (string $key, string $operation, int $sequence, int $timestampNanos) use (&$markers): void {
+                    if ($operation === 'DEL' || $operation === 'PURGE') {
+                        $markers[] = ['key' => $key, 'sequence' => $sequence, 'timestampNanos' => $timestampNanos];
+                    }
+                },
+            );
 
             // The age of a marker is the client's WALL clock minus the server's store timestamp, as nats.go
             // measures it (time.Since(entry.Created())): the server stamps records with its own wall clock, and
@@ -915,19 +930,15 @@ final class KeyValueBucket
             // which this is not.
             $now = (float) (new \DateTimeImmutable())->format('U.u');
             $purged = 0;
-            foreach ($records as $record) {
-                if ($record['operation'] !== 'DEL' && $record['operation'] !== 'PURGE') {
-                    continue;
-                }
-
+            foreach ($markers as $marker) {
                 // Never `seq` and `keep` in one request (the server refuses it), never `seq` at the marker's own
                 // sequence (2.10 and 2.11 remove every record of the subject for `seq: 1`), never the filter
                 // alone (it removes what was written after the replay).
-                $request = ['filter' => $this->subjectForKey($record['key'])];
-                if ($olderThanSeconds > 0 && $now - $record['timestampNanos'] / 1e9 < $olderThanSeconds) {
+                $request = ['filter' => $this->subjectForKey($marker['key'])];
+                if ($olderThanSeconds > 0 && $now - $marker['timestampNanos'] / 1e9 < $olderThanSeconds) {
                     $request['keep'] = 1;
                 } else {
-                    $request['seq'] = $record['sequence'] + 1;
+                    $request['seq'] = $marker['sequence'] + 1;
                 }
 
                 $purged += $this->jetStream->purgeStream($this->streamName(), $request)->await()['purged'];
@@ -940,8 +951,14 @@ final class KeyValueBucket
     /**
      * The headers-only `last_per_subject` replay behind {@see keys()} and {@see purgeDeletes()}: an
      * ephemeral push consumer replays the latest record of every key matching `$filter`, carrying only
-     * its headers, and the records come back in replay order (stream-sequence order). Records outside
-     * the bucket's prefix, and deliveries without a parseable `$JS.ACK` reply subject, are left out.
+     * its headers. Each record is handed to `$onRecord` as it arrives, in replay order (stream-sequence
+     * order), and nothing is kept here, so a caller holds only what it needs: `keys()` the live key
+     * names, `purgeDeletes()` the markers (a list of every record took about 4.5 times `keys()`' memory,
+     * #370). Records outside the bucket's prefix, and deliveries without a parseable `$JS.ACK` reply
+     * subject, are left out.
+     *
+     * `$onRecord` runs inside the connection's dispatch loop, from the deliver subscription's handler:
+     * it must not throw, or it tears down every subscription on the connection (the #90 class).
      *
      * The replay is bounded by a progress timeout: the stall clock resets on every replayed record with
      * readable metadata, delete and purge markers included, so a bucket that holds mostly markers is not
@@ -949,9 +966,12 @@ final class KeyValueBucket
      * on every way out ({@see deleteReplayConsumer()}, #367), before this method returns or throws.
      *
      * @param string|list<string> $filter A key pattern, or a non-empty list of them; `>` is every key.
-     * @return list<array{key: string, operation: string, sequence: int, timestampNanos: int}>
+     * @param \Closure(string, string, int, int): void $onRecord Called with the key, its operation as
+     *                                                          {@see operationFromHeaders()} reads it, the
+     *                                                          record's stream sequence and its store
+     *                                                          timestamp in nanoseconds.
      */
-    private function replayLatestRecords(string|array $filter, float $progressTimeoutSeconds): array
+    private function replayLatestRecords(string|array $filter, float $progressTimeoutSeconds, \Closure $onRecord): void
     {
         [$filterSubject, $filterOptions] = $this->consumerFilterFor($filter);
         $deliver = Inbox::generate($this->client->options()->inboxPrefix . '.KV.KEYS');
@@ -967,14 +987,12 @@ final class KeyValueBucket
         try {
             $pending = (int) ($consumer->raw['num_pending'] ?? 0);
             if ($pending === 0) {
-                return [];
+                return;
             }
 
-            /** @var list<array{key: string, operation: string, sequence: int, timestampNanos: int}> $records */
-            $records = [];
             $replayed = 0;
             $caughtUp = false;
-            $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use (&$records, &$replayed, &$caughtUp): void {
+            $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use ($onRecord, &$replayed, &$caughtUp): void {
                 // Null-tolerant metadata parse: a non-conformant / control delivery without a parseable
                 // $JS.ACK reply subject must NOT throw out of the shared dispatch loop and tear down every
                 // subscription on the connection (the #90 class, as in history()). Skip such a frame.
@@ -986,12 +1004,12 @@ final class KeyValueBucket
                 ++$replayed;
                 $key = $this->keyFromSubject($message->subject);
                 if ($key !== null && $key !== '') {
-                    $records[] = [
-                        'key' => $key,
-                        'operation' => $this->operationFromHeaders(NatsHeaders::fromWireBlock($message->rawHeaders)),
-                        'sequence' => $meta->streamSequence,
-                        'timestampNanos' => $meta->timestampNanos,
-                    ];
+                    $onRecord(
+                        $key,
+                        $this->operationFromHeaders(NatsHeaders::fromWireBlock($message->rawHeaders)),
+                        $meta->streamSequence,
+                        $meta->timestampNanos,
+                    );
                 }
 
                 if ($meta->numPending === 0) {
@@ -1019,7 +1037,7 @@ final class KeyValueBucket
                             'Key enumeration stalled: no progress for %.3f s (collected %d key(s), '
                                 . 'replay not caught up)',
                             $progressTimeoutSeconds,
-                            count($records),
+                            $replayed,
                         ));
                     }
 
@@ -1044,8 +1062,6 @@ final class KeyValueBucket
             } finally {
                 $this->client->unsubscribe($sid)->await();
             }
-
-            return $records;
         } finally {
             $this->deleteReplayConsumer($consumer->name);
         }

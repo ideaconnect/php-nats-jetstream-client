@@ -43,7 +43,8 @@ of the next release that names the release and the entry it corrects.
   marker did not reset the stall clock, so a replay that went on delivering markers, and no live key, for longer than
   the progress timeout threw "Key enumeration stalled" although it was making progress (#368; six markers 0.1 s
   apart under `keys(0.25)` failed after 0.25 s). Every replayed record with readable metadata now counts, markers
-  included. The "collected N key(s)" of that message now counts every key replayed so far, deleted ones included.
+  included. The "collected N key(s)" of that message now counts every record replayed so far, delete and purge
+  markers included.
 
 ## [2.47.2] - 2026-12-13
 
