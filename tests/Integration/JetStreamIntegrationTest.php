@@ -1898,6 +1898,79 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * purgeDeletes() (#368) against a live server. With the default threshold every marker is young, so each
+     * deleted key keeps its marker and loses only the revisions under it; with -1 every marker goes, with what
+     * is under it, and the stream holds only the live key's record. keys() is the same before and after both
+     * calls, each return value is the drop in the stream's message count, and no replay consumer is left (the
+     * 2 s CONSUMER.NAMES poll of testJetStreamKeyValueKeysAndHistoryDeleteTheirReplayConsumer).
+     */
+    public function testJetStreamKeyValuePurgeDeletesRemovesMarkersAndKeepsYoungOnes(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'pdel' . strtolower(bin2hex(random_bytes(2)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $kv = $client->jetStream()->keyValue($bucket);
+        $kv->create(['history' => 5])->await();
+
+        foreach (['live', 'twice', 'gone', 'purged'] as $key) {
+            $kv->put($key, 'one')->await();
+        }
+        $kv->put('twice', 'two')->await();
+        $kv->delete('gone')->await();     // [PUT, DEL]
+        $kv->purge('purged')->await();    // the rollup leaves [PURGE]
+        $kv->delete('twice')->await();    // deleted last: [PUT, PUT, DEL]
+
+        $messages = static fn(): int => (int) $kv->getStatus()->await()['messages'];
+        $operations = static fn(string $key): array => array_map(
+            static fn(KeyValueEntry $entry): string => $entry->operation,
+            $kv->history($key)->await(),
+        );
+
+        self::assertSame(7, $messages());
+        self::assertSame(['live'], $kv->keys()->await());
+
+        // Default threshold (30 minutes): every marker was written just now, so each keeps itself.
+        $before = $messages();
+        $purged = $kv->purgeDeletes()->await();
+        self::assertSame($before - $messages(), $purged, 'the return value must be the drop in the message count');
+        self::assertSame(3, $purged);
+        self::assertSame(['DEL'], $operations('twice'), 'the key deleted last must keep only its marker');
+        self::assertSame(['DEL'], $operations('gone'));
+        self::assertSame(['PURGE'], $operations('purged'));
+        self::assertSame(['live'], $kv->keys()->await());
+
+        // A negative threshold: every marker goes.
+        $before = $messages();
+        $purged = $kv->purgeDeletes(-1)->await();
+        self::assertSame($before - $messages(), $purged, 'the return value must be the drop in the message count');
+        self::assertSame(3, $purged);
+        self::assertSame(1, $messages(), 'only the live key\'s record must be left');
+        self::assertSame(['PUT'], $operations('live'));
+        foreach (['twice', 'gone', 'purged'] as $key) {
+            self::assertSame([], $operations($key), $key . ' must have no record left');
+        }
+        self::assertSame(['live'], $kv->keys()->await());
+
+        $names = [];
+        $deadline = microtime(true) + 2.0;
+        do {
+            $names = $client->jetStream()->consumerNames($kv->streamName())->await();
+            if ($names === []) {
+                break;
+            }
+            delay(0.05);
+        } while (microtime(true) < $deadline);
+
+        self::assertSame([], $names, 'no ephemeral replay consumer must be left on the stream');
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * keys() and listKeys() with a key pattern or a list of them (#361) list only the matching live keys:
      * one pattern rides the consumer's `filter_subject`, two ride `filter_subjects`, and the deleted
      * `a.3` stays out. The patterns share no key, so every server release gives the same answer. Two
