@@ -1691,8 +1691,10 @@ final class KeyValueBucketTest extends TestCase
         try {
             $this->callReplay($client, $op, progressTimeoutSeconds: 0.05);
             self::fail('expected a stalled-replay JetStreamException');
-        } catch (JetStreamException) {
-            // Expected: the stall bound is #121's own check, not this one's concern.
+        } catch (JetStreamException $e) {
+            // Expected: the stall bound is #121's own check, not this one's concern. Pin that it is the
+            // stall exception (both methods' messages contain "stalled"), not any other JetStreamException.
+            self::assertStringContainsString('stalled', $e->getMessage());
         }
 
         $writes = implode('', $transport->writes);

@@ -28,17 +28,17 @@ of the next release that names the release and the entry it corrects.
   empty bucket or a key with no records, where no subscription was ever made. On nats-server 2.15+, whose
   default `max_consumers` of 1000 per stream applies to KV streams too (`max_consumers: -1` does not lift it),
   the 1001st such call within 5 minutes on one bucket - and any `watch()` on it - failed with err_code 10026
-  "maximum consumers limit reached", and so did every other client's consumer on the same stream. Both methods
+  "maximum consumers limit reached", and so did every other client's consumer create on the same stream. Both methods
   now delete the consumer with a best-effort, fire-and-forget publish (no reply subject, never a request) once
   they are done, on every way out: the empty-bucket return, the normal return, and a thrown error (a stalled
   replay included). A failed delete (an invalid subject, a closed connection, a lost write) never changes what
   the call returns or throws; the 5-minute `inactive_threshold` stays as the fallback for a lost delete.
 - `[bugfix]` `ObjectStoreBucket::streamChunks()` (the chunked download behind `get()`/`getToCallback()`)
   caught only `JetStreamException` around its own best-effort consumer-delete cleanup, unlike every other such
-  cleanup in the codebase. Because that delete IS a request, a reply that never arrives (a lost reply, a
-  closed connection) throws a `TimeoutException` instead, which turned a download that had already received
-  every chunk - and already handed them all to the caller's callback - into a failure. The catch now takes
-  `\Throwable`, as `KeyValueBucket`'s own cleanup does (#367).
+  cleanup in the codebase. That delete IS a request: a reply that never arrives throws a `TimeoutException`, and
+  a closed connection a `ConnectionException`, neither of them a `JetStreamException`. Either one turned a
+  download that had already received every chunk - and already handed them all to the caller's callback - into
+  a failure. The catch now takes `\Throwable`, as `KeyValueBucket`'s own cleanup does (#367).
 
 ## [2.47.1] - 2026-12-11
 
