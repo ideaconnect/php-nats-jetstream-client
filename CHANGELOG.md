@@ -31,10 +31,22 @@ of the next release that names the release and the entry it corrects.
   `purgeDeletes()` test also asserts no `STREAM.PURGE` is written (#372).
 - `[docs]` `testKeysCountsMarkersAsReplayProgress` and `testPurgeDeletesCountsMarkersAsReplayProgress` now pace
   twelve DEL markers under a 1.0 s progress bound instead of six under 0.25 s (#373): `main`'s Mutation job runs
-  the unit suite under Xdebug in random order, and a run stopping the test process for about 0.2 s during the
-  replay failed the pair with CI's `JetStreamException` message, with no change behind it. The wider margin (0.9 s)
-  survives such a stop while the 1.2 s replay still outlasts the bound, so the pair still fails when `#368`'s bug
+  the unit suite under Xdebug in random order, and run 49121753300 failed `testKeysCountsMarkersAsReplayProgress`
+  there with `Key enumeration stalled: no progress for 0.250 s (collected 0 key(s), replay not caught up)`, with no
+  change behind it; a probe showed that a stop of the test process of about 0.2 s during the
+  replay fails either test of the pair. The wider margin (0.9 s)
+  survives such a stop while the 1.2 s replay still outlasts the bound, so the pair still fails when #368's bug
   is put back.
+
+### Documentation
+
+- `[docs]` README "NATS Server Version Requirements": the paragraph 2.48.1 added on nats-server 2.9 and
+  `filter_subjects` (#374) said that such a server never gets as far as dropping the field from a reply. That holds
+  only for a `deliver_policy: last_per_subject` create (`keys()` with several patterns, and a `watch()` whose
+  `KeyWatchOptions` replays the current values), which the server refuses. With any other deliver policy a 2.9 server
+  creates the consumer without the filter, and the reply check fails the call as it does for any dropped field: that
+  consumer exists. The paragraph now names both outcomes, and the `requestConsumerChange()` docblock says the same. In
+  "Listing and watching some of the keys", "`keys()`'s and a `watch()`" now reads "`keys()` and a `watch()`" (#375).
 
 ## [2.48.1] - 2026-12-13
 

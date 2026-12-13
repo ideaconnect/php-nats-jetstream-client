@@ -5805,12 +5805,13 @@ final class JetStreamContext
      * Sends a consumer create (create-or-update) request with the checks of {@see requestStreamChange()}
      * for the version-gated consumer fields (`filter_subjects`, `priority_*`, `pause_until`, #266).
      *
-     * A server that does not know `filter_subjects` at all (nats-server 2.9) never gets as far as that
+     * A server that does not know `filter_subjects` at all (nats-server 2.9) does not always get as far as that
      * reply check: it refuses a `deliver_policy: last_per_subject` create with the field set exactly as
      * it would refuse one with no filter (err_code 10094, #371), before the client can see the reply's
      * config. That refusal is mapped to the same {@see UnsupportedFeatureException} here
      * ({@see FeatureSupport::unsupportedFromConsumerCreateRefusal()}); any other refusal is re-thrown
-     * unchanged.
+     * unchanged. With any other deliver policy a 2.9 server creates the consumer without the field, and the
+     * reply check fails the call as it does for any dropped field (#375).
      *
      * @param array<string,mixed> $config The consumer config.
      */
