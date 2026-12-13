@@ -1853,6 +1853,51 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * keys() and history() must not leave their ephemeral consumer behind (#367): after several calls on
+     * one bucket, CONSUMER.NAMES reports none left. The delete is a bare publish with no reply, so a read
+     * right after the calls can still see the consumer for a short while - nats-server answers
+     * CONSUMER.NAMES/STREAM.INFO off a different internal queue than the delete, so a read can overtake
+     * it. Poll briefly instead of asserting at once.
+     */
+    public function testJetStreamKeyValueKeysAndHistoryDeleteTheirReplayConsumer(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'nocon' . strtolower(bin2hex(random_bytes(2)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $kv = $client->jetStream()->keyValue($bucket);
+        $kv->create(['history' => 5])->await();
+
+        $kv->put('a', 'one')->await();
+        $kv->put('a', 'two')->await();
+        $kv->put('b', 'one')->await();
+
+        $kv->keys()->await();
+        $kv->keys()->await();
+        $kv->keys(filter: 'a')->await();
+        $kv->history('a')->await();
+        $kv->history('b')->await();
+        $kv->history('nokey')->await();
+
+        $names = [];
+        $deadline = microtime(true) + 2.0;
+        do {
+            $names = $client->jetStream()->consumerNames($kv->streamName())->await();
+            if ($names === []) {
+                break;
+            }
+            delay(0.05);
+        } while (microtime(true) < $deadline);
+
+        self::assertSame([], $names, 'no ephemeral replay consumer must be left on the stream');
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * keys() and listKeys() with a key pattern or a list of them (#361) list only the matching live keys:
      * one pattern rides the consumer's `filter_subject`, two ride `filter_subjects`, and the deleted
      * `a.3` stays out. The patterns share no key, so every server release gives the same answer. Two

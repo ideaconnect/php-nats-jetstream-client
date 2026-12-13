@@ -723,6 +723,59 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * streamChunks()'s cleanup delete is a request (unlike KeyValueBucket's #367 fix), so a reply that
+     * never arrives (a lost reply, a closed connection) times out. That must not turn a download which
+     * already received every chunk into a failure: the delete's cleanup catches \Throwable, not only
+     * JetStreamException, so a TimeoutException from it is swallowed the same way (#367 part B).
+     */
+    public function testGetToCallbackSucceedsWhenTheCleanupDeleteTimesOut(): void
+    {
+        $nuid = 'nuidcbnoreply';
+        $chunks = ['abc', 'def', 'ghi'];
+        $assembled = implode('', $chunks);
+        $meta = $this->metaGetResponse('multi.txt', [
+            'nuid' => $nuid,
+            'size' => strlen($assembled),
+            'chunks' => count($chunks),
+            'digest' => $this->digestOf($assembled),
+        ]);
+        $consumer = '{"stream_name":"OBJ_assets","name":"EPHCBM","config":{"ack_policy":"explicit"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $transport->enqueueOnWriteContaining = [
+            '_INBOX.JS.FETCH' => [
+                "MSG _INBOX.JS.FETCH.c 2 3\r\nabc\r\n",
+                "MSG _INBOX.JS.FETCH.c 2 3\r\ndef\r\n",
+                "MSG _INBOX.JS.FETCH.c 2 3\r\nghi\r\n",
+            ],
+        ];
+        // No reply queued for the CONSUMER.DELETE cleanup: it never answers and times out.
+        $this->muxReplies($transport, [
+            $this->directReplyFromEnvelope($meta, 1),                             // info() Direct Get
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($consumer), $consumer), // CONSUMER.CREATE
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 200), $transport));
+        $client->connect()->await();
+
+        $captured = [];
+        $info = $client->jetStream()->objectStore('assets')->getToCallback(
+            'multi.txt',
+            static function (string $chunk) use (&$captured): void {
+                $captured[] = $chunk;
+            },
+        )->await();
+
+        self::assertSame(['abc', 'def', 'ghi'], $captured);
+        self::assertNotNull($info);
+        self::assertSame('multi.txt', $info->name);
+        self::assertSame(3, $info->chunks);
+    }
+
+    /**
      * Verifies getToCallback returns null for a deleted object without invoking the callback.
      */
     public function testGetToCallbackReturnsNullForDeletedObjects(): void

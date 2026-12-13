@@ -1554,6 +1554,213 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
+     * The two replay methods that create an ephemeral push consumer and must delete it once they are done
+     * (#367): keys() scripted with the consumer name KEYS, history('theme') with HIST. Every test below
+     * runs against both via this provider.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function replayOperations(): iterable
+    {
+        yield 'keys()' => ['keys'];
+        yield "history('theme')" => ['history'];
+    }
+
+    /** The consumer name a connectForReplay() create reply scripts for $op ('keys' or 'history'). */
+    private function replayConsumerName(string $op): string
+    {
+        return $op === 'keys' ? 'KEYS' : 'HIST';
+    }
+
+    /** The substring of $op's own deliver SUB subject, as muxServer()'s $deliverOnSub expects. */
+    private function replayDeliverNeedle(string $op): string
+    {
+        return $op === 'keys' ? '_INBOX.KV.KEYS' : '_INBOX.KV.HIST';
+    }
+
+    /** A CONSUMER.CREATE reply for $op; $named = false omits `name`, as a server that assigns none would. */
+    private function replayCreateReply(string $op, int $numPending, bool $named = true): string
+    {
+        $name = $named ? sprintf(',"name":"%s"', $this->replayConsumerName($op)) : '';
+
+        return sprintf(
+            '{"stream_name":"KV_cfg"%s,"num_pending":%d,"config":{"deliver_subject":"d","ack_policy":"none"}}',
+            $name,
+            $numPending,
+        );
+    }
+
+    /** The one delivery that reports num_pending 0 (caught up at once) for $op, key/revision 'theme'/v1. */
+    private function replayCaughtUpFrame(string $op): string
+    {
+        if ($op === 'keys') {
+            return $this->keysLiveTerminatorFrame('theme');
+        }
+
+        return "MSG dlv 2 \$JS.ACK.KV_cfg.HIST.1.3.1.0.0 2\r\nv1\r\n";
+    }
+
+    /** Calls $op on bucket 'cfg' through a client with an optional domain, and awaits the result. */
+    private function callReplay(NatsClient $client, string $op, ?string $domain = null, ?float $progressTimeoutSeconds = null): mixed
+    {
+        $kv = $client->jetStream(domain: $domain)->keyValue('cfg');
+
+        return $op === 'keys'
+            ? $kv->keys($progressTimeoutSeconds)->await()
+            : $kv->history('theme', $progressTimeoutSeconds)->await();
+    }
+
+    /**
+     * Connects a client for a keys()/history() replay test, the same way connectForKeys() does: the create
+     * reply is a mux request, and $deliverFrames (when given) are enqueued verbatim on the deliver
+     * subscription for $op once its SUB is written.
+     *
+     * @param list<string> $deliverFrames
+     * @return array{0: NatsClient, 1: FakeTransport}
+     */
+    private function connectForReplay(string $op, string $createReply, array $deliverFrames = [], ?NatsOptions $options = null): array
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createReply), $createReply),
+        ], $deliverFrames === [] ? [] : [$this->replayDeliverNeedle($op) => $deliverFrames]);
+
+        $client = $this->own(new NatsClient($options ?? new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        return [$client, $transport];
+    }
+
+    /**
+     * keys() and history() delete their replay consumer exactly once, with a bare publish (no reply
+     * subject - never a request) to `$JS.API.CONSUMER.DELETE.<stream>.<consumer>`, after the deliver
+     * subscription (sid 2) is unsubscribed (#367).
+     */
+    #[DataProvider('replayOperations')]
+    public function testReplayDeletesItsConsumerExactlyOnceAfterUnsubscribing(string $op): void
+    {
+        $name = $this->replayConsumerName($op);
+        [$client, $transport] = $this->connectForReplay($op, $this->replayCreateReply($op, 1), [$this->replayCaughtUpFrame($op)]);
+
+        $this->callReplay($client, $op);
+
+        $writes = implode('', $transport->writes);
+        $deleteFrame = "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.{$name} 0\r\n\r\n";
+        self::assertSame(1, substr_count($writes, $deleteFrame), 'the delete must be written exactly once');
+        self::assertGreaterThan(
+            strpos($writes, "UNSUB 2\r\n"),
+            strpos($writes, $deleteFrame),
+            'the delete must be written after the deliver subscription is torn down',
+        );
+    }
+
+    /**
+     * A create reply reporting no pending records short-circuits keys()/history() to an empty result
+     * without ever subscribing to the deliver inbox - but the consumer still exists on the server and
+     * must still be deleted (#367).
+     */
+    #[DataProvider('replayOperations')]
+    public function testReplayDeletesItsConsumerWhenThereIsNoPending(string $op): void
+    {
+        $name = $this->replayConsumerName($op);
+        [$client, $transport] = $this->connectForReplay($op, $this->replayCreateReply($op, 0));
+
+        $this->callReplay($client, $op);
+
+        $writes = implode('', $transport->writes);
+        self::assertSame(1, substr_count($writes, "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.{$name} 0\r\n\r\n"));
+        self::assertStringNotContainsString('SUB ' . $this->replayDeliverNeedle($op), $writes);
+    }
+
+    /**
+     * A stalled replay (no delivery arrives within the caller's progress bound) still deletes the
+     * consumer, after the deliver subscription is unsubscribed - the stall exception still reaches the
+     * caller (#367).
+     */
+    #[DataProvider('replayOperations')]
+    public function testReplayDeletesItsConsumerAfterAStalledReplayThrows(string $op): void
+    {
+        $name = $this->replayConsumerName($op);
+        // num_pending > 0 so the replay proceeds, but no deliver frame is ever seeded: the progress
+        // clock expires and the call throws (mirrors testKeysThrowsOnStalledReplayAndStillUnsubscribes).
+        [$client, $transport] = $this->connectForReplay($op, $this->replayCreateReply($op, 2));
+
+        try {
+            $this->callReplay($client, $op, progressTimeoutSeconds: 0.05);
+            self::fail('expected a stalled-replay JetStreamException');
+        } catch (JetStreamException) {
+            // Expected: the stall bound is #121's own check, not this one's concern.
+        }
+
+        $writes = implode('', $transport->writes);
+        $deleteFrame = "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.{$name} 0\r\n\r\n";
+        self::assertSame(1, substr_count($writes, $deleteFrame));
+        self::assertGreaterThan(strpos($writes, "UNSUB 2\r\n"), strpos($writes, $deleteFrame));
+
+        $client->disconnect()->await();
+    }
+
+    /**
+     * On a context with a JetStream domain, the delete goes through the domain's own API prefix, exactly
+     * as the consumer's own create did (#367).
+     */
+    #[DataProvider('replayOperations')]
+    public function testReplayDeletesThroughTheDomainPrefix(string $op): void
+    {
+        $name = $this->replayConsumerName($op);
+        [$client, $transport] = $this->connectForReplay($op, $this->replayCreateReply($op, 1), [$this->replayCaughtUpFrame($op)]);
+
+        $this->callReplay($client, $op, domain: 'hub');
+
+        $writes = implode('', $transport->writes);
+        self::assertStringContainsString("PUB \$JS.hub.API.CONSUMER.DELETE.KV_cfg.{$name} 0\r\n\r\n", $writes);
+    }
+
+    /**
+     * A delete whose write fails (a closed connection, an invalid subject, a lost write) is swallowed: it
+     * must never turn a successful keys()/history() call into an error (#367).
+     */
+    #[DataProvider('replayOperations')]
+    public function testReplayReturnsItsResultWhenTheDeleteWriteFails(string $op): void
+    {
+        [$client, $transport] = $this->connectForReplay(
+            $op,
+            $this->replayCreateReply($op, 1),
+            [$this->replayCaughtUpFrame($op)],
+            new NatsOptions(requestTimeoutMs: 1000, reconnectEnabled: false),
+        );
+        $transport->throwOnWriteContaining = 'CONSUMER.DELETE';
+
+        $result = $this->callReplay($client, $op);
+
+        self::assertNotSame([], $result, 'the call must still return its own result');
+    }
+
+    /**
+     * A create reply without `name` is read as an empty consumer name (#367's "do not special-case"): the
+     * delete publish()'s subject then ends in a bare dot, which fails validation before anything reaches
+     * the wire. That failure is caught the same as any other, so the call still returns its result, and
+     * nothing containing CONSUMER.DELETE is ever written.
+     */
+    #[DataProvider('replayOperations')]
+    public function testReplayWithoutAConsumerNameWritesNoDelete(string $op): void
+    {
+        [$client, $transport] = $this->connectForReplay(
+            $op,
+            $this->replayCreateReply($op, 1, named: false),
+            [$this->replayCaughtUpFrame($op)],
+        );
+
+        $result = $this->callReplay($client, $op);
+
+        self::assertNotSame([], $result, 'the call must still return its own result');
+        self::assertStringNotContainsString('CONSUMER.DELETE', implode('', $transport->writes));
+    }
+
+    /**
      * The decoded `config` of every CONSUMER.CREATE request on $stream's stream (the `cfg` bucket's
      * `KV_cfg` by default), in write order (#361/#363). Asserting on the decoded config, not on the
      * request's bytes, tells `filter_subject` from a `filter_subjects` array that holds the same subject.
