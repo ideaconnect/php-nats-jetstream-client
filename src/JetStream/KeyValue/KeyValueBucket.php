@@ -909,7 +909,11 @@ final class KeyValueBucket
 
             $records = $this->replayLatestRecords('>', $progressTimeoutSeconds);
 
-            $now = microtime(true);
+            // The age of a marker is the client's WALL clock minus the server's store timestamp, as nats.go
+            // measures it (time.Since(entry.Created())): the server stamps records with its own wall clock, and
+            // hrtime() has no fixed origin to compare that with. #88's monotonic rule is for timeouts and waits,
+            // which this is not.
+            $now = (float) (new \DateTimeImmutable())->format('U.u');
             $purged = 0;
             foreach ($records as $record) {
                 if ($record['operation'] !== 'DEL' && $record['operation'] !== 'PURGE') {
