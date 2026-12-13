@@ -76,6 +76,94 @@ final class FeatureSupportTest extends TestCase
     }
 
     /**
+     * Verifies the 2.9 consumer-create refusal ("filter subject is not set") maps to an
+     * UnsupportedFeatureException for filter_subjects, carrying the connected server's version in the
+     * message and the server's exception as previous (#371).
+     */
+    public function testUnsupportedFromConsumerCreateRefusalMapsTheDroppedFilterRefusal(): void
+    {
+        $previous = new JetStreamException(
+            'consumer delivery policy is deliver last per subject, but optional filter subject is not set',
+            400,
+            errCode: 10094,
+        );
+
+        $e = FeatureSupport::unsupportedFromConsumerCreateRefusal(
+            $previous,
+            ['filter_subjects' => ['a.>', 'c.*'], 'deliver_policy' => 'last_per_subject'],
+            '2.9.25',
+        );
+
+        self::assertInstanceOf(UnsupportedFeatureException::class, $e);
+        self::assertSame('filter_subjects', $e->feature);
+        self::assertSame('2.10', $e->requiredVersion);
+        self::assertSame('2.9.25', $e->serverVersion);
+        self::assertSame(400, $e->getCode());
+        self::assertSame(10094, $e->getErrCode());
+        self::assertSame($previous, $e->getPrevious());
+        self::assertSame(
+            'The "filter_subjects" feature requires NATS server 2.10+, and the server (connected server '
+                . 'reports 2.9.25) dropped the field: nothing was set up. (consumer delivery policy is '
+                . 'deliver last per subject, but optional filter subject is not set)',
+            $e->getMessage(),
+        );
+    }
+
+    /**
+     * Verifies an unknown connected server version renders as "unknown" in the message, like
+     * unsupportedFromApiError() does (#371).
+     */
+    public function testUnsupportedFromConsumerCreateRefusalWithUnknownServerVersion(): void
+    {
+        $previous = new JetStreamException(
+            'consumer delivery policy is deliver last per subject, but optional filter subject is not set',
+            400,
+            errCode: 10094,
+        );
+
+        $e = FeatureSupport::unsupportedFromConsumerCreateRefusal(
+            $previous,
+            ['filter_subjects' => ['a.>'], 'deliver_policy' => 'last_per_subject'],
+            null,
+        );
+
+        self::assertInstanceOf(UnsupportedFeatureException::class, $e);
+        self::assertNull($e->serverVersion);
+        self::assertStringContainsString('reports unknown', $e->getMessage());
+    }
+
+    /**
+     * Verifies the three refusals that use the same err_code 10094 but are not a dropped field (no filter
+     * at all; opt_start_seq already set, or missing for by_start_sequence) are left as null, so the caller
+     * re-throws the server's own exception unchanged (#371).
+     */
+    public function testUnsupportedFromConsumerCreateRefusalIgnoresOtherDeliveryPolicyRefusals(): void
+    {
+        $config = ['filter_subjects' => ['a.>'], 'deliver_policy' => 'last_per_subject'];
+
+        self::assertNull(FeatureSupport::unsupportedFromConsumerCreateRefusal(
+            new JetStreamException('consumer delivery policy is deliver last per subject, but optional filter subject is not set', 400, errCode: 10094),
+            ['deliver_policy' => 'last_per_subject'],
+            '2.9.25',
+        ));
+        self::assertNull(FeatureSupport::unsupportedFromConsumerCreateRefusal(
+            new JetStreamException('consumer delivery policy is deliver last per subject, but optional start sequence is also set', 400, errCode: 10094),
+            $config,
+            '2.9.25',
+        ));
+        self::assertNull(FeatureSupport::unsupportedFromConsumerCreateRefusal(
+            new JetStreamException('consumer delivery policy is deliver by start sequence, but optional start sequence is not set', 400, errCode: 10094),
+            $config,
+            '2.9.25',
+        ));
+        self::assertNull(FeatureSupport::unsupportedFromConsumerCreateRefusal(
+            new JetStreamException('consumer delivery policy is deliver last per subject, but optional filter subject is not set', 400, errCode: 10058),
+            $config,
+            '2.9.25',
+        ));
+    }
+
+    /**
      * Verifies the scheduler features that came after the first scheduler release report 2.14 (#267).
      */
     public function testRequiredVersionOfTheScheduleFeatures(): void

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\JetStream;
 
+use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 
 /**
@@ -18,7 +19,9 @@ use IDCT\NATS\Exception\UnsupportedFeatureException;
  * {@see JetStreamContext} therefore judge the server's reply: {@see assertHonored()} checks that the
  * config the server returned still carries each requested field, and fails naming the field the server
  * dropped, or saying the reply carries no config to confirm it. A strict server's own
- * `unknown field "X"` rejection is mapped as well ({@see unsupportedFromApiError()}).
+ * `unknown field "X"` rejection is mapped as well ({@see unsupportedFromApiError()}), and so is a 2.9
+ * server's refusal of a `filter_subjects` consumer create, which that release never reads at all
+ * ({@see unsupportedFromConsumerCreateRefusal()}, #371).
  *
  * Nothing is refused before a request because of the server version (ADR-44, #272): a JetStream request
  * is answered by the meta leader or by the server hosting the asset, and the server the client is
@@ -295,6 +298,65 @@ final class FeatureSupport
             ),
             $code,
             errCode: $errCode,
+        );
+    }
+
+    /**
+     * If a consumer create was refused because the server dropped `filter_subjects` entirely (nats-server
+     * 2.9, #371), returns an {@see UnsupportedFeatureException} to throw in its place; otherwise null (the
+     * caller re-throws $e unchanged).
+     *
+     * A 2.9 server does not know the plural `filter_subjects` field at all, so it is never read: a
+     * `deliver_policy: last_per_subject` create with `filter_subjects` set is refused exactly as one
+     * with no filter would be, err_code 10094 `consumer delivery policy is deliver last per subject, but
+     * optional filter subject is not set` (nats-server checks only the singular `FilterSubject` on 2.9.0
+     * through 2.9.25; 2.10+ also checks the plural field and accepts the request). The refusal reaches the
+     * client as a plain {@see JetStreamException}, raised before this mapping runs, since its wording does
+     * not match the strict-server `unknown field "X"` rejection {@see unsupportedFromApiError()} maps.
+     *
+     * The same err_code 10094 is nats-server's generic delivery-policy error: a request with no filter at
+     * all gets the identical wording on every release, and other combinations (`opt_start_seq` already
+     * set, or missing for `by_start_sequence`) get their own wording. Those are not a dropped field and
+     * must stay a plain {@see JetStreamException}, so all three conditions below are required:
+     *
+     * - $e carries err_code 10094;
+     * - $e's description contains "filter subject is not set", not some other 10094 wording;
+     * - $config asked for `filter_subjects` ({@see requestedFields()}).
+     *
+     * @internal For {@see \IDCT\NATS\JetStream\JetStreamContext::requestConsumerChange()} (#371); not
+     *           part of the supported API.
+     *
+     * @param array<string,mixed> $config The consumer config that was sent.
+     */
+    public static function unsupportedFromConsumerCreateRefusal(
+        JetStreamException $e,
+        array $config,
+        ?string $serverVersion,
+    ): ?UnsupportedFeatureException {
+        if ($e->getErrCode() !== 10094 || !str_contains($e->getMessage(), 'filter subject is not set')) {
+            return null;
+        }
+
+        if (!in_array('filter_subjects', self::requestedFields($config), true)) {
+            return null;
+        }
+
+        $required = self::CONFIG_FIELDS['filter_subjects'];
+        $reported = ($serverVersion !== null && $serverVersion !== '') ? $serverVersion : 'unknown';
+
+        return new UnsupportedFeatureException(
+            'filter_subjects',
+            $required,
+            $serverVersion,
+            sprintf(
+                'The "filter_subjects" feature requires NATS server %s+, and the server (connected server reports %s) dropped the field: nothing was set up. (%s)',
+                $required,
+                $reported,
+                $e->getMessage(),
+            ),
+            $e->getCode(),
+            $e,
+            $e->getErrCode(),
         );
     }
 

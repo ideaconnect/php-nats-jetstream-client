@@ -1079,6 +1079,157 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
+     * On nats-server 2.9, a consumer create that sends `filter_subjects` with `deliver_policy:
+     * last_per_subject` is refused by the server itself (err_code 10094, "... optional filter subject is
+     * not set"), the same wording a filterless `last_per_subject` create gets, since that release never
+     * reads the plural field at all. The refusal must become an `UnsupportedFeatureException` for
+     * `filter_subjects`, not the server's plain `JetStreamException` (#371).
+     */
+    public function testCreateConsumerWithFilterSubjectsFailsWhenTheServerRefusesTheCreateOn29(): void
+    {
+        $err = '{"type":"io.nats.jetstream.api.v1.consumer_create_response","error":{"code":400,"err_code":10094,'
+            . '"description":"consumer delivery policy is deliver last per subject, but optional filter subject is not set"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.9.25","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($err), $err),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->createConsumer('ORDERS', 'PROC', null, [
+                'filter_subjects' => ['orders.eu.>', 'orders.us.>'],
+                'deliver_policy' => 'last_per_subject',
+            ])->await();
+            self::fail('expected an UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('filter_subjects', $e->feature);
+            self::assertSame('2.10', $e->requiredVersion);
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10094, $e->getErrCode());
+            self::assertStringContainsString(
+                'consumer delivery policy is deliver last per subject, but optional filter subject is not set',
+                $e->getMessage(),
+            );
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(JetStreamException::class, $previous);
+            self::assertSame(JetStreamException::class, $previous::class);
+        }
+    }
+
+    /**
+     * The same err_code 10094 on all five releases also refuses a plain `last_per_subject` create with no
+     * filter at all, with the identical wording the 2.9 "dropped filter_subjects" refusal has. Without a
+     * `filter_subjects` request there is nothing a 2.9 server could have dropped, so this must stay the
+     * server's plain `JetStreamException` (#371).
+     */
+    public function testCreateConsumerWithLastPerSubjectAndNoFilterKeepsThePlainException(): void
+    {
+        $err = '{"type":"io.nats.jetstream.api.v1.consumer_create_response","error":{"code":400,"err_code":10094,'
+            . '"description":"consumer delivery policy is deliver last per subject, but optional filter subject is not set"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.9.25","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($err), $err),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->createConsumer('ORDERS', 'PROC', null, ['deliver_policy' => 'last_per_subject'])->await();
+            self::fail('expected a JetStreamException');
+        } catch (UnsupportedFeatureException $e) {
+            self::fail('expected the plain JetStreamException, not UnsupportedFeatureException: ' . $e->getMessage());
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10094, $e->getErrCode());
+        }
+    }
+
+    /**
+     * err_code 10094 also refuses `filter_subjects` with `last_per_subject` when `opt_start_seq` is also
+     * set, with its own wording ("... optional start sequence is also set"). That is not the "dropped
+     * filter_subjects" refusal, so it must stay the plain `JetStreamException` (#371).
+     */
+    public function testCreateConsumerWithFilterSubjectsAndStartSequenceKeepsThePlainException(): void
+    {
+        $err = '{"type":"io.nats.jetstream.api.v1.consumer_create_response","error":{"code":400,"err_code":10094,'
+            . '"description":"consumer delivery policy is deliver last per subject, but optional start sequence is also set"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.9.25","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($err), $err),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->createConsumer('ORDERS', 'PROC', null, [
+                'filter_subjects' => ['orders.eu.>'],
+                'deliver_policy' => 'last_per_subject',
+                'opt_start_seq' => 2,
+            ])->await();
+            self::fail('expected a JetStreamException');
+        } catch (UnsupportedFeatureException $e) {
+            self::fail('expected the plain JetStreamException, not UnsupportedFeatureException: ' . $e->getMessage());
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10094, $e->getErrCode());
+        }
+    }
+
+    /**
+     * err_code 10094 also refuses `filter_subjects` with `by_start_sequence` when `opt_start_seq` is
+     * missing, with its own wording ("... optional start sequence is not set"). Not the "dropped
+     * filter_subjects" refusal either, so it must stay the plain `JetStreamException` (#371).
+     */
+    public function testCreateConsumerWithFilterSubjectsAndByStartSequenceWithoutStartSeqKeepsThePlainException(): void
+    {
+        $err = '{"type":"io.nats.jetstream.api.v1.consumer_create_response","error":{"code":400,"err_code":10094,'
+            . '"description":"consumer delivery policy is deliver by start sequence, but optional start sequence is not set"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.9.25","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($err), $err),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->createConsumer('ORDERS', 'PROC', null, [
+                'filter_subjects' => ['orders.eu.>'],
+                'deliver_policy' => 'by_start_sequence',
+            ])->await();
+            self::fail('expected a JetStreamException');
+        } catch (UnsupportedFeatureException $e) {
+            self::fail('expected the plain JetStreamException, not UnsupportedFeatureException: ' . $e->getMessage());
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10094, $e->getErrCode());
+        }
+    }
+
+    /**
      * Verifies combining a single filter subject with filter_subjects is rejected before dispatch.
      */
     public function testCreateConsumerRejectsBothFilterForms(): void

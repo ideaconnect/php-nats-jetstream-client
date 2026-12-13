@@ -18,6 +18,25 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.48.1] - 2026-12-13
+
+### Fixed
+
+- `[bugfix]` On nats-server 2.9, `KeyValueBucket::keys()`/`listKeys()` with two or more key patterns,
+  `watch()` with a `KeyWatchOptions` that replays the current values (the default instance, or
+  `metaOnly: true`), `JetStreamContext::createConsumer()` and `createEphemeralConsumer()` now throw an
+  `UnsupportedFeatureException` for `filter_subjects` instead of the server's plain `JetStreamException`.
+  A 2.9 server does not know the plural `filter_subjects` field at all, so a `deliver_policy:
+  last_per_subject` consumer create that sets it is refused by the server itself (400/`err_code` 10094,
+  "consumer delivery policy is deliver last per subject, but optional filter subject is not set"), before
+  the client's own reply check (#266, #361) can see that the field was dropped. The mapping lives in the
+  shared consumer-create path (`JetStreamContext::requestConsumerChange()`), so it also covers
+  `addConsumer()` and `createPushConsumer()`. Code and `err_code` stay 400/10094 either way, so a handler
+  that checks `getErrCode() === 10094` or catches `JetStreamException` still works. The other delivery
+  policy refusals under the same err_code (no filter at all; `opt_start_seq` already set or missing for
+  `by_start_sequence`) are unrelated to a dropped field and still raise the plain `JetStreamException`
+  (#371).
+
 ## [2.48.0] - 2026-12-13
 
 ### Added
