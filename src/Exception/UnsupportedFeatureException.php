@@ -21,6 +21,9 @@ namespace IDCT\NATS\Exception;
  *   existing one whose config matches) or carries no config (its state is unknown); inspect it before
  *   changing or deleting it (#266);
  * - a strict server's `unknown field` rejection of such a field (nothing was set up);
+ * - a nats-server 2.9 consumer create refused because the server never reads `filter_subjects` at all,
+ *   with the same err_code 10094 wording a filterless `deliver_policy: last_per_subject` create gets
+ *   (nothing was set up, #371);
  * - an atomic batch `commit()` whose start message the server stored as a plain publish (#130/#152);
  * - a batched Direct Get the server does not serve (feature `direct_get_batch`, #272).
  */

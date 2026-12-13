@@ -2346,6 +2346,82 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
+     * On nats-server 2.9, `keys()` with several patterns asks for `last_per_subject` with
+     * `filter_subjects` set, and that server refuses the create itself (before #266's reply check runs)
+     * with err_code 10094 "... optional filter subject is not set": it never learns the plural field
+     * exists, so the refusal reads exactly like one with no filter at all. That refusal must become the
+     * same `UnsupportedFeatureException` as a dropped-field reply, not the server's plain
+     * `JetStreamException` (#371).
+     */
+    public function testKeysWithSeveralPatternsFailsWhenTheServerRefusesTheCreateOn29(): void
+    {
+        $err = '{"type":"io.nats.jetstream.api.v1.consumer_create_response","error":{"code":400,"err_code":10094,'
+            . '"description":"consumer delivery policy is deliver last per subject, but optional filter subject is not set"}}';
+
+        [$client, $transport] = $this->connectForKeys($err);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->keys(filter: ['a.>', 'c.*'])->await();
+            self::fail('expected an UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('filter_subjects', $e->feature);
+            self::assertSame('2.10', $e->requiredVersion);
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10094, $e->getErrCode());
+            self::assertStringContainsString(
+                'consumer delivery policy is deliver last per subject, but optional filter subject is not set',
+                $e->getMessage(),
+            );
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(JetStreamException::class, $previous);
+            self::assertSame(JetStreamException::class, $previous::class);
+        }
+
+        self::assertStringNotContainsString('SUB _INBOX.KV.KEYS', implode('', $transport->writes));
+    }
+
+    /**
+     * Same refusal as above, met by `watch()` with several patterns and a default `KeyWatchOptions()`
+     * (which also replays with `last_per_subject`, #371).
+     */
+    public function testWatchWithSeveralPatternsFailsWhenTheServerRefusesTheCreateOn29(): void
+    {
+        $err = '{"type":"io.nats.jetstream.api.v1.consumer_create_response","error":{"code":400,"err_code":10094,'
+            . '"description":"consumer delivery policy is deliver last per subject, but optional filter subject is not set"}}';
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.9.25","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxServer($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($err), $err),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        try {
+            $client->jetStream()->keyValue('cfg')->watch(
+                static function (KeyValueEntry $entry): void {},
+                ['a.>', 'c.*'],
+                new KeyWatchOptions(),
+            )->await();
+            self::fail('expected an UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('filter_subjects', $e->feature);
+            self::assertSame(400, $e->getCode());
+            self::assertSame(10094, $e->getErrCode());
+            self::assertStringContainsString(
+                'consumer delivery policy is deliver last per subject, but optional filter subject is not set',
+                $e->getMessage(),
+            );
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(JetStreamException::class, $previous);
+            self::assertSame(JetStreamException::class, $previous::class);
+        }
+    }
+
+    /**
      * Patterns keys() and watch() refuse before anything is sent (#361): an empty list, and patterns with
      * an empty token, a `>` before the last token or a character outside the key set, each with the
      * message it gets.

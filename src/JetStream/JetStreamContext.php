@@ -1224,8 +1224,12 @@ final class JetStreamContext
      * Version-gated `$options`: `filter_subjects` requires NATS 2.10+, `priority_groups`/
      * `priority_policy`/`pause_until` require 2.11+. When the server's reply does not confirm such a
      * field (the returned config lacks it, or the reply carries no config; an older server drops the
-     * field, #266), the call fails with an UnsupportedFeatureException. The request is always sent: the
-     * connected server's version decides nothing (ADR-44, #272). `pause_until` on an existing consumer is
+     * field, #266), the call fails with an UnsupportedFeatureException. On nats-server 2.9, which does
+     * not know `filter_subjects` at all, a `filter_subjects` request combined with `deliver_policy:
+     * last_per_subject` is refused by the server itself with the same wording a filterless request gets
+     * (err_code 10094), before the reply check can run; that refusal is mapped to the same exception too
+     * (#371). The request is always sent: the connected server's version decides nothing (ADR-44, #272).
+     * `pause_until` on an existing consumer is
      * special: a create-or-update never changes a consumer's pause, so the server echoes back the
      * consumer's own pause instead of the one just sent. The call then fails when that consumer has no
      * pause, and succeeds (keeping the old pause) when it has one. Change a pause with
@@ -5801,11 +5805,22 @@ final class JetStreamContext
      * Sends a consumer create (create-or-update) request with the checks of {@see requestStreamChange()}
      * for the version-gated consumer fields (`filter_subjects`, `priority_*`, `pause_until`, #266).
      *
+     * A server that does not know `filter_subjects` at all (nats-server 2.9) never gets as far as that
+     * reply check: it refuses a `deliver_policy: last_per_subject` create with the field set exactly as
+     * it would refuse one with no filter (err_code 10094, #371), before the client can see the reply's
+     * config. That refusal is mapped to the same {@see UnsupportedFeatureException} here
+     * ({@see FeatureSupport::unsupportedFromConsumerCreateRefusal()}); any other refusal is re-thrown
+     * unchanged.
+     *
      * @param array<string,mixed> $config The consumer config.
      */
     private function requestConsumerChange(string $subject, string $stream, array $config): ConsumerInfo
     {
-        $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => self::withJsonObjectMetadata($config)]);
+        try {
+            $response = $this->requestJson($subject, ['stream_name' => $stream, 'config' => self::withJsonObjectMetadata($config)]);
+        } catch (JetStreamException $e) {
+            throw FeatureSupport::unsupportedFromConsumerCreateRefusal($e, $config, $this->serverVersion()) ?? $e;
+        }
 
         // The consumer's name comes from the reply, which describes what exists, else from the request's
         // durable name; an ephemeral consumer whose reply carries no name is described by its stream.
