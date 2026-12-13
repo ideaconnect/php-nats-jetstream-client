@@ -29,6 +29,12 @@ of the next release that names the release and the entry it corrects.
   `testPurgeDeletesStalledReplayMessageCountsMarkersAndSendsNoPurge`, deliver a DEL marker, a PURGE marker and
   a live key, each still reporting pending records, and assert `collected 3 key(s)` once the replay stalls; the
   `purgeDeletes()` test also asserts no `STREAM.PURGE` is written (#372).
+- `[docs]` `testKeysCountsMarkersAsReplayProgress` and `testPurgeDeletesCountsMarkersAsReplayProgress` now pace
+  twelve DEL markers under a 1.0 s progress bound instead of six under 0.25 s (#373): `main`'s Mutation job runs
+  the unit suite under Xdebug in random order, and a run stopping the test process for about 0.2 s during the
+  replay failed the pair with CI's `JetStreamException` message, with no change behind it. The wider margin (0.9 s)
+  survives such a stop while the 1.2 s replay still outlasts the bound, so the pair still fails when `#368`'s bug
+  is put back.
 
 ## [2.48.1] - 2026-12-13
 
