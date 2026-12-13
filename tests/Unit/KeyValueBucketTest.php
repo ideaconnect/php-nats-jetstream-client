@@ -1522,8 +1522,10 @@ final class KeyValueBucketTest extends TestCase
      * timeout - and it must still tear down the deliver subscription (the finally), never leak it.
      *
      * Falsifies (a) the `??=` -> `=` mutation that discards the caller's timeout and uses the 5 s default
-     * (the message would quote 5.000 s, not the caller's 0.050 s); and (b) the finally-unwrap mutation,
-     * which on the throw path would skip the unsubscribe, leaving no UNSUB for the deliver sid.
+     * (the message would quote 5.000 s, not the caller's 0.050 s); (b) the finally-unwrap mutation,
+     * which on the throw path would skip the unsubscribe, leaving no UNSUB for the deliver sid; and (c)
+     * a wrong `$replayed` starting value (`-1` or `1` in place of `0`): since nothing is ever delivered,
+     * the quoted count exposes it directly (#372).
      */
     public function testKeysThrowsOnStalledReplayAndStillUnsubscribes(): void
     {
@@ -1540,9 +1542,11 @@ final class KeyValueBucketTest extends TestCase
             self::fail('expected a stalled-replay JetStreamException');
         } catch (JetStreamException $e) {
             // Pin the whole message shape: it must OPEN with the stalled banner, quote the CALLER's
-            // 0.05 s bound (not the 5 s default), and CLOSE with the not-caught-up tail.
+            // 0.05 s bound (not the 5 s default), count 0 replayed records, and CLOSE with the
+            // not-caught-up tail.
             self::assertStringStartsWith('Key enumeration stalled', $e->getMessage());
             self::assertStringContainsString('0.050 s', $e->getMessage());
+            self::assertStringContainsString('collected 0 key(s)', $e->getMessage());
             self::assertStringContainsString('replay not caught up', $e->getMessage());
         }
 
@@ -1550,6 +1554,30 @@ final class KeyValueBucketTest extends TestCase
         self::assertStringContainsString("UNSUB 2\r\n", implode('', $transport->writes));
 
         // Closed here as well as at tearDown (#183), which joins the close and checks nothing is left running.
+        $client->disconnect()->await();
+    }
+
+    /**
+     * The record count N that keys()' stall message quotes counts every replayed record, markers
+     * included, matching the stall clock's own count (#370): a DEL marker, a PURGE marker and a live
+     * key are delivered, each still reporting pending records, and then nothing more, so the replay
+     * stalls having counted all three rather than falling back to live keys only (#372).
+     */
+    public function testKeysStalledReplayMessageCountsMarkersAndLiveKeys(): void
+    {
+        [$client] = $this->connectForPurgeDeletes(20, [
+            $this->replayRecordFrame('k0', 'DEL', 1, 0, 10),
+            $this->replayRecordFrame('k1', 'PURGE', 2, 0, 10),
+            $this->replayRecordFrame('k2', null, 3, 0, 10),
+        ]);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->keys(0.1)->await();
+            self::fail('expected a stalled-replay JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('collected 3 key(s)', $e->getMessage());
+        }
+
         $client->disconnect()->await();
     }
 
@@ -2147,6 +2175,31 @@ final class KeyValueBucketTest extends TestCase
             self::streamPurgeRequests($transport),
         );
         self::assertStringContainsString("PUB \$JS.hub.API.CONSUMER.DELETE.KV_cfg.KEYS 0\r\n\r\n", implode('', $transport->writes));
+    }
+
+    /**
+     * purgeDeletes() shares keys()'s stall message and its record count (#370): a DEL marker, a PURGE
+     * marker and a live key delivered with pending records remaining count as 3, and the stalled
+     * replay sends no STREAM.PURGE for any of them (#368/#372).
+     */
+    public function testPurgeDeletesStalledReplayMessageCountsMarkersAndSendsNoPurge(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(20, [
+            $this->replayRecordFrame('k0', 'DEL', 1, 0, 10),
+            $this->replayRecordFrame('k1', 'PURGE', 2, 0, 10),
+            $this->replayRecordFrame('k2', null, 3, 0, 10),
+        ]);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->purgeDeletes(null, 0.1)->await();
+            self::fail('expected a stalled-replay JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('collected 3 key(s)', $e->getMessage());
+        }
+
+        self::assertSame([], self::streamPurgeRequests($transport));
+
+        $client->disconnect()->await();
     }
 
     /**
@@ -4825,6 +4878,7 @@ final class KeyValueBucketTest extends TestCase
      * before the replay is caught up (num_pending never reaches 0). A slow/stalled server that
      * yields only part of the history must surface as an error rather than a partial list that
      * looks complete. The bound is parameterised so the timeout path is exercised deterministically.
+     * The message also quotes the one revision actually collected before the stall (#370/#372).
      */
     public function testHistoryThrowsWhenDeadlineFiresBeforeCaughtUp(): void
     {
@@ -4849,6 +4903,7 @@ final class KeyValueBucketTest extends TestCase
         $client->connect()->await();
 
         $this->expectException(JetStreamException::class);
+        $this->expectExceptionMessage('collected 1 revision(s)');
         // A short bound so the incomplete-history timeout is exercised quickly.
         $client->jetStream()->keyValue('cfg')->history('theme', 0.2)->await();
     }
