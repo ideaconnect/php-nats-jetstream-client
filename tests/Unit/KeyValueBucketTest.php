@@ -1763,6 +1763,475 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
+     * A headers-only replay delivery of the `cfg` bucket's key $key on the deliver subscription (sid 2) of
+     * keys() and purgeDeletes(), whose `$JS.ACK` reply subject carries the stream sequence $seq, the store
+     * timestamp $timestampNanos and $pending, as a server's does (#368). A null $operation is a live key
+     * (no `KV-Operation` header); $markerReason adds the `Nats-Marker-Reason` of a server-written marker.
+     */
+    private function replayRecordFrame(string $key, ?string $operation, int $seq, int $timestampNanos, int $pending, ?string $markerReason = null): string
+    {
+        $hdrs = "NATS/1.0\r\nNats-Sequence: {$seq}\r\n";
+        if ($operation !== null) {
+            $hdrs .= "KV-Operation: {$operation}\r\n";
+        }
+        if ($markerReason !== null) {
+            $hdrs .= "Nats-Marker-Reason: {$markerReason}\r\n";
+        }
+        $hdrs .= "\r\n";
+        $h = strlen($hdrs);
+
+        return sprintf(
+            "HMSG \$KV.cfg.%s 2 \$JS.ACK.KV_cfg.KEYS.1.%d.%d.%d.%d %d %d\r\n%s\r\n",
+            $key,
+            $seq,
+            $seq,
+            $timestampNanos,
+            $pending,
+            $h,
+            $h,
+            $hdrs,
+        );
+    }
+
+    /**
+     * The store timestamp, in nanoseconds since the epoch, of a record $ageSeconds old by this machine's
+     * clock; a negative age is a record stamped ahead of it (clock skew).
+     */
+    private static function timestampAged(float $ageSeconds): int
+    {
+        return (int) ((microtime(true) - $ageSeconds) * 1e9);
+    }
+
+    /**
+     * Connects a client for the purgeDeletes() tests (#368): the CONSUMER.CREATE reply names the consumer
+     * KEYS and reports $numPending records, $records are delivered on the deliver subscription once its SUB
+     * is written, and the STREAM.PURGE requests get $purgeReplies (JSON) one each, in order. The consumer's
+     * delete is a plain publish and takes no reply.
+     *
+     * @param list<string> $records
+     * @param list<string> $purgeReplies
+     * @return array{0: NatsClient, 1: FakeTransport}
+     */
+    private function connectForPurgeDeletes(int $numPending, array $records, array $purgeReplies = []): array
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $frames = [];
+        foreach ([$this->replayCreateReply('keys', $numPending), ...$purgeReplies] as $reply) {
+            $frames[] = sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($reply), $reply);
+        }
+        $this->muxServer($transport, $frames, $records === [] ? [] : ['_INBOX.KV.KEYS' => $records]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        return [$client, $transport];
+    }
+
+    /**
+     * The STREAM.PURGE requests written, in write order, each as its request subject and its decoded body
+     * (#368). Asserting on the decoded body, not on a substring of the bytes, pins every field it carries.
+     *
+     * @return list<array{subject: string, body: array<string,mixed>}>
+     */
+    private static function streamPurgeRequests(FakeTransport $transport): array
+    {
+        $written = implode('', $transport->writes);
+        preg_match_all('/PUB (\S+\.STREAM\.PURGE\.\S+) \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+
+        $requests = [];
+        foreach ($heads as $head) {
+            $payload = substr($written, $head[0][1] + strlen($head[0][0]), (int) $head[2][0]);
+            $body = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            self::assertIsArray($body);
+            /** @var array<string,mixed> $body */
+            $requests[] = ['subject' => $head[1][0], 'body' => $body];
+        }
+
+        return $requests;
+    }
+
+    /** A STREAM.PURGE reply that reports $purged records removed. */
+    private static function purgeReply(int $purged): string
+    {
+        return sprintf('{"type":"io.nats.jetstream.api.v1.stream_purge_response","success":true,"purged":%d}', $purged);
+    }
+
+    /**
+     * purgeDeletes() purges a key whose latest record is an old DEL marker from the record after the
+     * marker: `seq` is the marker's stream sequence + 1, so the marker and every earlier record of the key
+     * go, while a record written after the replay would stay (#368). The replay is keys()' own:
+     * `last_per_subject`, headers only, over the whole bucket.
+     */
+    public function testPurgeDeletesPurgesAnOldMarkerUpToItsOwnSequence(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            1,
+            [$this->replayRecordFrame('k', 'DEL', 7, 0, 0)],
+            [self::purgeReply(2)],
+        );
+
+        $purged = $client->jetStream()->keyValue('cfg')->purgeDeletes()->await();
+
+        self::assertSame(2, $purged);
+        self::assertSame(
+            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.k', 'seq' => 8]]],
+            self::streamPurgeRequests($transport),
+        );
+
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(1, $configs);
+        self::assertSame('$KV.cfg.>', $configs[0]['filter_subject'] ?? null);
+        self::assertSame('last_per_subject', $configs[0]['deliver_policy'] ?? null);
+        self::assertTrue($configs[0]['headers_only'] ?? null);
+    }
+
+    /**
+     * A marker younger than the threshold keeps itself: the purge carries `keep: 1` and no `seq`, also
+     * when the marker is the stream's first record. `seq: 1` would remove every record of the key on
+     * nats-server 2.10 and 2.11, newer ones included (#368).
+     */
+    public function testPurgeDeletesKeepsAYoungMarkerItself(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            1,
+            [$this->replayRecordFrame('k', 'DEL', 1, self::timestampAged(0.0), 0)],
+            [self::purgeReply(0)],
+        );
+
+        self::assertSame(0, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
+        self::assertSame(
+            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.k', 'keep' => 1]]],
+            self::streamPurgeRequests($transport),
+        );
+    }
+
+    /**
+     * A PURGE marker and a server-written `Nats-Marker-Reason` marker are purged as a DEL marker is, in
+     * replay order, and a live key - with no `KV-Operation` header or with `PUT` - gets no purge (#368).
+     */
+    public function testPurgeDeletesTreatsPurgeAndServerMarkersAsDeleteMarkersAndSkipsLiveKeys(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            4,
+            [
+                $this->replayRecordFrame('live', null, 3, 0, 3),
+                $this->replayRecordFrame('p', 'PURGE', 4, 0, 2),
+                $this->replayRecordFrame('m', null, 5, 0, 1, markerReason: 'MaxAge'),
+                $this->replayRecordFrame('put', 'PUT', 6, 0, 0),
+            ],
+            [self::purgeReply(1), self::purgeReply(1)],
+        );
+
+        self::assertSame(2, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
+        self::assertSame(
+            [
+                ['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.p', 'seq' => 5]],
+                ['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.m', 'seq' => 6]],
+            ],
+            self::streamPurgeRequests($transport),
+        );
+    }
+
+    /**
+     * The threshold rows of purgeDeletes() (#368): the threshold, the marker's age in seconds by this
+     * machine's clock (negative: stamped ahead of it), and the purge it gets. A positive threshold keeps a
+     * marker younger than itself; 0 or a negative one removes every marker, also one stamped ahead of the
+     * client's clock; null is 1800 s.
+     *
+     * @return iterable<string, array{int|null, float, string}>
+     */
+    public static function purgeDeletesThresholds(): iterable
+    {
+        yield 'threshold 60, a marker 120 s old' => [60, 120.0, 'seq'];
+        yield 'threshold 60, a marker 30 s old' => [60, 30.0, 'keep'];
+        yield 'threshold 60, a marker 60.5 s old' => [60, 60.5, 'seq'];
+        yield 'threshold 60, a marker 59.5 s old' => [60, 59.5, 'keep'];
+        yield 'threshold 1, a marker written just now' => [1, 0.0, 'keep'];
+        yield 'threshold 0, a marker written just now' => [0, 0.0, 'seq'];
+        yield 'threshold 0, a marker stamped 60 s ahead' => [0, -60.0, 'seq'];
+        yield 'threshold -1, a marker written just now' => [-1, 0.0, 'seq'];
+        yield 'threshold -1, a marker stamped 60 s ahead' => [-1, -60.0, 'seq'];
+        yield 'default threshold, a marker 10 minutes old' => [null, 600.0, 'keep'];
+        yield 'default threshold, a marker 2 hours old' => [null, 7200.0, 'seq'];
+        yield 'default threshold, a marker 1799.5 s old' => [null, 1799.5, 'keep'];
+        yield 'default threshold, a marker 1800.5 s old' => [null, 1800.5, 'seq'];
+    }
+
+    #[DataProvider('purgeDeletesThresholds')]
+    public function testPurgeDeletesKeepsOnlyMarkersYoungerThanAPositiveThreshold(?int $olderThanSeconds, float $ageSeconds, string $expected): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            1,
+            [$this->replayRecordFrame('k', 'DEL', 7, self::timestampAged($ageSeconds), 0)],
+            [self::purgeReply(1)],
+        );
+
+        $client->jetStream()->keyValue('cfg')->purgeDeletes($olderThanSeconds)->await();
+
+        $body = $expected === 'seq' ? ['filter' => '$KV.cfg.k', 'seq' => 8] : ['filter' => '$KV.cfg.k', 'keep' => 1];
+        self::assertSame(
+            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => $body]],
+            self::streamPurgeRequests($transport),
+        );
+    }
+
+    /**
+     * An empty bucket (the create reply reports no pending record) sends no STREAM.PURGE and returns 0,
+     * without subscribing to the deliver inbox - a seeded marker would be purged if it did - and still
+     * deletes the consumer once (#368, as testReplayDeletesItsConsumerWhenThereIsNoPending for keys()).
+     */
+    public function testPurgeDeletesOnAnEmptyBucketSendsNoPurgeAndReturnsZero(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            0,
+            [$this->replayRecordFrame('ghost', 'DEL', 7, 0, 0)],
+            [self::purgeReply(1)],
+        );
+
+        self::assertSame(0, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
+
+        $writes = implode('', $transport->writes);
+        self::assertSame([], self::streamPurgeRequests($transport));
+        self::assertStringNotContainsString('SUB _INBOX.KV.KEYS', $writes);
+        self::assertSame(1, substr_count($writes, "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.KEYS 0\r\n\r\n"));
+    }
+
+    /** purgeDeletes() returns the sum of the replies' `purged` counts: the records removed, not the keys (#368). */
+    public function testPurgeDeletesReturnsTheSumOfThePurgedCounts(): void
+    {
+        [$client] = $this->connectForPurgeDeletes(
+            3,
+            [
+                $this->replayRecordFrame('a', 'DEL', 4, 0, 2),
+                $this->replayRecordFrame('b', 'DEL', 5, 0, 1),
+                $this->replayRecordFrame('c', 'PURGE', 6, 0, 0),
+            ],
+            [self::purgeReply(2), self::purgeReply(3), self::purgeReply(5)],
+        );
+
+        self::assertSame(10, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
+    }
+
+    /**
+     * The replay is over before the first purge: the deliver subscription's `UNSUB 2` is written, then the
+     * consumer's delete - exactly once, a bare publish - and only then the first STREAM.PURGE (#368; the
+     * order of testReplayDeletesItsConsumerExactlyOnceAfterUnsubscribing).
+     */
+    public function testPurgeDeletesEndsItsReplayBeforeTheFirstPurge(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            2,
+            [
+                $this->replayRecordFrame('a', 'DEL', 4, 0, 1),
+                $this->replayRecordFrame('b', 'DEL', 5, 0, 0),
+            ],
+            [self::purgeReply(1), self::purgeReply(1)],
+        );
+
+        $client->jetStream()->keyValue('cfg')->purgeDeletes()->await();
+
+        $writes = implode('', $transport->writes);
+        $deleteFrame = "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.KEYS 0\r\n\r\n";
+        self::assertSame(1, substr_count($writes, $deleteFrame), 'the delete must be written exactly once');
+        self::assertCount(2, self::streamPurgeRequests($transport));
+        $unsubAt = strpos($writes, "UNSUB 2\r\n");
+        $deleteAt = strpos($writes, $deleteFrame);
+        $firstPurgeAt = strpos($writes, '$JS.API.STREAM.PURGE.KV_cfg');
+        self::assertNotFalse($unsubAt);
+        self::assertNotFalse($deleteAt);
+        self::assertNotFalse($firstPurgeAt);
+        self::assertGreaterThan($unsubAt, $deleteAt, 'the delete must follow the UNSUB');
+        self::assertGreaterThan($deleteAt, $firstPurgeAt, 'the first purge must follow the delete');
+    }
+
+    /**
+     * A purge the server refuses throws its error: the purge before it stays done and the one after it is
+     * never sent (#368).
+     */
+    public function testPurgeDeletesThrowsARefusedPurgeAndSendsNoFurtherPurge(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            3,
+            [
+                $this->replayRecordFrame('a', 'DEL', 4, 0, 2),
+                $this->replayRecordFrame('b', 'DEL', 5, 0, 1),
+                $this->replayRecordFrame('c', 'DEL', 6, 0, 0),
+            ],
+            [
+                self::purgeReply(2),
+                '{"type":"io.nats.jetstream.api.v1.stream_purge_response","error":{"code":500,"err_code":10010,"description":"purge refused"}}',
+                self::purgeReply(2),
+            ],
+        );
+
+        try {
+            $client->jetStream()->keyValue('cfg')->purgeDeletes()->await();
+            self::fail('expected the refused purge to be thrown');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('purge refused', $e->getMessage());
+            self::assertSame(500, $e->getCode());
+            self::assertSame(10010, $e->getErrCode());
+        }
+
+        $requests = self::streamPurgeRequests($transport);
+        self::assertCount(2, $requests, 'the purge after the refused one must never be written');
+        self::assertSame(['filter' => '$KV.cfg.b', 'seq' => 6], $requests[1]['body']);
+    }
+
+    /**
+     * The mirror handles purgeDeletes() refuses (#368): one created with a same-domain mirror, one created
+     * with a cross-domain mirror, and one bound to a mirror. Each row is the server's reply to the create or
+     * the STREAM.INFO, and how the handle is made.
+     *
+     * @return iterable<string, array{string, string}>
+     */
+    public static function mirrorHandles(): iterable
+    {
+        yield 'created with a same-domain mirror' => ['{"config":{"name":"KV_dst"}}', 'same-domain'];
+        yield 'created with a cross-domain mirror' => ['{"config":{"name":"KV_dst"}}', 'cross-domain'];
+        yield 'bound to a mirror' => ['{"config":{"name":"KV_dst","max_msgs_per_subject":1,"mirror":{"name":"KV_src"}}}', 'bind'];
+    }
+
+    /**
+     * On a handle that fronts a mirror, purgeDeletes() throws before anything is sent: no CONSUMER.CREATE,
+     * no STREAM.PURGE. Through it the call would find nothing (same domain) or clean only the mirror's
+     * copies (cross domain), and look as if it had worked (#368).
+     */
+    #[DataProvider('mirrorHandles')]
+    public function testPurgeDeletesRefusesAMirrorHandleBeforeSendingAnything(string $reply, string $made): void
+    {
+        [$client, $transport] = $this->connectForWatch([$reply]);
+        $kv = $client->jetStream()->keyValue('dst');
+        match ($made) {
+            'same-domain' => $kv->create(['mirror' => 'src'])->await(),
+            'cross-domain' => $kv->create(['mirror' => ['bucket' => 'src', 'domain' => 'HUB']])->await(),
+            default => $kv->bind()->await(),
+        };
+
+        try {
+            $kv->purgeDeletes()->await();
+            self::fail('expected purgeDeletes() on a mirror handle to be refused');
+        } catch (JetStreamException $e) {
+            self::assertSame(
+                'purgeDeletes() refused: KV bucket "dst" is a mirror, and a purge of the origin does not reach it; '
+                    . 'call purgeDeletes() on the origin bucket',
+                $e->getMessage(),
+            );
+        }
+
+        $writes = implode('', $transport->writes);
+        self::assertStringNotContainsString('CONSUMER.CREATE', $writes);
+        self::assertStringNotContainsString('STREAM.PURGE', $writes);
+    }
+
+    /**
+     * On a context with a JetStream domain, the purge request goes through the domain's API prefix, while
+     * its filter stays the stored subject `$KV.cfg.k`: a `$JS.hub.API.`-prefixed write subject would match
+     * nothing, and the purge would remove 0 records as if it had worked (#368).
+     */
+    public function testPurgeDeletesThroughTheDomainPrefixFiltersOnTheStoredSubject(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            1,
+            [$this->replayRecordFrame('k', 'DEL', 7, 0, 0)],
+            [self::purgeReply(2)],
+        );
+
+        $client->jetStream(domain: 'hub')->keyValue('cfg')->purgeDeletes()->await();
+
+        self::assertSame(
+            [['subject' => '$JS.hub.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.k', 'seq' => 8]]],
+            self::streamPurgeRequests($transport),
+        );
+        self::assertStringContainsString("PUB \$JS.hub.API.CONSUMER.DELETE.KV_cfg.KEYS 0\r\n\r\n", implode('', $transport->writes));
+    }
+
+    /**
+     * A replay that stalls fails purgeDeletes() with keys()' stall exception, bounded by the caller's
+     * progress timeout, sends no purge, and still deletes its consumer once, after the UNSUB (#368).
+     */
+    public function testPurgeDeletesFailsOnAStalledReplayAndDeletesItsConsumer(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(2, []);
+
+        try {
+            $client->jetStream()->keyValue('cfg')->purgeDeletes(null, 0.05)->await();
+            self::fail('expected a stalled-replay JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertStringStartsWith('Key enumeration stalled', $e->getMessage());
+            self::assertStringContainsString('0.050 s', $e->getMessage());
+        }
+
+        $writes = implode('', $transport->writes);
+        $deleteFrame = "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.KEYS 0\r\n\r\n";
+        self::assertSame(1, substr_count($writes, $deleteFrame));
+        self::assertGreaterThan(strpos($writes, "UNSUB 2\r\n"), strpos($writes, $deleteFrame));
+        self::assertSame([], self::streamPurgeRequests($transport));
+
+        $client->disconnect()->await();
+    }
+
+    /**
+     * Connects a client whose replay delivers $count DEL markers (keys `k0`...), one every 0.1 s from timers
+     * started when the deliver SUB is written, each with timestamp 0; the STREAM.PURGE requests that follow
+     * get one `purged: 1` reply each (#368).
+     *
+     * @return array{0: NatsClient, 1: FakeTransport}
+     */
+    private function connectWithPacedMarkers(int $count): array
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes($count, [], array_fill(0, $count, self::purgeReply(1)));
+
+        $mux = $transport->onWrite;
+        self::assertNotNull($mux);
+        $transport->onWrite = function (string $bytes) use ($mux, $transport, $count): array {
+            if (str_starts_with($bytes, 'SUB _INBOX.KV.KEYS')) {
+                for ($i = 0; $i < $count; ++$i) {
+                    $frame = $this->replayRecordFrame('k' . $i, 'DEL', $i + 1, 0, $count - 1 - $i);
+                    EventLoop::delay(0.1 * ($i + 1), static function () use ($transport, $frame): void {
+                        $transport->pushReadChunk($frame);
+                    });
+                }
+            }
+
+            return $mux($bytes);
+        };
+
+        return [$client, $transport];
+    }
+
+    /**
+     * keys()' stall clock counts every replayed record, markers included: six DEL markers 0.1 s apart under
+     * a 0.25 s progress bound are a replay making progress, and keys() returns [] once it has caught up
+     * (#368). Counting live keys only, it threw "Key enumeration stalled" after 0.25 s.
+     */
+    public function testKeysCountsMarkersAsReplayProgress(): void
+    {
+        [$client, $transport] = $this->connectWithPacedMarkers(6);
+
+        self::assertSame([], $client->jetStream()->keyValue('cfg')->keys(0.25)->await());
+        self::assertStringContainsString("UNSUB 2\r\n", implode('', $transport->writes));
+    }
+
+    /**
+     * purgeDeletes() runs on the same replay as keys(), so six DEL markers 0.1 s apart under a 0.25 s
+     * progress bound are replayed in full, and each gets its purge (#368): the call is meant for buckets
+     * that hold mostly markers.
+     */
+    public function testPurgeDeletesCountsMarkersAsReplayProgress(): void
+    {
+        [$client, $transport] = $this->connectWithPacedMarkers(6);
+
+        self::assertSame(6, $client->jetStream()->keyValue('cfg')->purgeDeletes(null, 0.25)->await());
+
+        $filters = array_map(static fn(array $request): mixed => $request['body']['filter'] ?? null, self::streamPurgeRequests($transport));
+        self::assertSame(['$KV.cfg.k0', '$KV.cfg.k1', '$KV.cfg.k2', '$KV.cfg.k3', '$KV.cfg.k4', '$KV.cfg.k5'], $filters);
+    }
+
+    /**
      * The decoded `config` of every CONSUMER.CREATE request on $stream's stream (the `cfg` bucket's
      * `KV_cfg` by default), in write order (#361/#363). Asserting on the decoded config, not on the
      * request's bytes, tells `filter_subject` from a `filter_subjects` array that holds the same subject.

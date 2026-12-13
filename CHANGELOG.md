@@ -18,6 +18,34 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.48.0] - 2026-12-13
+
+### Added
+
+- `[feature]` `KeyValueBucket::purgeDeletes(?int $olderThanSeconds = null, ?float $progressTimeoutSeconds = null)`
+  removes the delete and purge markers that `delete()` and `purge()` leave in the bucket's stream, where a marker
+  without a TTL stayed until `max_age` removed it, replayed by `keys()` and `watch()` and counted against `max_msgs`,
+  `max_bytes` and the subject count (#368; nats.go and nats.java `PurgeDeletes()`). It replays the latest record of
+  every key, headers only, as `keys()` does, and sends one `STREAM.PURGE` per key whose latest record is a `DEL`,
+  `PURGE` or `Nats-Marker-Reason` marker, one at a time: `{"filter": <key subject>, "seq": <marker's sequence + 1>}`
+  for a marker older than the threshold, `{"filter": <key subject>, "keep": 1}` for a younger one, which keeps the
+  marker and removes the revisions under it. Records written after the replay are never removed (nats.go purges an
+  old marker with the filter alone, which removes them too). The threshold is in seconds: `null` is 1800 (30
+  minutes, nats.go's default), and `0` or a negative number removes every marker. The call returns the number of
+  records removed (the sum of the server's `purged` counts), throws a refused purge without sending the rest, deletes
+  its replay consumer before the first purge, and refuses a handle that fronts a mirror (made by `create()` with
+  `mirror` or by `bind()`) with a `JetStreamException` before sending anything, since a purge of the origin does not
+  reach a mirror.
+
+### Fixed
+
+- `[bugfix]` `KeyValueBucket::keys()`/`listKeys()` counted only live keys as progress of its replay: a delete or purge
+  marker did not reset the stall clock, so a replay that went on delivering markers, and no live key, for longer than
+  the progress timeout threw "Key enumeration stalled" although it was making progress (#368; six markers 0.1 s
+  apart under `keys(0.25)` failed after 0.25 s). Every replayed record with readable metadata now counts, markers
+  included. The "collected N key(s)" of that message now counts every record replayed so far, delete and purge
+  markers included.
+
 ## [2.47.2] - 2026-12-13
 
 ### Fixed
