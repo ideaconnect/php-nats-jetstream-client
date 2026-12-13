@@ -834,101 +834,217 @@ final class KeyValueBucket
         $progressTimeoutSeconds ??= self::KEYS_TIMEOUT_S;
 
         return async(function () use ($progressTimeoutSeconds, $filter): array {
-            [$filterSubject, $filterOptions] = $this->consumerFilterFor($filter);
-            $deliver = Inbox::generate($this->client->options()->inboxPrefix . '.KV.KEYS');
-            $consumer = $this->jetStream->createEphemeralPushConsumer(
-                $this->streamName(),
-                $deliver,
-                $filterSubject,
-                // last_per_subject replays the latest record per key; headers_only strips the value
-                // body so only the KV-Operation/Nats-Sequence headers return (the metaOnly watch path).
-                ['deliver_policy' => 'last_per_subject', 'ack_policy' => 'none', 'headers_only' => true] + $filterOptions,
-            )->await();
-
-            try {
-                $pending = (int) ($consumer->raw['num_pending'] ?? 0);
-                if ($pending === 0) {
-                    return [];
+            /** @var list<string> $keys */
+            $keys = [];
+            foreach ($this->replayLatestRecords($filter, $progressTimeoutSeconds) as $record) {
+                // Exclude DEL/PURGE tombstones (and server delete-markers) - the same records getAll()
+                // omits - using only the headers; the value body is never fetched.
+                if ($record['operation'] !== 'DEL' && $record['operation'] !== 'PURGE') {
+                    $keys[] = $record['key'];
                 }
-
-                /** @var list<string> $keys */
-                $keys = [];
-                $caughtUp = false;
-                $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use (&$keys, &$caughtUp): void {
-                    // Null-tolerant metadata parse: a non-conformant / control delivery without a parseable
-                    // $JS.ACK reply subject must NOT throw out of the shared dispatch loop and tear down every
-                    // subscription on the connection (the #90 class, as in history()). Skip such a frame.
-                    $meta = JsMessageMetadata::fromMessage($message);
-                    if ($meta === null) {
-                        return;
-                    }
-
-                    $key = $this->keyFromSubject($message->subject);
-                    if ($key !== null && $key !== '') {
-                        $headers = NatsHeaders::fromWireBlock($message->rawHeaders);
-                        $operation = $this->operationFromHeaders($headers);
-                        // Exclude DEL/PURGE tombstones (and server delete-markers) - the same records
-                        // getAll() omits - using only the headers; the value body is never fetched.
-                        if ($operation !== 'DEL' && $operation !== 'PURGE') {
-                            $keys[] = $key;
-                        }
-                    }
-
-                    if ($meta->numPending === 0) {
-                        $caughtUp = true;
-                    }
-                })->await();
-                // Exempt from the pending bound, like the fetch and Direct Get inboxes (#118/#120 twin): one read
-                // chunk can carry more records than the bound, and a record dropped here left the listing short -
-                // returned as if complete under DropOldest - or failed it under Error. The replay is bounded by
-                // num_pending, and each read's records are delivered before the next read.
-                $this->client->markSubscriptionUnbounded($sid);
-
-                // Progress-based bound identical to history(): reset the stall clock on each replayed record,
-                // so a healthy-but-slow large bucket that keeps making progress is never failed - only a
-                // server that makes NO progress for the whole interval throws (#121).
-                $progressIntervalNs = (int) ($progressTimeoutSeconds * 1_000_000_000);
-                $lastActivityNs = hrtime(true);
-                $seen = count($keys);
-                try {
-                    while (!$caughtUp) {
-                        $nowNs = hrtime(true);
-                        if ($nowNs - $lastActivityNs >= $progressIntervalNs) {
-                            throw new JetStreamException(sprintf(
-                                'Key enumeration stalled: no progress for %.3f s (collected %d key(s), '
-                                    . 'replay not caught up)',
-                                $progressTimeoutSeconds,
-                                count($keys),
-                            ));
-                        }
-
-                        $waitCancellation = new TimeoutCancellation(($progressIntervalNs - ($nowNs - $lastActivityNs)) / 1e9);
-                        try {
-                            $read = $this->client->readIncomingForOperation($waitCancellation, $sid)->await();
-                            if (!$read->consumedBytes) {
-                                // Only a genuinely idle read yields 1 ms; a read that consumed bytes but
-                                // completed no key-record frame yet (a chunked replay) loops immediately,
-                                // draining the already-buffered rest with no idle sleep (#119).
-                                delay(0.001, cancellation: $waitCancellation);
-                            }
-                        } catch (CancelledException) {
-                            // This wait segment ended; loop around to re-evaluate the stall deadline.
-                        }
-
-                        if (count($keys) > $seen) {
-                            $seen = count($keys);
-                            $lastActivityNs = hrtime(true);
-                        }
-                    }
-                } finally {
-                    $this->client->unsubscribe($sid)->await();
-                }
-
-                return $keys;
-            } finally {
-                $this->deleteReplayConsumer($consumer->name);
             }
+
+            return $keys;
         });
+    }
+
+    /**
+     * Default age (seconds) below which {@see purgeDeletes()} keeps a delete or purge marker: 30 minutes,
+     * nats.go's `DeleteMarkersOlderThan` default.
+     */
+    private const PURGE_DELETES_OLDER_THAN_S = 1800;
+
+    /**
+     * Removes the delete and purge markers that {@see delete()} and {@see purge()} leave behind, with
+     * the revisions under them (nats.go / nats.java `KeyValue.PurgeDeletes()`, #368). A marker without
+     * a TTL otherwise stays in the bucket's stream until `max_age` removes it, and keeps counting against
+     * `max_msgs`, `max_bytes` and the subject count.
+     *
+     * The call replays the latest record of every key, as {@see keys()} does (headers only), and sends
+     * one `STREAM.PURGE` per key whose latest record is a marker - `DEL`, `PURGE`, or a server-written
+     * `Nats-Marker-Reason` marker:
+     *   - a marker older than `$olderThanSeconds`: `{"filter": <key subject>, "seq": <marker's sequence + 1>}`,
+     *     which removes the marker and every earlier record of the key;
+     *   - a younger one: `{"filter": <key subject>, "keep": 1}`, which removes the revisions under the
+     *     marker and keeps the marker itself, so that a watcher still sees a delete that just happened.
+     * Records written after the replay read the bucket are never removed: a new value put on a key
+     * between the replay and its purge survives (nats.go purges an old marker with the filter alone,
+     * which removes such a value too).
+     *
+     * A marker's age is the client's wall clock minus the server's store timestamp, as nats.go measures
+     * it, so clock skew between the two shifts it.
+     *
+     * The replay ends - unsubscribed, and its consumer deleted - before the first purge. The purges go
+     * one at a time, in replay order. A purge the server refuses throws its {@see JetStreamException}:
+     * the purges before it stay done, the rest are not sent, and the count of what was removed so far
+     * is not returned.
+     *
+     * A handle that fronts a mirror (made by {@see create()} with `mirror`, or by {@see bind()} to a
+     * mirror) is refused with a {@see JetStreamException} before anything is sent: through it the call
+     * would find nothing (a same-domain mirror) or clean only the mirror's copies (a cross-domain one),
+     * since a purge of the origin does not reach a mirror. Call it on the origin bucket. A handle
+     * attached to a mirror without {@see bind()} is not known to be one.
+     *
+     * @param int|null $olderThanSeconds Markers younger than this keep themselves (their earlier
+     *                                   revisions still go). Null is 1800 (30 minutes); 0 or a negative
+     *                                   number removes every marker, whatever its age.
+     * @param float|null $progressTimeoutSeconds No-progress bound of the replay, as in {@see keys()}
+     *                                           (null uses the default).
+     * @return Future<int> The number of records removed: the sum of the server's `purged` counts.
+     */
+    public function purgeDeletes(?int $olderThanSeconds = null, ?float $progressTimeoutSeconds = null): Future
+    {
+        $olderThanSeconds ??= self::PURGE_DELETES_OLDER_THAN_S;
+        $progressTimeoutSeconds ??= self::KEYS_TIMEOUT_S;
+
+        return async(function () use ($olderThanSeconds, $progressTimeoutSeconds): int {
+            // writePrefix is set for every mirror the server confirmed (create() or bind()), and only then.
+            if ($this->writePrefix !== null) {
+                throw new JetStreamException(sprintf(
+                    'purgeDeletes() refused: KV bucket "%s" is a mirror, and a purge of the origin does not reach it; '
+                        . 'call purgeDeletes() on the origin bucket',
+                    $this->bucket,
+                ));
+            }
+
+            $records = $this->replayLatestRecords('>', $progressTimeoutSeconds);
+
+            $now = microtime(true);
+            $purged = 0;
+            foreach ($records as $record) {
+                if ($record['operation'] !== 'DEL' && $record['operation'] !== 'PURGE') {
+                    continue;
+                }
+
+                // Never `seq` and `keep` in one request (the server refuses it), never `seq` at the marker's own
+                // sequence (2.10 and 2.11 remove every record of the subject for `seq: 1`), never the filter
+                // alone (it removes what was written after the replay).
+                $request = ['filter' => $this->subjectForKey($record['key'])];
+                if ($olderThanSeconds > 0 && $now - $record['timestampNanos'] / 1e9 < $olderThanSeconds) {
+                    $request['keep'] = 1;
+                } else {
+                    $request['seq'] = $record['sequence'] + 1;
+                }
+
+                $purged += $this->jetStream->purgeStream($this->streamName(), $request)->await()['purged'];
+            }
+
+            return $purged;
+        });
+    }
+
+    /**
+     * The headers-only `last_per_subject` replay behind {@see keys()} and {@see purgeDeletes()}: an
+     * ephemeral push consumer replays the latest record of every key matching `$filter`, carrying only
+     * its headers, and the records come back in replay order (stream-sequence order). Records outside
+     * the bucket's prefix, and deliveries without a parseable `$JS.ACK` reply subject, are left out.
+     *
+     * The replay is bounded by a progress timeout: the stall clock resets on every replayed record with
+     * readable metadata, delete and purge markers included, so a bucket that holds mostly markers is not
+     * taken for a stalled one (#368). The deliver subscription is unsubscribed and the consumer deleted
+     * on every way out ({@see deleteReplayConsumer()}, #367), before this method returns or throws.
+     *
+     * @param string|list<string> $filter A key pattern, or a non-empty list of them; `>` is every key.
+     * @return list<array{key: string, operation: string, sequence: int, timestampNanos: int}>
+     */
+    private function replayLatestRecords(string|array $filter, float $progressTimeoutSeconds): array
+    {
+        [$filterSubject, $filterOptions] = $this->consumerFilterFor($filter);
+        $deliver = Inbox::generate($this->client->options()->inboxPrefix . '.KV.KEYS');
+        $consumer = $this->jetStream->createEphemeralPushConsumer(
+            $this->streamName(),
+            $deliver,
+            $filterSubject,
+            // last_per_subject replays the latest record per key; headers_only strips the value
+            // body so only the KV-Operation/Nats-Sequence headers return (the metaOnly watch path).
+            ['deliver_policy' => 'last_per_subject', 'ack_policy' => 'none', 'headers_only' => true] + $filterOptions,
+        )->await();
+
+        try {
+            $pending = (int) ($consumer->raw['num_pending'] ?? 0);
+            if ($pending === 0) {
+                return [];
+            }
+
+            /** @var list<array{key: string, operation: string, sequence: int, timestampNanos: int}> $records */
+            $records = [];
+            $replayed = 0;
+            $caughtUp = false;
+            $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use (&$records, &$replayed, &$caughtUp): void {
+                // Null-tolerant metadata parse: a non-conformant / control delivery without a parseable
+                // $JS.ACK reply subject must NOT throw out of the shared dispatch loop and tear down every
+                // subscription on the connection (the #90 class, as in history()). Skip such a frame.
+                $meta = JsMessageMetadata::fromMessage($message);
+                if ($meta === null) {
+                    return;
+                }
+
+                ++$replayed;
+                $key = $this->keyFromSubject($message->subject);
+                if ($key !== null && $key !== '') {
+                    $records[] = [
+                        'key' => $key,
+                        'operation' => $this->operationFromHeaders(NatsHeaders::fromWireBlock($message->rawHeaders)),
+                        'sequence' => $meta->streamSequence,
+                        'timestampNanos' => $meta->timestampNanos,
+                    ];
+                }
+
+                if ($meta->numPending === 0) {
+                    $caughtUp = true;
+                }
+            })->await();
+            // Exempt from the pending bound, like the fetch and Direct Get inboxes (#118/#120 twin): one read
+            // chunk can carry more records than the bound, and a record dropped here left the listing short -
+            // returned as if complete under DropOldest - or failed it under Error. The replay is bounded by
+            // num_pending, and each read's records are delivered before the next read.
+            $this->client->markSubscriptionUnbounded($sid);
+
+            // Progress-based bound identical to history(): reset the stall clock on each replayed record,
+            // so a healthy-but-slow large bucket that keeps making progress is never failed - only a
+            // server that makes NO progress for the whole interval throws (#121). Every record counts,
+            // markers included: counting live keys only failed a bucket of markers that arrive slowly (#368).
+            $progressIntervalNs = (int) ($progressTimeoutSeconds * 1_000_000_000);
+            $lastActivityNs = hrtime(true);
+            $seen = $replayed;
+            try {
+                while (!$caughtUp) {
+                    $nowNs = hrtime(true);
+                    if ($nowNs - $lastActivityNs >= $progressIntervalNs) {
+                        throw new JetStreamException(sprintf(
+                            'Key enumeration stalled: no progress for %.3f s (collected %d key(s), '
+                                . 'replay not caught up)',
+                            $progressTimeoutSeconds,
+                            count($records),
+                        ));
+                    }
+
+                    $waitCancellation = new TimeoutCancellation(($progressIntervalNs - ($nowNs - $lastActivityNs)) / 1e9);
+                    try {
+                        $read = $this->client->readIncomingForOperation($waitCancellation, $sid)->await();
+                        if (!$read->consumedBytes) {
+                            // Only a genuinely idle read yields 1 ms; a read that consumed bytes but
+                            // completed no key-record frame yet (a chunked replay) loops immediately,
+                            // draining the already-buffered rest with no idle sleep (#119).
+                            delay(0.001, cancellation: $waitCancellation);
+                        }
+                    } catch (CancelledException) {
+                        // This wait segment ended; loop around to re-evaluate the stall deadline.
+                    }
+
+                    if ($replayed > $seen) {
+                        $seen = $replayed;
+                        $lastActivityNs = hrtime(true);
+                    }
+                }
+            } finally {
+                $this->client->unsubscribe($sid)->await();
+            }
+
+            return $records;
+        } finally {
+            $this->deleteReplayConsumer($consumer->name);
+        }
     }
 
     /**
@@ -1227,15 +1343,15 @@ final class KeyValueBucket
     }
 
     /**
-     * Best-effort cleanup of an ephemeral replay consumer created by {@see keys()} or {@see history()}
-     * (#367): a bare PUB with no reply subject, never a request. nats-server deletes a consumer on a
-     * no-reply `CONSUMER.DELETE` the same way it does on one sent with a reply - it only answers when
-     * there is one - so waiting for an answer would add a round trip to every call and, against the
+     * Best-effort cleanup of an ephemeral replay consumer created by {@see keys()}, {@see purgeDeletes()}
+     * or {@see history()} (#367): a bare PUB with no reply subject, never a request. nats-server deletes
+     * a consumer on a no-reply `CONSUMER.DELETE` the same way it does on one sent with a reply - it only
+     * answers when there is one - so waiting for an answer would add a round trip to every call and, against the
      * scripted servers in the unit tests, a wait for a reply that never comes. Any failure (an invalid
      * subject, a closed connection, a lost write) is swallowed: it must never turn a successful
      * `keys()`/`history()` call into an error, and the server's own `inactive_threshold` is the
-     * fallback when the delete is lost. Kept as its own method, and under this name, because #368
-     * reuses it.
+     * fallback when the delete is lost. {@see replayLatestRecords()} calls it for `keys()` and
+     * `purgeDeletes()` (#368).
      */
     private function deleteReplayConsumer(string $consumerName): void
     {
