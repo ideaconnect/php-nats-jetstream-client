@@ -18,6 +18,18 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` `KeyValueBucketTest` pins the replayed-record count N quoted in `keys()`'s, `purgeDeletes()`'s and
+  `history()`'s stall messages (#370): `testKeysThrowsOnStalledReplayAndStillUnsubscribes` now also asserts
+  `collected 0 key(s)` and `testHistoryThrowsWhenDeadlineFiresBeforeCaughtUp` now also asserts
+  `collected 1 revision(s)`. Two new tests, `testKeysStalledReplayMessageCountsMarkersAndLiveKeys` and
+  `testPurgeDeletesStalledReplayMessageCountsMarkersAndSendsNoPurge`, deliver a DEL marker, a PURGE marker and
+  a live key, each still reporting pending records, and assert `collected 3 key(s)` once the replay stalls; the
+  `purgeDeletes()` test also asserts no `STREAM.PURGE` is written (#372).
+
 ## [2.48.1] - 2026-12-13
 
 ### Fixed
