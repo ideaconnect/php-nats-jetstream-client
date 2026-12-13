@@ -965,8 +965,9 @@ final class ObjectStoreBucket
             if ($consumerName !== null && $consumerName !== '') {
                 try {
                     $this->jetStream->deleteConsumer($this->streamName(), $consumerName)->await();
-                } catch (JetStreamException) {
-                    // Best-effort ephemeral consumer cleanup.
+                } catch (\Throwable) {
+                    // Best-effort ephemeral consumer cleanup: a lost reply or a closed connection (#367)
+                    // must not turn a download that already received every chunk into a failure.
                 }
             }
         }
