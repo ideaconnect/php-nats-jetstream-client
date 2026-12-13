@@ -2257,31 +2257,35 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
-     * keys()' stall clock counts every replayed record, markers included: six DEL markers 0.1 s apart under
-     * a 0.25 s progress bound are a replay making progress, and keys() returns [] once it has caught up
-     * (#368). Counting live keys only, it threw "Key enumeration stalled" after 0.25 s.
+     * keys()' stall clock counts every replayed record, markers included: twelve DEL markers 0.1 s apart
+     * under a 1.0 s progress bound are a replay making progress, and keys() returns [] once it has caught
+     * up (#368). Counting live keys only, it threw "Key enumeration stalled" after 1.0 s. The bound leaves
+     * 0.9 s of margin for a stop of the test process (a garbage-collector run, a coverage driver; `main`'s
+     * Mutation run failed the 0.25 s version, #373), and the 1.2 s replay still outlasts it.
      */
     public function testKeysCountsMarkersAsReplayProgress(): void
     {
-        [$client, $transport] = $this->connectWithPacedMarkers(6);
+        [$client, $transport] = $this->connectWithPacedMarkers(12);
 
-        self::assertSame([], $client->jetStream()->keyValue('cfg')->keys(0.25)->await());
+        self::assertSame([], $client->jetStream()->keyValue('cfg')->keys(1.0)->await());
         self::assertStringContainsString("UNSUB 2\r\n", implode('', $transport->writes));
     }
 
     /**
-     * purgeDeletes() runs on the same replay as keys(), so six DEL markers 0.1 s apart under a 0.25 s
+     * purgeDeletes() runs on the same replay as keys(), so twelve DEL markers 0.1 s apart under a 1.0 s
      * progress bound are replayed in full, and each gets its purge (#368): the call is meant for buckets
-     * that hold mostly markers.
+     * that hold mostly markers. The bound leaves 0.9 s of margin for a stop of the test process (a
+     * garbage-collector run, a coverage driver; `main`'s Mutation run failed the 0.25 s version, #373), and
+     * the 1.2 s replay still outlasts it.
      */
     public function testPurgeDeletesCountsMarkersAsReplayProgress(): void
     {
-        [$client, $transport] = $this->connectWithPacedMarkers(6);
+        [$client, $transport] = $this->connectWithPacedMarkers(12);
 
-        self::assertSame(6, $client->jetStream()->keyValue('cfg')->purgeDeletes(null, 0.25)->await());
+        self::assertSame(12, $client->jetStream()->keyValue('cfg')->purgeDeletes(null, 1.0)->await());
 
         $filters = array_map(static fn(array $request): mixed => $request['body']['filter'] ?? null, self::streamPurgeRequests($transport));
-        self::assertSame(['$KV.cfg.k0', '$KV.cfg.k1', '$KV.cfg.k2', '$KV.cfg.k3', '$KV.cfg.k4', '$KV.cfg.k5'], $filters);
+        self::assertSame(['$KV.cfg.k0', '$KV.cfg.k1', '$KV.cfg.k2', '$KV.cfg.k3', '$KV.cfg.k4', '$KV.cfg.k5', '$KV.cfg.k6', '$KV.cfg.k7', '$KV.cfg.k8', '$KV.cfg.k9', '$KV.cfg.k10', '$KV.cfg.k11'], $filters);
     }
 
     /**
