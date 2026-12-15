@@ -3727,6 +3727,21 @@ final class KeyValueBucketTest extends TestCase
         self::assertSame(0, $status['limit_marker_ttl']);
     }
 
+    /**
+     * getStatus() returns `history`, `ttl` and `limit_marker_ttl` as ints whatever form the reply's JSON numbers
+     * take: a config that carries them as `5.0`, `2.0e9` and `5.0e9` (which json_decode() turns into floats) still
+     * gives 5, 2000000000 and 5000000000 (#381).
+     */
+    public function testGetStatusReturnsTheConfigFieldsAsInts(): void
+    {
+        $status = $this->statusOf('{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"max_msgs_per_subject":5.0,'
+            . '"max_age":2.0e9,"allow_msg_ttl":true,"subject_delete_marker_ttl":5.0e9},"state":{"messages":0}}');
+
+        self::assertSame(5, $status['history']);
+        self::assertSame(2_000_000_000, $status['ttl']);
+        self::assertSame(5_000_000_000, $status['limit_marker_ttl']);
+    }
+
     // ─── Key Validation ─────────────────────────────────────────────
 
     public function testPutAcceptsAdr8KeyCharset(): void
