@@ -62,6 +62,7 @@ final class FeatureSupport
         'allow_msg_schedules' => '2.12',
         'allow_atomic' => '2.12',
         'allow_msg_counter' => '2.12',
+        'persist_mode' => '2.12',
         'allow_batched' => '2.14',
     ];
 
@@ -120,6 +121,20 @@ final class FeatureSupport
     ];
 
     /**
+     * Per-field string value that counts as "no request", in addition to the universal `''` and
+     * `'none'` ({@see asksForFeature()}). A 2.12+ server never echoes `persist_mode: default` in its
+     * reply (it is `omitempty`, and `"default"` is one of the values it drops), so without this the
+     * reply check ({@see assertHonored()}) would fail every create or update that explicitly asks for
+     * the default: the field is simply absent from the response, indistinguishable from a server that
+     * dropped it.
+     *
+     * @var array<string,string>
+     */
+    private const STRING_DEFAULTS = [
+        'persist_mode' => 'default',
+    ];
+
+    /**
      * Returns the minimum NATS server version for a feature/config field, or null if not version-gated.
      */
     public static function requiredVersion(string $feature): ?string
@@ -132,10 +147,11 @@ final class FeatureSupport
      * config field ({@see CONFIG_FIELDS}) the config sets to something other than its default. The
      * `schedule_*` scheduler features are not config fields, so a config key of that name asks for
      * nothing. `null`, `false`, `0`, `''`, `'none'` (the default priority policy) and an empty array
-     * ask for nothing, since a server without the field behaves as one that has it at that value. A
-     * negative number asks for nothing either, except for a field where it is invalid
-     * ({@see NEGATIVE_IS_A_REQUEST}): a negative `subject_delete_marker_ttl` is not the default, and a
-     * server without the field would drop it without a word.
+     * ask for nothing, since a server without the field behaves as one that has it at that value, and
+     * so does `'default'` for `persist_mode` ({@see STRING_DEFAULTS}). A negative number asks for
+     * nothing either, except for a field where it is invalid ({@see NEGATIVE_IS_A_REQUEST}): a negative
+     * `subject_delete_marker_ttl` is not the default, and a server without the field would drop it
+     * without a word.
      *
      * @param array<string,mixed> $config
      * @return list<string>
@@ -363,7 +379,8 @@ final class FeatureSupport
     /**
      * Whether a config value asks for its feature: anything but the field's default. A number asks when
      * it is positive, or negative for a field where a negative value is invalid
-     * ({@see NEGATIVE_IS_A_REQUEST}).
+     * ({@see NEGATIVE_IS_A_REQUEST}). A string asks when it is not `''` or `'none'`, or the field's own
+     * default string ({@see STRING_DEFAULTS}).
      */
     private static function asksForFeature(string $field, mixed $value): bool
     {
@@ -372,7 +389,7 @@ final class FeatureSupport
         }
 
         if (is_string($value)) {
-            return $value !== '' && $value !== 'none';
+            return $value !== '' && $value !== 'none' && $value !== (self::STRING_DEFAULTS[$field] ?? null);
         }
 
         if (is_array($value)) {

@@ -26,6 +26,34 @@ final class FeatureSupportTest extends TestCase
     }
 
     /**
+     * Verifies persist_mode (nats-server 2.12) requires 2.12, and that `requestedFields()` asks for it
+     * for `'async'` and `'Async'` (a 2.12+ server refuses them, an older one drops them), while
+     * `'default'` (its own default string, since a 2.12+ server never echoes it), `''` and `null` ask
+     * for nothing, like any other gated field at its default (#380).
+     */
+    public function testRequiredVersionAndRequestedFieldsForPersistMode(): void
+    {
+        self::assertSame('2.12', FeatureSupport::requiredVersion('persist_mode'));
+
+        self::assertSame(['persist_mode'], FeatureSupport::requestedFields(['persist_mode' => 'async']));
+        self::assertSame(['persist_mode'], FeatureSupport::requestedFields(['persist_mode' => 'Async']));
+        self::assertSame([], FeatureSupport::requestedFields(['persist_mode' => 'default']));
+        self::assertSame([], FeatureSupport::requestedFields(['persist_mode' => '']));
+        self::assertSame([], FeatureSupport::requestedFields(['persist_mode' => null]));
+    }
+
+    /**
+     * Verifies `'default'` asks for nothing only for persist_mode: for every other gated field with a
+     * string value, `'default'` is just another non-empty, non-"none" string, and asks for the feature
+     * (#380).
+     */
+    public function testDefaultStringIsOnlyTheNonRequestOfPersistMode(): void
+    {
+        self::assertSame(['pause_until'], FeatureSupport::requestedFields(['pause_until' => 'default']));
+        self::assertSame(['priority_policy'], FeatureSupport::requestedFields(['priority_policy' => 'default']));
+    }
+
+    /**
      * Verifies an "unknown field" error for a version-gated feature maps to a typed exception that
      * carries the feature, required version, server version, and is catchable as a JetStreamException.
      */
@@ -73,6 +101,28 @@ final class FeatureSupportTest extends TestCase
         self::assertInstanceOf(UnsupportedFeatureException::class, $e);
         self::assertNull($e->serverVersion);
         self::assertStringContainsString('reports unknown', $e->getMessage());
+    }
+
+    /**
+     * Verifies a strict server's refusal of persist_mode (the measured 2.11.17 wording, err_code 10025)
+     * maps to an UnsupportedFeatureException naming persist_mode and its 2.12 minimum, and keeps the
+     * code and err_code (#380).
+     */
+    public function testUnsupportedFromApiErrorMapsPersistMode(): void
+    {
+        $e = FeatureSupport::unsupportedFromApiError(
+            'invalid JSON: json: unknown field "persist_mode"',
+            400,
+            '2.11.17',
+            10025,
+        );
+
+        self::assertInstanceOf(UnsupportedFeatureException::class, $e);
+        self::assertSame('persist_mode', $e->feature);
+        self::assertSame('2.12', $e->requiredVersion);
+        self::assertSame('2.11.17', $e->serverVersion);
+        self::assertSame(400, $e->getCode());
+        self::assertSame(10025, $e->getErrCode());
     }
 
     /**
@@ -239,7 +289,7 @@ final class FeatureSupportTest extends TestCase
         self::assertSame([], FeatureSupport::requestedFields($scheduleKeys));
         self::assertSame(['allow_msg_schedules'], FeatureSupport::requestedFields($scheduleKeys + ['allow_msg_schedules' => true]));
         self::assertSame(
-            ['filter_subjects', 'allow_msg_ttl', 'subject_delete_marker_ttl', 'priority_groups', 'priority_policy', 'priority_timeout', 'pause_until', 'allow_msg_schedules', 'allow_atomic', 'allow_msg_counter', 'allow_batched'],
+            ['filter_subjects', 'allow_msg_ttl', 'subject_delete_marker_ttl', 'priority_groups', 'priority_policy', 'priority_timeout', 'pause_until', 'allow_msg_schedules', 'allow_atomic', 'allow_msg_counter', 'persist_mode', 'allow_batched'],
             FeatureSupport::requestedFields(array_fill_keys(array_keys(FeatureSupport::REQUIREMENTS), true)),
         );
 
@@ -529,5 +579,54 @@ final class FeatureSupportTest extends TestCase
             'consumer "PROC" on stream "ORDERS"',
         );
         $this->addToAssertionCount(1);
+    }
+
+    /**
+     * Verifies the reply check for persist_mode: a request for `'async'` throws when the returned
+     * config lacks the field, and also when it carries `'default'` (a server that still rejects or
+     * drops async would echo the default, not the request), and passes when the config echoes
+     * `'async'`. A request for `'default'` passes against a config without the field, since a 2.12+
+     * server never echoes its own default (#380).
+     */
+    public function testAssertHonoredForPersistMode(): void
+    {
+        try {
+            FeatureSupport::assertHonored(
+                ['persist_mode' => 'async'],
+                ['name' => 'PM'],
+                '2.11.17',
+                'stream "PM"',
+            );
+            self::fail('Expected UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('persist_mode', $e->feature);
+            self::assertSame('2.12', $e->requiredVersion);
+        }
+
+        try {
+            FeatureSupport::assertHonored(
+                ['persist_mode' => 'async'],
+                ['name' => 'PM', 'persist_mode' => 'default'],
+                '2.12.15',
+                'stream "PM"',
+            );
+            self::fail('Expected UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('persist_mode', $e->feature);
+        }
+
+        FeatureSupport::assertHonored(
+            ['persist_mode' => 'async'],
+            ['name' => 'PM', 'persist_mode' => 'async'],
+            '2.12.15',
+            'stream "PM"',
+        );
+        FeatureSupport::assertHonored(
+            ['persist_mode' => 'default'],
+            ['name' => 'PM'],
+            '2.12.15',
+            'stream "PM"',
+        );
+        $this->addToAssertionCount(2);
     }
 }

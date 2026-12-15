@@ -18,6 +18,19 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `persist_mode` (nats-server 2.12's stream config field for asynchronous persistence) was not in
+  `FeatureSupport::CONFIG_FIELDS`, so a `createStream()` (or `addStream()`, `updateStream()`,
+  `createOrUpdateStream()`, `KeyValueBucket::create()`) with `persist_mode: async` on a default 2.10 or 2.11 server
+  returned normally even though the server dropped the field and created the stream with the default, synchronous
+  persistence; on a strict 2.11 server (`jetstream { strict: true }`) the same `unknown field "persist_mode"`
+  rejection stayed a plain `JetStreamException` instead of an `UnsupportedFeatureException`. `persist_mode` is now a
+  version-gated field (2.12), so the reply check and the strict-server mapping cover it like every other gated
+  field. `persist_mode: default` asks for nothing: a 2.12+ server never echoes `"default"` in its reply (#380).
+
 ## [2.49.0] - 2026-12-15
 
 ### Added
