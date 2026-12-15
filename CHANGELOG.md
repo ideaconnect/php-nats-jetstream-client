@@ -22,6 +22,17 @@ of the next release that names the release and the entry it corrects.
 
 ### Fixed
 
+- `[bugfix]` `KeyValueBucket::purgeDeletes()` purged a marker younger than its threshold with
+  `{"filter": <key subject>, "keep": 1}`, which counts from the newest record of the key at purge time, not from
+  the marker the replay saw: when two or more values were written on a key between the replay and its purge
+  (another writer putting or deleting it), the purge removed all but the last of them, and the marker with
+  them, even though the README and the method's docblock promised that such a value always survives. Only
+  buckets with `history` above 1 were affected; the 2.48.0 CHANGELOG entry documented the old, mistaken
+  behavior. The young-marker request is now `{"filter": <key subject>, "seq": <marker's own sequence>}`,
+  which removes exactly the revisions under the marker and keeps it and everything written after it; a young
+  marker at stream sequence 1 has nothing under it, so it now gets no purge request at all (nats-server 2.10
+  and 2.11 would otherwise remove the marker and every later record of the key for `seq: 1`). The old-marker
+  request is unchanged.
 - `[bugfix]` `persist_mode` (nats-server 2.12's stream config field for asynchronous persistence) was not in
   `FeatureSupport::CONFIG_FIELDS`, so a `createStream()` (or `addStream()`, `updateStream()`,
   `createOrUpdateStream()`, `KeyValueBucket::create()`) with `persist_mode: async` on a default 2.10 or 2.11 server

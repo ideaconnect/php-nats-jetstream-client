@@ -1971,6 +1971,41 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * A young DEL marker at stream sequence 1 has nothing under it: purgeDeletes() with the default
+     * threshold sends no STREAM.PURGE for it and leaves the marker, until a negative threshold treats it
+     * as old (#368/#379).
+     */
+    public function testJetStreamKeyValuePurgeDeletesSkipsAYoungMarkerAtSequenceOne(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'pdel1' . strtolower(bin2hex(random_bytes(2)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $kv = $client->jetStream()->keyValue($bucket);
+        $kv->create(['history' => 5])->await();
+
+        $kv->delete('first')->await();   // stream sequence 1: [DEL]
+        $kv->put('live', 'one')->await();
+
+        $operations = static fn(string $key): array => array_map(
+            static fn(KeyValueEntry $entry): string => $entry->operation,
+            $kv->history($key)->await(),
+        );
+
+        self::assertSame(0, $kv->purgeDeletes()->await());
+        self::assertSame(['DEL'], $operations('first'));
+
+        self::assertSame(1, $kv->purgeDeletes(-1)->await());
+        self::assertSame([], $operations('first'));
+        self::assertSame(['PUT'], $operations('live'));
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * keys() and listKeys() with a key pattern or a list of them (#361) list only the matching live keys:
      * one pattern rides the consumer's `filter_subject`, two ride `filter_subjects`, and the deleted
      * `a.3` stays out. The patterns share no key, so every server release gives the same answer. Two
