@@ -95,6 +95,15 @@ final class KeyValueBucket
      * `discard: new` on a max_msgs_per_subject stream expects NATS server 2.7.2+ (nats.go gates it
      * on that version). Both remain user-overridable via `$options`.
      *
+     * Besides the stream config fields, `$options` takes the KV names `history` (`max_msgs_per_subject`), `ttl`
+     * (`max_age`, nanoseconds), `max_value_size`, `storage`, `num_replicas`, `description` and `max_bytes`, and
+     * `limit_marker_ttl` (ADR-8 LimitMarkerTTL, nanoseconds, #381): any value but null and 0 sends
+     * `allow_msg_ttl: true` and `subject_delete_marker_ttl` with that value, never the option itself, so that a key
+     * removed by `ttl` or by its own TTL leaves a marker that `watch()` and `get()` report as a `PURGE`. It wins
+     * over raw `allow_msg_ttl` / `subject_delete_marker_ttl` keys beside it. The server judges the value; one
+     * that drops the fields (before 2.11) fails the call with an UnsupportedFeatureException, and the bucket exists
+     * without markers.
+     *
      * @param array<string,mixed> $options
      * @return Future<StreamInfo>
      */
@@ -374,8 +383,8 @@ final class KeyValueBucket
 
     /**
      * Puts a value for the provided key, optionally with a per-key TTL after which the entry expires
-     * (`Nats-TTL`; requires the bucket/stream to be created with `allow_msg_ttl`). The TTL accepts an
-     * integer number of seconds, a Go duration string, or "never".
+     * (`Nats-TTL`; requires the bucket/stream to be created with `allow_msg_ttl`, which `limit_marker_ttl` sets). The
+     * TTL accepts an integer number of seconds, a Go duration string, or "never".
      *
      * @param int|string|null $ttl Optional per-key TTL.
      * @return Future<PubAck>
@@ -417,7 +426,7 @@ final class KeyValueBucket
 
     /**
      * Marks a key as deleted, optionally with a tombstone TTL after which the delete marker itself
-     * ages out (`Nats-TTL`; requires `allow_msg_ttl` on the bucket/stream).
+     * ages out (`Nats-TTL`; requires `allow_msg_ttl` on the bucket/stream, which `limit_marker_ttl` sets).
      *
      * @param int|string|null $tombstoneTtl Optional TTL for the delete marker.
      * @param int|null $expectedRevision Optional compare-and-delete: only delete when this is the key's
@@ -445,7 +454,8 @@ final class KeyValueBucket
 
     /**
      * Purges key history and writes a purge marker, optionally with a tombstone TTL after which the
-     * purge marker itself ages out (`Nats-TTL`; requires `allow_msg_ttl` on the bucket/stream).
+     * purge marker itself ages out (`Nats-TTL`; requires `allow_msg_ttl` on the bucket/stream, which
+     * `limit_marker_ttl` sets).
      *
      * @param int|string|null $tombstoneTtl Optional TTL for the purge marker.
      * @param int|null $expectedRevision Optional compare-and-purge: only purge when this is the key's
@@ -759,7 +769,8 @@ final class KeyValueBucket
      * ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT}): it is taken as the same conflict, and
      * when it refused the second attempt it is in the `getPrevious()` chain.
      *
-     * @param int|string|null $ttl Optional per-key TTL (`Nats-TTL`; requires `allow_msg_ttl`).
+     * @param int|string|null $ttl Optional per-key TTL (`Nats-TTL`; requires `allow_msg_ttl`, which
+     *                             `limit_marker_ttl` sets).
      * @return Future<PubAck>
      */
     public function createKey(string $key, string $value, int|string|null $ttl = null): Future
@@ -1332,7 +1343,10 @@ final class KeyValueBucket
     }
 
     /**
-     * Returns bucket status derived from stream state.
+     * Returns bucket status derived from the stream's state and config: `bucket`, `stream`, `messages`,
+     * `last_sequence`, `bytes` and `subjects` from the state, and `history` (`max_msgs_per_subject`), `ttl`
+     * (`max_age`, nanoseconds) and `limit_marker_ttl` (`subject_delete_marker_ttl`, nanoseconds) from the config,
+     * each 0 when the config lacks it (#381; nats.go KeyValueStatus History(), TTL() and LimitMarkerTTL()).
      *
      * @return Future<array<string,mixed>>
      */
@@ -1342,6 +1356,8 @@ final class KeyValueBucket
             $stream = $this->jetStream->getStream($this->streamName())->await();
             /** @var array<string,mixed> $state */
             $state = is_array($stream->raw['state'] ?? null) ? $stream->raw['state'] : [];
+            /** @var array<string,mixed> $config */
+            $config = is_array($stream->raw['config'] ?? null) ? $stream->raw['config'] : [];
 
             return [
                 'bucket' => $this->bucket,
@@ -1350,6 +1366,9 @@ final class KeyValueBucket
                 'last_sequence' => (int) ($state['last_seq'] ?? ($state['messages'] ?? 0)),
                 'bytes' => (int) ($state['bytes'] ?? 0),
                 'subjects' => is_array($state['subjects'] ?? null) ? $state['subjects'] : [],
+                'history' => (int) ($config['max_msgs_per_subject'] ?? 0),
+                'ttl' => (int) ($config['max_age'] ?? 0),
+                'limit_marker_ttl' => (int) ($config['subject_delete_marker_ttl'] ?? 0),
             ];
         });
     }
@@ -1596,6 +1615,14 @@ final class KeyValueBucket
      */
     private function mapKvOptions(array $options): array
     {
+        // ADR-8's LimitMarkerTTL (nats.go KeyValueConfig.LimitMarkerTTL, #381) is not a stream config field: it is
+        // never sent, whatever its value, since a strict 2.12+ server refuses an unknown field. Any value but null and
+        // 0 asks for limit markers. Set after the loop, so it wins over raw allow_msg_ttl/subject_delete_marker_ttl
+        // keys passed beside it. The value is not checked here: the server refuses a negative one, one below 1 s and
+        // a mirror with err_code 10052 and creates nothing.
+        $limitMarkerTtl = $options['limit_marker_ttl'] ?? null;
+        unset($options['limit_marker_ttl']);
+
         $mapped = [];
 
         foreach ($options as $key => $value) {
@@ -1609,6 +1636,11 @@ final class KeyValueBucket
                 'max_bytes' => 'max_bytes',
                 default => $key,
             }] = $value;
+        }
+
+        if ($limitMarkerTtl !== null && $limitMarkerTtl !== 0) {
+            $mapped['allow_msg_ttl'] = true;
+            $mapped['subject_delete_marker_ttl'] = $limitMarkerTtl;
         }
 
         return $mapped;

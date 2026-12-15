@@ -2574,6 +2574,64 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * A bucket created with `ttl` and `limit_marker_ttl` (#381) reports both in getStatus(), and a watch sees a key
+     * removed by its own TTL and a key removed by the bucket's TTL as PURGE entries, in that order. While the marker
+     * lives, get() of the expired key returns it: a PURGE entry with a null value. Runs in both integration stages
+     * (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueLimitMarkersReportExpiredKeysAsPurges(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'lmt' . strtolower(bin2hex(random_bytes(2)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $kv = $js->keyValue($bucket);
+        $kv->create([
+            'ttl' => 3_000_000_000,
+            'limit_marker_ttl' => 5_000_000_000,
+        ])->await();
+
+        $status = $kv->getStatus()->await();
+        self::assertSame(3_000_000_000, $status['ttl']);
+        self::assertSame(5_000_000_000, $status['limit_marker_ttl']);
+
+        /** @var list<string> $seen */
+        $seen = [];
+        $purges = 0;
+        $sid = $kv->watch(static function (KeyValueEntry $entry) use (&$seen, &$purges): void {
+            $seen[] = $entry->operation . ' ' . $entry->key;
+            if ($entry->operation === 'PURGE') {
+                $purges++;
+            }
+        }, '>')->await();
+
+        $kv->put('short', 'one', 1)->await();  // removed by a per-key TTL
+        $kv->put('long', 'two')->await();      // removed by the bucket's TTL
+
+        $cancellation = new TimeoutCancellation(10.0);
+        try {
+            while ($purges < 2) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame(['PUT short', 'PUT long', 'PURGE short', 'PURGE long'], $seen);
+
+        $marker = $kv->get('long')->await();
+        self::assertNotNull($marker);
+        self::assertSame('PURGE', $marker->operation);
+        self::assertNull($marker->value);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies multiple KV watchers observe the same updates concurrently.
      */
     public function testJetStreamKeyValueConcurrentWatchers(): void
