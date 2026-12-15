@@ -886,8 +886,9 @@ final class KeyValueBucket
      *     sent for it at all (nats-server 2.10 and 2.11 would otherwise remove the marker and every later
      *     record of the key for `seq: 1`).
      * Records written after the replay read the bucket are never removed: a new value put on a key
-     * between the replay and its purge survives (nats.go purges a marker with the filter alone, which
-     * removes such a value too, #379).
+     * between the replay and its purge survives (nats.go purges an old marker with the filter alone,
+     * which removes such a value too, and a young one with `keep: 1`, which keeps only the newest
+     * record of the key at purge time, #379).
      *
      * A marker's age is the client's wall clock minus the server's store timestamp, as nats.go measures
      * it, so clock skew between the two shifts it.

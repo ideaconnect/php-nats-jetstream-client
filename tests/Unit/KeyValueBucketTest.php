@@ -1938,7 +1938,9 @@ final class KeyValueBucketTest extends TestCase
     /**
      * A young marker at stream sequence 1 has nothing under it (nats-server 2.10/2.11 would remove the
      * marker and every later record of the key for `seq: 1`), so purgeDeletes() sends no request for it
-     * and goes on to the next marker rather than stopping there (#379).
+     * and goes on to the next marker rather than stopping there (#379). The second marker sits at
+     * sequence 2, the lowest sequence the skip must not reach: a skip widened past sequence 1 (`<= 2` in
+     * place of `=== 1`) would also skip this one and turn the test red (#385).
      */
     public function testPurgeDeletesSkipsAYoungMarkerAtSequenceOneAndPurgesTheNextOne(): void
     {
@@ -1946,14 +1948,14 @@ final class KeyValueBucketTest extends TestCase
             2,
             [
                 $this->replayRecordFrame('a', 'DEL', 1, self::timestampAged(0.0), 1),
-                $this->replayRecordFrame('b', 'DEL', 5, self::timestampAged(0.0), 0),
+                $this->replayRecordFrame('b', 'DEL', 2, self::timestampAged(0.0), 0),
             ],
             [self::purgeReply(4)],
         );
 
         self::assertSame(4, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
         self::assertSame(
-            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.b', 'seq' => 5]]],
+            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.b', 'seq' => 2]]],
             self::streamPurgeRequests($transport),
         );
     }

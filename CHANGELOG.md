@@ -18,6 +18,17 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Documentation
+
+- `[docs]` `KeyValueBucket::purgeDeletes()`'s docblock named only one of nats.go's two purge requests for a marker
+  (#379): it now also names the young-marker request (`keep: 1`, which keeps only the newest record of the key at
+  purge time), alongside the old-marker request (the filter alone).
+  `testPurgeDeletesSkipsAYoungMarkerAtSequenceOneAndPurgesTheNextOne`'s second marker now sits at stream sequence 2
+  instead of 5, the lowest sequence the sequence-1 skip must not reach: before, the test still passed with the skip
+  widened to `<= 2` (#385).
+
 ## [2.49.1] - 2026-12-15
 
 ### Fixed
