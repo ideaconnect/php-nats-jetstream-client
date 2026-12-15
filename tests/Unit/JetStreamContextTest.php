@@ -2505,6 +2505,46 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
+     * Verifies persist_mode (nats-server 2.12, #380): on a server that drops the field (2.10, 2.11),
+     * createStream() with `persist_mode: async` throws UnsupportedFeatureException with the exact
+     * message saying the stream exists without it, after exactly one API request.
+     */
+    public function testCreateStreamFailsWhenPersistModeIsDroppedOnAnOlderServer(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.11.17', [
+            '{"config":{"name":"PM","subjects":["pm.>"]},"state":{"messages":0}}',
+        ]);
+
+        try {
+            $js->createStream('PM', ['pm.>'], ['persist_mode' => 'async'])->await();
+            self::fail('Expected UnsupportedFeatureException');
+        } catch (UnsupportedFeatureException $e) {
+            self::assertSame('persist_mode', $e->feature);
+            self::assertSame('2.12', $e->requiredVersion);
+            self::assertSame('2.11.17', $e->serverVersion);
+            self::assertStringContainsString('ignored the field: stream "PM" exists without it', $e->getMessage());
+        }
+
+        self::assertCount(1, self::jsApiWrites($transport));
+    }
+
+    /**
+     * Verifies a createStream() that explicitly asks for `persist_mode: default` succeeds against a
+     * 2.15.3 reply that, like every 2.12+ server, never echoes the default: `'default'` is not a
+     * request for the feature, so the reply check lets it through (#380).
+     */
+    public function testCreateStreamWithDefaultPersistModeSucceedsWhenTheReplyOmitsIt(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.15.3', [
+            '{"config":{"name":"PM","subjects":["pm.>"]},"state":{"messages":0}}',
+        ]);
+
+        self::assertSame('PM', $js->createStream('PM', ['pm.>'], ['persist_mode' => 'default'])->await()->name);
+
+        self::assertCount(1, self::jsApiWrites($transport));
+    }
+
+    /**
      * Verifies the reply check covers addStream() and updateStream() (#266).
      */
     public function testAddAndUpdateStreamFailWhenReplyDropsGatedField(): void

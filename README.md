@@ -159,8 +159,9 @@ a server without a feature shows up depends on the feature:
   full of plain messages, a schedule that never fires). The stream calls (`createStream()`,
   `addStream()`, `updateStream()`, `createOrUpdateStream()`) and the consumer create calls therefore
   check the server's reply, for every such field set to anything but its default (`false`, `0`,
-  `'none'`, `[]` and a missing field ask for nothing; a negative `subject_delete_marker_ttl` is
-  invalid, not off, and does ask). When the reply does not confirm a requested field, the call throws
+  `'none'`, `[]`, `'default'` for `persist_mode` and a missing field ask for nothing; a negative
+  `subject_delete_marker_ttl` is invalid, not off, and does ask). When the reply does not confirm a
+  requested field, the call throws
   an `IDCT\NATS\Exception\UnsupportedFeatureException` (a subclass of `JetStreamException`) naming the
   field. The request was sent by then, and the message says only what the reply shows. A returned
   config without the field means the stream or consumer exists without it (`... stream "X" exists
@@ -170,7 +171,10 @@ a server without a feature shows up depends on the feature:
   ...`). Either way, inspect it (`getStream()`, `getConsumer()`) before you change or delete it, and do
   not delete it as a rollback. `pause_until` also fails on any release when the call updates an existing
   consumer that has no pause, because a create-or-update never changes a consumer's pause (see
-  [Consumer Pause/Resume](#consumer-pauseresume)).
+  [Consumer Pause/Resume](#consumer-pauseresume)). On 2.12+, `persist_mode: async` needs a file-storage
+  stream with one replica and without `allow_atomic`, and no update can change a stream's persist mode,
+  not even one that leaves the field out of an async stream's config; the server refuses those with
+  `err_code` 10052, raised as a plain `JetStreamException`.
 
   A strict server's own `unknown field "X"` rejection is mapped to the same exception (nothing was set
   up then). Each carries the feature name, the required version, and the version the connected server
@@ -239,6 +243,7 @@ a server without a feature shows up depends on the feature:
 | Consumer delivery state reset (ADR-60) | `resetConsumer()` | 2.14 | `$JS.API.CONSUMER.RESET` |
 | Durable stream sourcing/mirroring through a named consumer (ADR-60) | `AckPolicy::FlowControl`, `StreamSource::consumer()` | 2.14 | `ack_policy: flow_control`, `consumer` of a source or mirror; sent as is, see [Durable sourcing](#durable-sourcing-nats-214) |
 | Distributed counter CRDT | `incrementCounter()`, `counterValue()` | 2.12 | `allow_msg_counter`, `Nats-Incr` |
+| Asynchronous stream persistence | `createStream(..., ['persist_mode' => 'async'])` | 2.12 | `persist_mode` |
 | Publish de-duplication | `publish(..., msgId:)` | 2.2 | `Nats-Msg-Id` |
 
 ```php
