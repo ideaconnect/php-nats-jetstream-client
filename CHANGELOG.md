@@ -20,6 +20,24 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Added
+
+- `[feature]` `KeyValueBucket::create()` takes `limit_marker_ttl` (ADR-8's `LimitMarkerTTL`, nats.go's
+  `KeyValueConfig.LimitMarkerTTL`; #381), in nanoseconds like `ttl`: any value but `null` and `0` creates the bucket's
+  stream with `allow_msg_ttl: true` and `subject_delete_marker_ttl` set to that value, so that a key removed by the
+  bucket's `ttl` or by its own TTL leaves a marker that `watch()` delivers as a `PURGE` entry and `get()` returns as one
+  while the marker lives. The option itself is never sent: before, `mapKvOptions()` passed it through as an unknown
+  stream field, which nats-server 2.12+ refused (400, err_code 10025, `invalid JSON: json: unknown field
+  "limit_marker_ttl"`) and 2.10 and 2.11 ignored, creating a bucket without markers. It wins over raw `allow_msg_ttl`
+  and `subject_delete_marker_ttl` keys passed beside it. The client does not check the value: the server refuses a
+  negative one, one below a second and a bucket with `mirror` (err_code 10052) and creates nothing. A server before
+  2.11 drops both fields, and the existing reply check fails the call with an `UnsupportedFeatureException` for
+  `allow_msg_ttl`; the bucket exists then, without markers. There is no API-level check before the request; the
+  README names `accountInfo()->apiLevel` for a caller who wants nothing created on an older server.
+- `[feature]` `KeyValueBucket::getStatus()` also returns `history`, `ttl` and `limit_marker_ttl`, read from the stream's
+  config (`max_msgs_per_subject`, `max_age` and `subject_delete_marker_ttl`), each 0 when the config lacks it (#381;
+  nats.go's `KeyValueStatus`). The six keys it returned before are unchanged.
+
 ### Testing & CI
 
 - `[docs]` `KeyValueBucketTest` pins the replayed-record count N quoted in `keys()`'s, `purgeDeletes()`'s and
