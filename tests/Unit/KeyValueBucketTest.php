@@ -3494,6 +3494,254 @@ final class KeyValueBucketTest extends TestCase
         self::assertStringContainsString('"subject_delete_marker_ttl":3600000000000', $transport->writes[3]);
     }
 
+    /** A STREAM.CREATE reply whose config confirms limit markers of 5 s. */
+    private const MARKERS_CONFIRMED = '{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"allow_msg_ttl":true,"subject_delete_marker_ttl":5000000000}}';
+
+    /** A STREAM.CREATE reply whose config carries no marker field. */
+    private const NO_MARKER_FIELDS = '{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"]}}';
+
+    /**
+     * The configs of the STREAM.CREATE requests written, in write order, each decoded from its body (#381).
+     * Asserting on the decoded config, not on a substring of the bytes, pins every field it carries.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private static function streamCreateConfigs(FakeTransport $transport): array
+    {
+        $written = implode('', $transport->writes);
+        preg_match_all('/PUB \$JS\.API\.STREAM\.CREATE\.\S+ \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+
+        $configs = [];
+        foreach ($heads as $head) {
+            $payload = substr($written, $head[0][1] + strlen($head[0][0]), (int) $head[1][0]);
+            $config = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            self::assertIsArray($config);
+            /** @var array<string,mixed> $config */
+            $configs[] = $config;
+        }
+
+        return $configs;
+    }
+
+    /**
+     * Runs `create($options)` on bucket `cfg` against a server that answers its STREAM.CREATE with $reply, and
+     * returns the one STREAM.CREATE config written and what the call threw, if anything (#381).
+     *
+     * @param array<string,mixed> $options
+     * @return array{config: array<string,mixed>, error: ?\Throwable}
+     */
+    private function createBucketWith(array $options, string $reply): array
+    {
+        $transport = $this->kvTransport([self::apiReply($reply)]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $error = null;
+        try {
+            $client->jetStream()->keyValue('cfg')->create($options)->await();
+        } catch (\Throwable $e) {
+            $error = $e;
+        }
+
+        $configs = self::streamCreateConfigs($transport);
+        self::assertCount(1, $configs);
+
+        return ['config' => $configs[0], 'error' => $error];
+    }
+
+    /**
+     * create() with `limit_marker_ttl` (ADR-8 LimitMarkerTTL, #381) asks for limit markers with the two stream
+     * fields behind it, `allow_msg_ttl: true` and `subject_delete_marker_ttl` with the value as given, and never
+     * sends the option itself: no server knows it, and 2.12+ refuses it as an unknown field.
+     */
+    public function testCreateWithLimitMarkerTtlSendsAllowMsgTtlAndTheMarkerTtlInsteadOfTheOption(): void
+    {
+        $result = $this->createBucketWith(['limit_marker_ttl' => 5_000_000_000], self::MARKERS_CONFIRMED);
+
+        self::assertNull($result['error']);
+        self::assertSame(true, $result['config']['allow_msg_ttl'] ?? null);
+        self::assertSame(5_000_000_000, $result['config']['subject_delete_marker_ttl'] ?? null);
+        self::assertArrayNotHasKey('limit_marker_ttl', $result['config']);
+    }
+
+    /** Guard: create() without `limit_marker_ttl` sends none of the marker fields (#381). */
+    public function testCreateWithoutLimitMarkerTtlSendsNoMarkerFields(): void
+    {
+        $result = $this->createBucketWith([], self::NO_MARKER_FIELDS);
+
+        self::assertNull($result['error']);
+        self::assertArrayNotHasKey('allow_msg_ttl', $result['config']);
+        self::assertArrayNotHasKey('subject_delete_marker_ttl', $result['config']);
+        self::assertArrayNotHasKey('limit_marker_ttl', $result['config']);
+    }
+
+    /**
+     * A `limit_marker_ttl` that asks for nothing.
+     *
+     * @return iterable<string, array{int|null}>
+     */
+    public static function limitMarkerTtlsThatAskForNothing(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'null' => [null];
+    }
+
+    /**
+     * A `limit_marker_ttl` of 0 or null asks for no markers, and the key is still taken out of the request: a strict
+     * 2.12+ server refuses the unknown field whatever its value (#381).
+     */
+    #[DataProvider('limitMarkerTtlsThatAskForNothing')]
+    public function testCreateWithALimitMarkerTtlThatAsksForNothingSendsNoMarkerFields(?int $limitMarkerTtl): void
+    {
+        $result = $this->createBucketWith(['limit_marker_ttl' => $limitMarkerTtl], self::NO_MARKER_FIELDS);
+
+        self::assertNull($result['error']);
+        self::assertArrayNotHasKey('allow_msg_ttl', $result['config']);
+        self::assertArrayNotHasKey('subject_delete_marker_ttl', $result['config']);
+        self::assertArrayNotHasKey('limit_marker_ttl', $result['config']);
+    }
+
+    /**
+     * The client does not judge the value (#381, as nats.go acts on any value but 0): a negative `limit_marker_ttl`
+     * is sent as given with `allow_msg_ttl`, and the server's refusal (2.11+: 400, err_code 10052, "subject delete
+     * marker TTL must not be negative") comes out as the server's plain JetStreamException.
+     */
+    public function testCreateWithANegativeLimitMarkerTtlSendsItAndPassesTheServersRefusalOn(): void
+    {
+        $result = $this->createBucketWith(
+            ['limit_marker_ttl' => -1],
+            '{"error":{"code":400,"err_code":10052,"description":"subject delete marker TTL must not be negative"}}',
+        );
+
+        self::assertSame(true, $result['config']['allow_msg_ttl'] ?? null);
+        self::assertSame(-1, $result['config']['subject_delete_marker_ttl'] ?? null);
+        self::assertArrayNotHasKey('limit_marker_ttl', $result['config']);
+
+        $error = $result['error'];
+        self::assertInstanceOf(JetStreamException::class, $error);
+        self::assertSame(JetStreamException::class, $error::class);
+        self::assertSame(10052, $error->getErrCode());
+    }
+
+    /**
+     * Raw marker fields passed beside `limit_marker_ttl`, before or after it.
+     *
+     * @return iterable<string, array{array<string,mixed>}>
+     */
+    public static function rawMarkerFieldsBesideTheOption(): iterable
+    {
+        yield 'raw fields after the option' => [[
+            'limit_marker_ttl' => 5_000_000_000,
+            'allow_msg_ttl' => false,
+            'subject_delete_marker_ttl' => 9_000_000_000,
+        ]];
+        yield 'raw fields before the option' => [[
+            'allow_msg_ttl' => false,
+            'subject_delete_marker_ttl' => 9_000_000_000,
+            'limit_marker_ttl' => 5_000_000_000,
+        ]];
+    }
+
+    /**
+     * `limit_marker_ttl` wins over raw `allow_msg_ttl` and `subject_delete_marker_ttl` keys passed beside it, in
+     * either order: the request carries `true` and the option's value (#381).
+     *
+     * @param array<string,mixed> $options
+     */
+    #[DataProvider('rawMarkerFieldsBesideTheOption')]
+    public function testLimitMarkerTtlWinsOverRawMarkerFieldsInEitherOrder(array $options): void
+    {
+        $result = $this->createBucketWith($options, self::MARKERS_CONFIRMED);
+
+        self::assertNull($result['error']);
+        self::assertSame(true, $result['config']['allow_msg_ttl'] ?? null);
+        self::assertSame(5_000_000_000, $result['config']['subject_delete_marker_ttl'] ?? null);
+    }
+
+    /**
+     * Replies that do not confirm the markers `limit_marker_ttl` asked for, with the field the reply check names.
+     *
+     * @return iterable<string, array{string, string}>
+     */
+    public static function repliesThatDropAMarkerField(): iterable
+    {
+        // What a 2.10 server returns: it does not know either field and creates the bucket without them.
+        yield 'both fields dropped' => [self::NO_MARKER_FIELDS, 'allow_msg_ttl'];
+        yield 'only the marker TTL dropped' => [
+            '{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"allow_msg_ttl":true}}',
+            'subject_delete_marker_ttl',
+        ];
+    }
+
+    /**
+     * A server that drops a marker field (2.10 drops both) creates the bucket without markers: create() with
+     * `limit_marker_ttl` then fails with an UnsupportedFeatureException for the first field the reply lacks, the
+     * existing reply check of every stream create (#266, #381), instead of returning a bucket that leaves no markers.
+     */
+    #[DataProvider('repliesThatDropAMarkerField')]
+    public function testCreateWithLimitMarkerTtlFailsWhenTheReplyDropsAMarkerField(string $reply, string $feature): void
+    {
+        $result = $this->createBucketWith(['limit_marker_ttl' => 5_000_000_000], $reply);
+
+        $error = $result['error'];
+        self::assertInstanceOf(UnsupportedFeatureException::class, $error);
+        self::assertSame($feature, $error->feature);
+    }
+
+    /**
+     * The status of the bucket behind $streamInfo, a STREAM.INFO reply (#381).
+     *
+     * @return array<string,mixed>
+     */
+    private function statusOf(string $streamInfo): array
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $this->kvTransport([self::apiReply($streamInfo)])));
+        $client->connect()->await();
+
+        return $client->jetStream()->keyValue('cfg')->getStatus()->await();
+    }
+
+    /**
+     * getStatus() reports the bucket's `history`, `ttl` and `limit_marker_ttl` from the stream's config
+     * (`max_msgs_per_subject`, `max_age`, `subject_delete_marker_ttl`), as nats.go's KeyValueStatus does (#381).
+     */
+    public function testGetStatusReportsHistoryTtlAndLimitMarkerTtlFromTheConfig(): void
+    {
+        $status = $this->statusOf('{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"max_msgs_per_subject":5,'
+            . '"max_age":2000000000,"allow_msg_ttl":true,"subject_delete_marker_ttl":5000000000},'
+            . '"state":{"messages":7,"bytes":128}}');
+
+        self::assertSame(5, $status['history']);
+        self::assertSame(2_000_000_000, $status['ttl']);
+        self::assertSame(5_000_000_000, $status['limit_marker_ttl']);
+        self::assertSame(7, $status['messages']);
+    }
+
+    /** getStatus() reports 0, not null, for each of the three config fields the stream's config lacks (#381). */
+    public function testGetStatusReportsZeroForTheConfigFieldsItLacks(): void
+    {
+        $status = $this->statusOf('{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"]},"state":{"messages":0}}');
+
+        self::assertSame(0, $status['history']);
+        self::assertSame(0, $status['ttl']);
+        self::assertSame(0, $status['limit_marker_ttl']);
+    }
+
+    /**
+     * getStatus() returns `history`, `ttl` and `limit_marker_ttl` as ints whatever form the reply's JSON numbers
+     * take: a config that carries them as `5.0`, `2.0e9` and `5.0e9` (which json_decode() turns into floats) still
+     * gives 5, 2000000000 and 5000000000 (#381).
+     */
+    public function testGetStatusReturnsTheConfigFieldsAsInts(): void
+    {
+        $status = $this->statusOf('{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"max_msgs_per_subject":5.0,'
+            . '"max_age":2.0e9,"allow_msg_ttl":true,"subject_delete_marker_ttl":5.0e9},"state":{"messages":0}}');
+
+        self::assertSame(5, $status['history']);
+        self::assertSame(2_000_000_000, $status['ttl']);
+        self::assertSame(5_000_000_000, $status['limit_marker_ttl']);
+    }
+
     // ─── Key Validation ─────────────────────────────────────────────
 
     public function testPutAcceptsAdr8KeyCharset(): void

@@ -227,7 +227,7 @@ a server without a feature shows up depends on the feature:
 | Multi-subject consumer filters | `createConsumer(..., ['filter_subjects' => [...]])` | 2.10 | `filter_subjects` |
 | KV keys and watch on several key patterns | `KeyValueBucket::keys(filter: [...])`, `listKeys(filter: [...])`, `watch($handler, [...])` | 2.10 | `filter_subjects` (one pattern is a `filter_subject`, 2.9) |
 | Per-message / KV TTL | `publish(..., ttl:)`, `KeyValueBucket::put(..., ttl:)`, `delete/purge(..., tombstoneTtl:)` | 2.11 | `allow_msg_ttl`, `Nats-TTL` |
-| Subject delete markers | KV/Object Store `watch()`/`get()` (handled automatically) | 2.11 | `subject_delete_marker_ttl`, `Nats-Marker-Reason` |
+| Subject delete markers | KV/Object Store `watch()`/`get()` (handled automatically), `KeyValueBucket::create(['limit_marker_ttl' => ...])` | 2.11 | `subject_delete_marker_ttl`, `Nats-Marker-Reason` |
 | Pull priority groups | `fetchBatch(..., $pull)`, `PullConsumerIterator::setGroup/setPriority/...`, `unpinConsumer()` | 2.11 (`prioritized` 2.12) | `priority_groups`/`priority_policy`, `Nats-Pin-Id` |
 | Batched / multi Direct Get | `directGetBatch()`, `directGetLastForSubjects()` | 2.11 | `allow_direct` |
 | Consumer pause | `pauseConsumer()`, `resumeConsumer()`, `createConsumer(..., ['pause_until' => ...])` | 2.11 | `pause_until`, `$JS.API.CONSUMER.PAUSE` |
@@ -1163,6 +1163,36 @@ _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testCrea
 `keys()`, `listKeys()`, `purgeDeletes()` and `history()` delete their ephemeral replay consumer when they finish, on every way out (an empty-bucket return, a normal return, or a thrown error) - a bare publish with no reply subject, sent without waiting for an answer, so it costs no extra round trip. When that delete is lost (a closed connection, a failed write), the server removes the consumer on its own after 5 minutes of inactivity.
 
 _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testReplayDeletesItsConsumerExactlyOnceAfterUnsubscribing`, `testReplayDeletesItsConsumerWhenThereIsNoPending`, `testReplayDeletesItsConsumerAfterAStalledReplayThrows`, `testReplayDeletesThroughTheDomainPrefix`, `testReplayReturnsItsResultWhenTheDeleteWriteFails`, `testReplayWithoutAConsumerNameWritesNoDelete`, `testPurgeDeletesOnAnEmptyBucketSendsNoPurgeAndReturnsZero`, `testPurgeDeletesEndsItsReplayBeforeTheFirstPurge`, `testPurgeDeletesFailsOnAStalledReplayAndDeletesItsConsumer`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueKeysAndHistoryDeleteTheirReplayConsumer`, `testJetStreamKeyValuePurgeDeletesRemovesMarkersAndKeepsYoungOnes`)._
+
+#### Key expiry and limit markers
+
+A key that the bucket's `ttl` (its stream's `max_age`) or its own TTL removes vanishes without a trace by default: a watcher sees nothing, and `get()` returns `null`. A bucket created with `limit_marker_ttl` (ADR-8's `LimitMarkerTTL`, nats.go's `KeyValueConfig.LimitMarkerTTL`) gets a marker in the key's place instead, which `watch()` delivers as a `PURGE` entry. The value is how long the marker itself stays, in nanoseconds, the unit of `ttl`:
+
+```php
+$kv->create([
+	'ttl' => 3_000_000_000,              // keys expire 3 s after their last write
+	'limit_marker_ttl' => 5_000_000_000, // the marker of an expired key stays for 5 s
+])->await();
+
+$sid = $kv->watch(static function (KeyValueEntry $entry): void {
+	echo $entry->operation . ' ' . $entry->key . PHP_EOL;
+}, '>')->await();
+
+$kv->put('session', 'abc')->await();  // PUT session, then PURGE session about 3 s later
+$kv->put('token', 'xyz', 1)->await(); // PUT token, then PURGE token about 1 s later
+```
+
+`limit_marker_ttl` is not a stream field: `create()` sends `allow_msg_ttl: true` and `subject_delete_marker_ttl` with the value instead, never the option itself (no server knows it, and 2.12+ refuses it as an unknown field). Since it sets `allow_msg_ttl`, it also turns on per-key TTLs (`put(..., ttl:)`, `createKey(..., ttl:)`, the `tombstoneTtl` of `delete()` and `purge()`). It wins over raw `allow_msg_ttl` and `subject_delete_marker_ttl` keys passed beside it. `0` or `null` asks for no markers and sends neither field.
+
+`get()` of an expired key returns the marker, a `PURGE` entry with a `null` value, until the marker's own TTL has passed, and `null` after that.
+
+The client does not check the value: the server judges it. nats-server 2.11 and later refuse each of these with a `JetStreamException` with code 400 and err_code 10052, and create nothing: a negative value ("subject delete marker TTL must not be negative"), one below a second ("subject delete marker TTL must be at least 1 second"), and a bucket with `mirror` ("subject delete markers forbidden on mirrors").
+
+Markers need nats-server 2.11 or later. A 2.10 server does not know either field: it creates the bucket without them, and `create()` then fails with an `UnsupportedFeatureException` for `allow_msg_ttl`. The bucket exists by then, without markers. To create nothing on such a server, check the API level first: `$js->accountInfo()->await()->apiLevel` of 1 or more means the servers support markers (`null` on 2.10).
+
+`getStatus()` returns nine keys: `bucket`, `stream`, and from the stream's state `messages`, `last_sequence`, `bytes` and `subjects`; from its config `history` (`max_msgs_per_subject`), `ttl` (`max_age`, in nanoseconds) and `limit_marker_ttl` (`subject_delete_marker_ttl`, in nanoseconds). Each of the last three is 0 when the config lacks it.
+
+_Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testCreateWithLimitMarkerTtlSendsAllowMsgTtlAndTheMarkerTtlInsteadOfTheOption`, `testCreateWithoutLimitMarkerTtlSendsNoMarkerFields`, `testCreateWithALimitMarkerTtlThatAsksForNothingSendsNoMarkerFields`, `testCreateWithANegativeLimitMarkerTtlSendsItAndPassesTheServersRefusalOn`, `testLimitMarkerTtlWinsOverRawMarkerFieldsInEitherOrder`, `testCreateWithLimitMarkerTtlFailsWhenTheReplyDropsAMarkerField`, `testGetStatusReportsHistoryTtlAndLimitMarkerTtlFromTheConfig`, `testGetStatusReportsZeroForTheConfigFieldsItLacks`, `testGetStatusReturnsTheConfigFieldsAsInts`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueLimitMarkersReportExpiredKeysAsPurges`)._
 
 #### Listing and watching some of the keys
 
