@@ -880,11 +880,14 @@ final class KeyValueBucket
      * `Nats-Marker-Reason` marker:
      *   - a marker older than `$olderThanSeconds`: `{"filter": <key subject>, "seq": <marker's sequence + 1>}`,
      *     which removes the marker and every earlier record of the key;
-     *   - a younger one: `{"filter": <key subject>, "keep": 1}`, which removes the revisions under the
-     *     marker and keeps the marker itself, so that a watcher still sees a delete that just happened.
+     *   - a younger one: `{"filter": <key subject>, "seq": <marker's sequence>}`, which removes the
+     *     revisions under the marker and keeps the marker itself, so that a watcher still sees a delete
+     *     that just happened; a young marker at stream sequence 1 has nothing under it, so no request is
+     *     sent for it at all (nats-server 2.10 and 2.11 would otherwise remove the marker and every later
+     *     record of the key for `seq: 1`).
      * Records written after the replay read the bucket are never removed: a new value put on a key
-     * between the replay and its purge survives (nats.go purges an old marker with the filter alone,
-     * which removes such a value too).
+     * between the replay and its purge survives (nats.go purges a marker with the filter alone, which
+     * removes such a value too, #379).
      *
      * A marker's age is the client's wall clock minus the server's store timestamp, as nats.go measures
      * it, so clock skew between the two shifts it.
@@ -942,12 +945,17 @@ final class KeyValueBucket
             $now = (float) (new \DateTimeImmutable())->format('U.u');
             $purged = 0;
             foreach ($markers as $marker) {
-                // Never `seq` and `keep` in one request (the server refuses it), never `seq` at the marker's own
-                // sequence (2.10 and 2.11 remove every record of the subject for `seq: 1`), never the filter
-                // alone (it removes what was written after the replay).
+                // Never `keep` (it counts from the newest record at purge time, not from the marker the
+                // replay saw, so it also removes a value written between the replay and the purge, #379);
+                // never the filter alone (it removes what was written after the replay too). The 2.10/2.11
+                // trap is only `seq: 1` (it removes every record of the subject): a young marker there has
+                // nothing under it anyway, so it skips its purge instead of sending one.
                 $request = ['filter' => $this->subjectForKey($marker['key'])];
                 if ($olderThanSeconds > 0 && $now - $marker['timestampNanos'] / 1e9 < $olderThanSeconds) {
-                    $request['keep'] = 1;
+                    if ($marker['sequence'] === 1) {
+                        continue;
+                    }
+                    $request['seq'] = $marker['sequence'];
                 } else {
                     $request['seq'] = $marker['sequence'] + 1;
                 }

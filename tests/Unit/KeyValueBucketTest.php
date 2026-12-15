@@ -1917,21 +1917,62 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
-     * A marker younger than the threshold keeps itself: the purge carries `keep: 1` and no `seq`, also
-     * when the marker is the stream's first record. `seq: 1` would remove every record of the key on
-     * nats-server 2.10 and 2.11, newer ones included (#368).
+     * A marker younger than the threshold keeps itself: the purge carries `seq: <marker's own sequence>`,
+     * which removes the revisions under the marker and leaves the marker in place (#368/#379).
      */
     public function testPurgeDeletesKeepsAYoungMarkerItself(): void
     {
         [$client, $transport] = $this->connectForPurgeDeletes(
             1,
-            [$this->replayRecordFrame('k', 'DEL', 1, self::timestampAged(0.0), 0)],
+            [$this->replayRecordFrame('k', 'DEL', 7, self::timestampAged(0.0), 0)],
+            [self::purgeReply(3)],
+        );
+
+        self::assertSame(3, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
+        self::assertSame(
+            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.k', 'seq' => 7]]],
+            self::streamPurgeRequests($transport),
+        );
+    }
+
+    /**
+     * A young marker at stream sequence 1 has nothing under it (nats-server 2.10/2.11 would remove the
+     * marker and every later record of the key for `seq: 1`), so purgeDeletes() sends no request for it
+     * and goes on to the next marker rather than stopping there (#379).
+     */
+    public function testPurgeDeletesSkipsAYoungMarkerAtSequenceOneAndPurgesTheNextOne(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            2,
+            [
+                $this->replayRecordFrame('a', 'DEL', 1, self::timestampAged(0.0), 1),
+                $this->replayRecordFrame('b', 'DEL', 5, self::timestampAged(0.0), 0),
+            ],
+            [self::purgeReply(4)],
+        );
+
+        self::assertSame(4, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
+        self::assertSame(
+            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.b', 'seq' => 5]]],
+            self::streamPurgeRequests($transport),
+        );
+    }
+
+    /**
+     * An old marker at stream sequence 1 still gets purged up to its own sequence + 1: the sequence-1
+     * skip applies only to a young marker, never to an old one (#379).
+     */
+    public function testPurgeDeletesPurgesAnOldMarkerAtSequenceOne(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            1,
+            [$this->replayRecordFrame('k', 'DEL', 1, 0, 0)],
             [self::purgeReply(0)],
         );
 
         self::assertSame(0, $client->jetStream()->keyValue('cfg')->purgeDeletes()->await());
         self::assertSame(
-            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.k', 'keep' => 1]]],
+            [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => ['filter' => '$KV.cfg.k', 'seq' => 2]]],
             self::streamPurgeRequests($transport),
         );
     }
@@ -1964,28 +2005,28 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
-     * The threshold rows of purgeDeletes() (#368): the threshold, the marker's age in seconds by this
-     * machine's clock (negative: stamped ahead of it), and the purge it gets. A positive threshold keeps a
-     * marker younger than itself; 0 or a negative one removes every marker, also one stamped ahead of the
-     * client's clock; null is 1800 s.
+     * The threshold rows of purgeDeletes() (#368/#379): the threshold, the marker's age in seconds by
+     * this machine's clock (negative: stamped ahead of it), and whether the marker counts as young or
+     * old. A positive threshold keeps a marker younger than itself; 0 or a negative one treats every
+     * marker as old, also one stamped ahead of the client's clock; null is 1800 s.
      *
      * @return iterable<string, array{int|null, float, string}>
      */
     public static function purgeDeletesThresholds(): iterable
     {
-        yield 'threshold 60, a marker 120 s old' => [60, 120.0, 'seq'];
-        yield 'threshold 60, a marker 30 s old' => [60, 30.0, 'keep'];
-        yield 'threshold 60, a marker 60.5 s old' => [60, 60.5, 'seq'];
-        yield 'threshold 60, a marker 59.5 s old' => [60, 59.5, 'keep'];
-        yield 'threshold 1, a marker written just now' => [1, 0.0, 'keep'];
-        yield 'threshold 0, a marker written just now' => [0, 0.0, 'seq'];
-        yield 'threshold 0, a marker stamped 60 s ahead' => [0, -60.0, 'seq'];
-        yield 'threshold -1, a marker written just now' => [-1, 0.0, 'seq'];
-        yield 'threshold -1, a marker stamped 60 s ahead' => [-1, -60.0, 'seq'];
-        yield 'default threshold, a marker 10 minutes old' => [null, 600.0, 'keep'];
-        yield 'default threshold, a marker 2 hours old' => [null, 7200.0, 'seq'];
-        yield 'default threshold, a marker 1799.5 s old' => [null, 1799.5, 'keep'];
-        yield 'default threshold, a marker 1800.5 s old' => [null, 1800.5, 'seq'];
+        yield 'threshold 60, a marker 120 s old' => [60, 120.0, 'old'];
+        yield 'threshold 60, a marker 30 s old' => [60, 30.0, 'young'];
+        yield 'threshold 60, a marker 60.5 s old' => [60, 60.5, 'old'];
+        yield 'threshold 60, a marker 59.5 s old' => [60, 59.5, 'young'];
+        yield 'threshold 1, a marker written just now' => [1, 0.0, 'young'];
+        yield 'threshold 0, a marker written just now' => [0, 0.0, 'old'];
+        yield 'threshold 0, a marker stamped 60 s ahead' => [0, -60.0, 'old'];
+        yield 'threshold -1, a marker written just now' => [-1, 0.0, 'old'];
+        yield 'threshold -1, a marker stamped 60 s ahead' => [-1, -60.0, 'old'];
+        yield 'default threshold, a marker 10 minutes old' => [null, 600.0, 'young'];
+        yield 'default threshold, a marker 2 hours old' => [null, 7200.0, 'old'];
+        yield 'default threshold, a marker 1799.5 s old' => [null, 1799.5, 'young'];
+        yield 'default threshold, a marker 1800.5 s old' => [null, 1800.5, 'old'];
     }
 
     #[DataProvider('purgeDeletesThresholds')]
@@ -1999,7 +2040,7 @@ final class KeyValueBucketTest extends TestCase
 
         $client->jetStream()->keyValue('cfg')->purgeDeletes($olderThanSeconds)->await();
 
-        $body = $expected === 'seq' ? ['filter' => '$KV.cfg.k', 'seq' => 8] : ['filter' => '$KV.cfg.k', 'keep' => 1];
+        $body = $expected === 'young' ? ['filter' => '$KV.cfg.k', 'seq' => 7] : ['filter' => '$KV.cfg.k', 'seq' => 8];
         self::assertSame(
             [['subject' => '$JS.API.STREAM.PURGE.KV_cfg', 'body' => $body]],
             self::streamPurgeRequests($transport),
