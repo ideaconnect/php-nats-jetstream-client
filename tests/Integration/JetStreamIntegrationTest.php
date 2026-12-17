@@ -196,6 +196,43 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * Verifies the read-modify-write flow the README documents (`README.md:624`): a config read with
+     * getStream() is sent back as it is, with one field changed, through updateStream(). The server
+     * always returns `consumer_limits` as `{}`, which json_decode() turns into a PHP `[]`; sending that
+     * back unchanged used to fail with err_code 10025 (#387). Needs no version gate: it passed on
+     * nats-server 2.10 through 2.15 with the fix and failed on all of them without it, so it runs in both
+     * `composer test:e2e` integration stages.
+     */
+    public function testJetStreamUpdateStreamWithAReadBackConfiguration(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $stream = 'IT_' . strtoupper(bin2hex(random_bytes(3)));
+        $subject = 'it.' . strtolower($stream);
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $js->createStream($stream, [$subject])->await();
+
+        $fetched = $js->getStream($stream)->await();
+        /** @var array<string,mixed> $config */
+        $config = is_array($fetched->raw['config'] ?? null) ? $fetched->raw['config'] : [];
+        self::assertSame([], $config['consumer_limits'] ?? null);
+
+        $config['max_msgs'] = 100;
+        $updated = $js->updateStream($stream, $config)->await();
+        $refetched = $js->getStream($stream)->await();
+
+        self::assertSame(100, (int) ($updated->raw['config']['max_msgs'] ?? -1));
+        self::assertSame(100, (int) ($refetched->raw['config']['max_msgs'] ?? -1));
+
+        $js->deleteStream($stream)->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies a subject-filtered purge removes only the matching subject's messages and leaves the
      * other subject's messages intact (a real filtered purge, not a whole-stream purge).
      */

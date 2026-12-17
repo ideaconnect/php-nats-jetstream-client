@@ -5775,6 +5775,34 @@ final class JetStreamContext
     }
 
     /**
+     * Returns $config with a `consumer_limits` that is exactly an empty PHP array (`=== []`) cast to a JSON
+     * object, so it serializes as `{}` instead of `[]`. The server always returns `consumer_limits` on a
+     * stream's config as `{}` (nats-server 2.10 through 2.15), which `json_decode()` turns into a PHP `[]`,
+     * so a config read with {@see JetStreamContext::getStream()} and sent back as it is through
+     * `createStream()`, `updateStream()` or `createOrUpdateStream()` fails with err_code 10025, "cannot
+     * unmarshal array into Go struct field ... consumer_limits of type server.StreamConsumerLimits" (#387).
+     *
+     * Unlike {@see withJsonObjectMetadata()}, a non-empty list (a caller's mistaken `[10]`) is left as a
+     * list rather than cast: measured raw, a cast `{"0":10}` is silently dropped by 2.10/2.11 (the field
+     * comes back `{}` again) and refused with `unknown field "0"` by 2.12+, while the unchanged list is
+     * refused loudly by every release, as it is today. Anything else - a non-empty array, a `stdClass`,
+     * `null`, or a missing key - is left unchanged. Consumer configs have no `consumer_limits` field, so
+     * {@see requestConsumerChange()} does not need this. Only the config sent to {@see requestJson()} is
+     * affected; {@see FeatureSupport::assertHonored()} keeps getting the caller's $config, unmodified.
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    private static function withJsonObjectConsumerLimits(array $config): array
+    {
+        if (($config['consumer_limits'] ?? null) === []) {
+            $config['consumer_limits'] = (object) [];
+        }
+
+        return $config;
+    }
+
+    /**
      * Sends a stream create or update request and returns the server's answer. A server older than a
      * version-gated field of $config does not reject the field by default, it drops it (#266), so the call
      * fails when the server's reply does not confirm such a field: the returned config lacks it, or the
@@ -5785,11 +5813,16 @@ final class JetStreamContext
      * neither the meta leader nor a server that will hold the stream, so its INFO version says nothing about
      * whether the field is honored. The request is always sent, and the reply is judged.
      *
+     * Casts a list `metadata` ({@see withJsonObjectMetadata()}) and an empty-array `consumer_limits`
+     * ({@see withJsonObjectConsumerLimits()}) on the way out; neither touches the $config this method's
+     * caller keeps using for {@see FeatureSupport::assertHonored()}.
+     *
      * @param array<string,mixed> $config The full request body.
      */
     private function requestStreamChange(string $subject, string $name, array $config): StreamInfo
     {
-        $response = $this->requestJson($subject, self::withJsonObjectMetadata($config));
+        $request = self::withJsonObjectConsumerLimits(self::withJsonObjectMetadata($config));
+        $response = $this->requestJson($subject, $request);
 
         FeatureSupport::assertHonored(
             $config,
