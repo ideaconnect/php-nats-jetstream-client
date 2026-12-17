@@ -18,6 +18,22 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Added
+
+- `[feature]` `ObjectStoreBucket::updateBucket()` and `ObjectStoreBucket::createOrUpdateBucket()` change an existing
+  bucket's config (nats.go's `UpdateObjectStore` and `CreateOrUpdateObjectStore`, #390): changing the TTL, `max_bytes`,
+  the description, replicas or compression of a bucket in use used to need a stream config assembled by hand for
+  `JetStreamContext::updateStream()`. Both take the options of `create()` (an `ObjectStoreConfig` or a raw
+  stream-config array), and one private method builds the stream config for all three, so they never send different
+  configs for the same options. `updateBucket()` sends it as `STREAM.UPDATE`, with the bucket's chunk and meta
+  subjects (a missing bucket is the server's err_code 10059, and nothing is created); `createOrUpdateBucket()` sends
+  `STREAM.CREATE` and, on err_code 10058, the same config as `STREAM.UPDATE`. The options are the bucket's whole config,
+  as in nats.go: an option left out goes back to `create()`'s default. A sealed bucket refuses every update (err_code
+  10052), and on nats-server 2.14 and later an update without `allowBatched: true` turns fast ingest off; the README
+  says so. `create()`'s docblock no longer says that it updates a bucket: it only creates one.
+
 ## [2.50.1] - 2026-12-17
 
 ### Fixed

@@ -239,7 +239,7 @@ a server without a feature shows up depends on the feature:
 | Scheduled publishing, recurring (`@every`/cron/aliases), `timeZone`, `source`, `rollup` | `publishScheduled()`, `Schedule::every/cron/predefined` | 2.14 | `allow_msg_schedules`, `Nats-Schedule-Time-Zone`, `Nats-Schedule-Source`, `Nats-Schedule-Rollup` |
 | Atomic batch publish | `batch()` -> `BatchPublisher` | 2.12 | `allow_atomic`, `Nats-Batch-*` |
 | Fast-ingest batch publish | `fastPublisher()` -> `FastPublisher` | 2.14 | `allow_batched`, reply subject `<inbox>.<flow>.<gap>.<seq>.<op>.$FI` |
-| Object Store fast-ingest uploads | `putFast()`, `putStreamFast()`, `enableFastIngest()`, `ObjectStoreConfig::$allowBatched` | 2.14 | `allow_batched` on the bucket's stream; see [Object Store Fast-ingest Uploads](#object-store-fast-ingest-uploads) |
+| Object Store fast-ingest uploads | `putFast()`, `putStreamFast()`, `enableFastIngest()`, `ObjectStoreConfig::$allowBatched`, `updateBucket(new ObjectStoreConfig(allowBatched: true))` | 2.14 | `allow_batched` on the bucket's stream; see [Object Store Fast-ingest Uploads](#object-store-fast-ingest-uploads) |
 | Consumer delivery state reset (ADR-60) | `resetConsumer()` | 2.14 | `$JS.API.CONSUMER.RESET` |
 | Durable stream sourcing/mirroring through a named consumer (ADR-60) | `AckPolicy::FlowControl`, `StreamSource::consumer()` | 2.14 | `ack_policy: flow_control`, `consumer` of a source or mirror; sent as is, see [Durable sourcing](#durable-sourcing-nats-214) |
 | Distributed counter CRDT | `incrementCounter()`, `counterValue()` | 2.12 | `allow_msg_counter`, `Nats-Incr` |
@@ -1410,6 +1410,33 @@ $store->seal()->await();
 $client->disconnect()->await();
 ```
 
+#### Changing an Object Store bucket's config
+
+`create()` never changes a bucket that exists: one that exists with another config is refused with err_code 10058 ("stream name already in use with a different configuration"). `updateBucket()` changes it (nats.go's `UpdateObjectStore`), and `createOrUpdateBucket()` creates the bucket, or changes it when it exists (nats.go's `CreateOrUpdateObjectStore`). Both take the options of `create()`, an `ObjectStoreConfig` or a raw stream-config array, and build the same stream config from them. `updateBucket()` sends it as `STREAM.UPDATE`; `createOrUpdateBucket()` sends it as `STREAM.CREATE`, and again as `STREAM.UPDATE` when the server answers 10058. (`updateMeta()` changes one object's name or metadata, not the bucket.)
+
+```php
+use IDCT\NATS\JetStream\ObjectStore\ObjectStoreConfig;
+
+$store->create(new ObjectStoreConfig(ttlSeconds: 60))->await();
+
+// Later: keep objects for an hour, cap the bucket at 1 MiB and compress it.
+$store->updateBucket(new ObjectStoreConfig(
+	ttlSeconds: 3600,
+	maxBytes: 1_048_576,
+	compression: 's2',
+	description: 'brand assets',
+))->await();
+
+// Where the bucket may not exist yet:
+$store->createOrUpdateBucket(new ObjectStoreConfig(ttlSeconds: 3600, maxBytes: 1_048_576, compression: 's2'))->await();
+```
+
+The options are the bucket's whole config, not a patch, as in nats.go: an option left out goes back to `create()`'s default (no TTL, no size limit, no compression, the description "Object Store bucket <name>"), and a raw option given to `create()` but not to the update, such as `metadata`, is removed. Pass every option the bucket should keep. `updateBucket()` of a bucket that does not exist fails with err_code 10059 ("stream not found") and creates nothing. The server judges what may change. It refuses the rest with a `JetStreamException` that carries its err_code, and the bucket stays as it was: for example another `storage` with 10052. A sealed bucket refuses every update with 10052 and stays sealed, with or without `sealed: true` in the options.
+
+Fast ingest: on nats-server 2.14 and later, an update without `allowBatched: true` (or the option `allow_batched`) of a bucket that has the flag turns it off, and `putFast()` and `putStreamFast()` are then refused with err_code 10205. Pass the flag in every update of a bucket that uploads with them ([Object Store Fast-ingest Uploads](#object-store-fast-ingest-uploads)).
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testUpdateBucketSendsTheConfigCreateSendsAsOneStreamUpdate`, `testUpdateBucketSendsTheWholeConfigNotAPatch`, `testCreateOrUpdateBucketSendsTheSameConfigAsStreamUpdateWhenTheBucketExists`, `testCreateOrUpdateBucketOfANewBucketSendsOnlyTheCreate`, `testUpdateBucketOfAMissingBucketPassesTheServers10059OnAndSendsNothingElse`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreUpdateBucketChangesTheConfigAndTheBucketStaysWritable`, `testJetStreamObjectStoreUpdateBucketWithAnotherStorageIsRefused`, `testJetStreamObjectStoreUpdateBucketOfASealedBucketIsRefused`), [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (`testUpdateBucketWithoutAllowBatchedTurnsFastIngestOffAndWithItBackOn`)._
+
 #### Watching an Object Store bucket
 
 > 📄 **Runnable example:** [`examples/object-store-watch.php`](examples/object-store-watch.php)
@@ -1552,7 +1579,7 @@ _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`te
 
 ### Object Store Fast-ingest Uploads
 
-_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (against a scripted server: `testAFastUploadAddsEveryChunkButTheLastAndCommitsTheLastInGapModeFail`, `testAStreamedFastUploadHoldsTheLastChunkBackForTheCommit`, `testAFastUploadWhoseCommitGetsNoAnswerSettlesThenPurgesOnce`, `testAProducerThatThrowsMidBatchEndsTheBatchAndPurgesItsChunks`, `testAFastUploadToABucketWithoutAllowBatchedNamesTheBucketAndTheWaysToAllowIt`, `testAFastUploadToAServerBefore214PurgesTheChunkItStoredAsAPlainPublish`, `testAFastUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testEnableFastIngest`, and more), [ObjectStoreConfigTest](tests/Unit/ObjectStoreConfigTest.php) (`testAllowBatchedIsSentOnlyWhenTrue`); live: [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (against nats-server 2.14 in the second `composer test:e2e` stage: `testAFastUploadIsReadBack`, `testAFastOverwriteLeavesOnlyTheNewChunks`, `testAStreamedFastUploadWhoseProducerThrowsLeavesNothing`, `testAFastUploadToABucketWithoutTheFlagIsRefusedAndStoresNothing`, `testEnableFastIngestOnAnExistingBucketAllowsAFastUpload`; against the 2.12 fixture in the first: `testAFastUploadOnAServerBefore214LeavesNoChunkAndEnableFastIngestIsRefused`)._
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (against a scripted server: `testAFastUploadAddsEveryChunkButTheLastAndCommitsTheLastInGapModeFail`, `testAStreamedFastUploadHoldsTheLastChunkBackForTheCommit`, `testAFastUploadWhoseCommitGetsNoAnswerSettlesThenPurgesOnce`, `testAProducerThatThrowsMidBatchEndsTheBatchAndPurgesItsChunks`, `testAFastUploadToABucketWithoutAllowBatchedNamesTheBucketAndTheWaysToAllowIt`, `testAFastUploadToAServerBefore214PurgesTheChunkItStoredAsAPlainPublish`, `testAFastUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testEnableFastIngest`, and more), [ObjectStoreConfigTest](tests/Unit/ObjectStoreConfigTest.php) (`testAllowBatchedIsSentOnlyWhenTrue`); live: [FastIngestIntegrationTest](tests/Integration/FastIngestIntegrationTest.php) (against nats-server 2.14 in the second `composer test:e2e` stage: `testAFastUploadIsReadBack`, `testAFastOverwriteLeavesOnlyTheNewChunks`, `testAStreamedFastUploadWhoseProducerThrowsLeavesNothing`, `testAFastUploadToABucketWithoutTheFlagIsRefusedAndStoresNothing`, `testEnableFastIngestOnAnExistingBucketAllowsAFastUpload`, `testUpdateBucketWithoutAllowBatchedTurnsFastIngestOffAndWithItBackOn`; against the 2.12 fixture in the first: `testAFastUploadOnAServerBefore214LeavesNoChunkAndEnableFastIngestIsRefused`)._
 
 `putFast()` and `putStreamFast()` store an object as `put()` and `putStream()` do, but upload its chunks as one
 [fast-ingest batch](#fast-ingest-batch-publish) (ADR-50, NATS server 2.14+): every chunk but the last is added to the
@@ -1601,7 +1628,10 @@ network, TLS, a replicated stream, objects over 64 MiB, many uploads at once.
   its value;
 - an existing bucket: `enableFastIngest()`, a read-modify-write of the stream config as `seal()` does, returning the
   updated `StreamInfo`. `create()` with the flag on an existing bucket is refused (err_code 10058, the stream exists
-  with a different configuration).
+  with a different configuration). Or `updateBucket()` with `allowBatched: true` and the rest of the bucket's options
+  ([Changing an Object Store bucket's config](#changing-an-object-store-buckets-config)): its options are the whole
+  config, so on 2.14 and later an update without `allowBatched: true` turns the flag off again, and fast uploads are then
+  refused with err_code 10205.
 
 On 2.14 and later, a fast upload into a bucket without the flag fails with a `JetStreamException` (code 400, err_code
 10205) that names the bucket and these ways to set the flag; the server's error is its previous exception, and nothing
