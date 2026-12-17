@@ -54,7 +54,8 @@ final class KeyValueBucket
      * READ-side subject prefix override, set only when this handle fronts an EXTERNAL
      * (cross-domain) mirror: mirrored records keep the origin's `$KV.<origin>.` subjects, so reads
      * against the local mirror stream must use that prefix. Null = own `$KV.<bucket>.` prefix.
-     * Resolved by create() (from its own config) or {@see bind()} (from STREAM.INFO).
+     * Resolved by create(), updateBucket() or createOrUpdateBucket() (from their own config) or
+     * {@see bind()} (from STREAM.INFO).
      */
     private ?string $readPrefix = null;
 
@@ -87,7 +88,10 @@ final class KeyValueBucket
     ) {}
 
     /**
-     * Creates or updates the underlying KV stream for this bucket.
+     * Creates the underlying KV stream for this bucket (STREAM.CREATE). It never changes an existing bucket: one that
+     * exists with another config is refused with err_code 10058 ("stream name already in use with a different
+     * configuration") and stays as it is. To change an existing bucket's config, use {@see updateBucket()} or
+     * {@see createOrUpdateBucket()}, which build their config from the same options.
      *
      * ADR-8 / nats.go CreateKeyValue parity: `deny_delete` protects revision history from
      * STREAM.MSG.DELETE (KV delete/purge use DEL markers and Nats-Rollup, never MSG.DELETE) and
@@ -109,54 +113,103 @@ final class KeyValueBucket
      */
     public function create(array $options = []): Future
     {
-        return async(function () use ($options): StreamInfo {
-            $defaults = [
-                'description' => 'KV bucket ' . $this->bucket,
-                'max_msgs_per_subject' => 1,
-                'allow_direct' => true,
-                'allow_rollup_hdrs' => true,
-                'deny_delete' => true,
-                'discard' => 'new',
-            ];
+        return $this->changeBucket(
+            $options,
+            fn(array $subjects, array $config): Future => $this->jetStream->createStream($this->streamName(), $subjects, $config),
+        );
+    }
 
-            $mapped = $this->mapKvOptions($options);
+    /**
+     * Changes the config of this existing bucket (ADR-8 UpdateKeyValue, nats.go `UpdateKeyValue()`, #388): builds the
+     * stream config from `$options` exactly as {@see create()} does (the KV defaults, the KV option names,
+     * `limit_marker_ttl`, `mirror` and `sources`) and sends it as STREAM.UPDATE. A bucket that does not exist is
+     * refused with err_code 10059 ("stream not found"), and nothing is created.
+     *
+     * `$options` is the bucket's whole config, not a patch, as in nats.go: an option left out goes back to create()'s
+     * default (`history` back to 1, no `ttl`, no markers), so pass every option the bucket should keep. The server
+     * judges what may change, and its refusal is its JetStreamException with its err_code; the bucket stays as it was.
+     * For example another `storage` and `deny_delete: false` are refused with err_code 10052, and a mirror of another
+     * origin with 10055.
+     *
+     * Limit markers: on nats-server 2.11 and later, an update that leaves `limit_marker_ttl` out of a bucket that has
+     * markers asks to turn message TTLs off, and is refused with err_code 10052 ("message TTL status can not be
+     * disabled"). To turn the markers off and keep per-key TTLs, pass `'allow_msg_ttl' => true` without
+     * `limit_marker_ttl`; the server never turns message TTLs off again. A 2.10 server applies the update without the
+     * marker fields (the other changes take effect), and the call then fails with an UnsupportedFeatureException for
+     * `allow_msg_ttl`.
+     *
+     * A mirror bucket: pass its `mirror` again. On nats-server 2.12 and later, an update of a mirror bucket without
+     * `mirror` turns it into a standalone bucket with its own subjects that no longer follows its origin, and that
+     * cannot be undone; 2.10 and 2.11 refuse it with err_code 10055. Nothing guards against it, as in nats.go.
+     *
+     * After a successful update, the handle's read and write prefixes follow the new config, as after create(): with
+     * `mirror` the writes go through to the origin, without it the handle uses the bucket's own subjects. A refused
+     * update leaves them as they were.
+     *
+     * @param array<string,mixed> $options
+     * @return Future<StreamInfo>
+     */
+    public function updateBucket(array $options = []): Future
+    {
+        return $this->changeBucket(
+            $options,
+            fn(array $subjects, array $config): Future => $this->jetStream->updateStream(
+                $this->streamName(),
+                array_merge($config, ['subjects' => $subjects]),
+            ),
+        );
+    }
 
-            // Mirror/source KV buckets reference other buckets by name; translate them to the backing
-            // `KV_`-prefixed stream names (#62). A mirrored bucket defines no subjects of its own and
-            // gets mirror_direct; a sourced bucket keeps its own subjects and each source gets the
-            // ADR-57 subject transform re-subjecting copied records into THIS bucket's prefix -
-            // without it, sourced entries sit in the stream under the origin subject where every
-            // read/watch path (filtered on this bucket's prefix) is blind to them (nats.go parity).
-            $subjects = ['$KV.' . $this->bucket . '.>'];
-            $mirror = null;
-            if (isset($mapped['mirror'])) {
-                $mirror = $this->kvMirrorConfig($mapped['mirror']);
-                $mapped['mirror'] = $mirror;
-                // nats.go CreateKeyValue parity: mirrors answer origin DIRECT.GET traffic.
-                $mapped['mirror_direct'] ??= true;
-                $subjects = [];
-            }
-            if (isset($mapped['sources']) && is_array($mapped['sources'])) {
-                $mapped['sources'] = array_values(array_map(
-                    fn(string|array $source): array => $this->kvSourceConfig($source),
-                    $mapped['sources'],
-                ));
-            }
-
-            $info = $this->jetStream->createStream(
+    /**
+     * Creates this bucket, or changes its config when it exists (ADR-8 CreateOrUpdateKeyValue, nats.go
+     * `CreateOrUpdateKeyValue()`, #388): sends the config {@see create()} builds from `$options` as STREAM.CREATE and,
+     * when the server answers err_code 10058 (the bucket exists with another config), the same config as STREAM.UPDATE
+     * ({@see JetStreamContext::createOrUpdateStream()}; nats.go tries the update first). `$options` is the bucket's
+     * whole config, and an existing bucket is changed by the rules of {@see updateBucket()}, the mirror promotion
+     * included. The handle's prefixes follow the confirmed config, as after create().
+     *
+     * @param array<string,mixed> $options
+     * @return Future<StreamInfo>
+     */
+    public function createOrUpdateBucket(array $options = []): Future
+    {
+        return $this->changeBucket(
+            $options,
+            fn(array $subjects, array $config): Future => $this->jetStream->createOrUpdateStream(
                 $this->streamName(),
                 $subjects,
-                array_merge($defaults, $mapped),
-            )->await();
+                $config,
+            ),
+        );
+    }
+
+    /**
+     * Sends the bucket's stream config, built from `$options` by {@see bucketStreamConfig()}, with `$send`, then points
+     * the handle's prefixes at the config the server confirmed. Shared by {@see create()}, {@see updateBucket()} and
+     * {@see createOrUpdateBucket()}, so that the three never send different configs for the same options.
+     *
+     * @param array<string,mixed> $options
+     * @param \Closure(list<string>, array<string,mixed>): Future<StreamInfo> $send Sends the subjects and the rest of
+     *        the config.
+     * @return Future<StreamInfo>
+     */
+    private function changeBucket(array $options, \Closure $send): Future
+    {
+        return async(function () use ($options, $send): StreamInfo {
+            [$subjects, $config, $mirror] = $this->bucketStreamConfig($options);
+
+            $info = $send($subjects, $config)->await();
 
             // A handle must never carry mirror prefixes from a configuration the server did not
-            // confirm - and, symmetrically, a FAILED create() must never disturb prefixes the
-            // server DID confirm earlier (via a prior create() or bind()): a working mirror handle
-            // whose re-create fails would otherwise go silently blind (reads at the wrong
-            // subjects, writes into a stream that ingests nothing). So the reset happens only
+            // confirm - and, symmetrically, a FAILED create() or update must never disturb prefixes
+            // the server DID confirm earlier (via a prior create(), update or bind()): a working mirror
+            // handle whose re-create or update fails would otherwise go silently blind (reads at the
+            // wrong subjects, writes into a stream that ingests nothing). So the reset happens only
             // HERE, after the await proved the new configuration, atomically with the re-apply -
             // no suspension point separates them, mirroring bind()'s reset placement
             // (nats.go builds the KV handle only from a successful create - mapStreamToKVS parity).
+            // An update without `mirror` that promoted a mirror (nats-server 2.12+) leaves the
+            // handle on the bucket's own subjects, which the promoted stream now has.
             $this->readPrefix = null;
             $this->writePrefix = null;
             $this->writePrefixIsExternal = false;
@@ -170,6 +223,52 @@ final class KeyValueBucket
 
             return $info;
         });
+    }
+
+    /**
+     * Builds the KV stream config for `$options`: the KV defaults, the KV option names mapped by
+     * {@see mapKvOptions()}, and `mirror` / `sources` translated to their backing streams.
+     *
+     * @param array<string,mixed> $options
+     * @return array{0: list<string>, 1: array<string,mixed>, 2: array<string,mixed>|null} The subjects, the rest of
+     *         the config, and the translated mirror (null without one).
+     */
+    private function bucketStreamConfig(array $options): array
+    {
+        $defaults = [
+            'description' => 'KV bucket ' . $this->bucket,
+            'max_msgs_per_subject' => 1,
+            'allow_direct' => true,
+            'allow_rollup_hdrs' => true,
+            'deny_delete' => true,
+            'discard' => 'new',
+        ];
+
+        $mapped = $this->mapKvOptions($options);
+
+        // Mirror/source KV buckets reference other buckets by name; translate them to the backing
+        // `KV_`-prefixed stream names (#62). A mirrored bucket defines no subjects of its own and
+        // gets mirror_direct; a sourced bucket keeps its own subjects and each source gets the
+        // ADR-57 subject transform re-subjecting copied records into THIS bucket's prefix -
+        // without it, sourced entries sit in the stream under the origin subject where every
+        // read/watch path (filtered on this bucket's prefix) is blind to them (nats.go parity).
+        $subjects = ['$KV.' . $this->bucket . '.>'];
+        $mirror = null;
+        if (isset($mapped['mirror'])) {
+            $mirror = $this->kvMirrorConfig($mapped['mirror']);
+            $mapped['mirror'] = $mirror;
+            // nats.go CreateKeyValue parity: mirrors answer origin DIRECT.GET traffic.
+            $mapped['mirror_direct'] ??= true;
+            $subjects = [];
+        }
+        if (isset($mapped['sources']) && is_array($mapped['sources'])) {
+            $mapped['sources'] = array_values(array_map(
+                fn(string|array $source): array => $this->kvSourceConfig($source),
+                $mapped['sources'],
+            ));
+        }
+
+        return [$subjects, array_merge($defaults, $mapped), $mirror];
     }
 
     /**
@@ -338,7 +437,8 @@ final class KeyValueBucket
      * read/write prefixes when the stream is a mirror. Required for a handle ATTACHED to a mirror
      * bucket created elsewhere - without it, writes would target this bucket's own prefix, which no
      * stream ingests (503), and cross-domain reads would miss the origin-prefixed records.
-     * create() applies the same resolution from its own config, so created handles need no bind().
+     * create(), updateBucket() and createOrUpdateBucket() apply the same resolution from their own config, so
+     * their handles need no bind().
      *
      * @return Future<self>
      */
@@ -898,11 +998,12 @@ final class KeyValueBucket
      * the purges before it stay done, the rest are not sent, and the count of what was removed so far
      * is not returned.
      *
-     * A handle that fronts a mirror (made by {@see create()} with `mirror`, or by {@see bind()} to a
-     * mirror) is refused with a {@see JetStreamException} before anything is sent: through it the call
-     * would find nothing (a same-domain mirror) or clean only the mirror's copies (a cross-domain one),
-     * since a purge of the origin does not reach a mirror. Call it on the origin bucket. A handle
-     * attached to a mirror without {@see bind()} is not known to be one.
+     * A handle that fronts a mirror (made by {@see create()}, {@see updateBucket()} or
+     * {@see createOrUpdateBucket()} with `mirror`, or by {@see bind()} to a mirror) is refused with a
+     * {@see JetStreamException} before anything is sent: through it the call would find nothing (a
+     * same-domain mirror) or clean only the mirror's copies (a cross-domain one), since a purge of the
+     * origin does not reach a mirror. Call it on the origin bucket. A handle attached to a mirror
+     * without {@see bind()} is not known to be one.
      *
      * @param int|null $olderThanSeconds Markers younger than this keep themselves (their earlier
      *                                   revisions still go). Null is 1800 (30 minutes); 0 or a negative
@@ -917,7 +1018,7 @@ final class KeyValueBucket
         $progressTimeoutSeconds ??= self::KEYS_TIMEOUT_S;
 
         return async(function () use ($olderThanSeconds, $progressTimeoutSeconds): int {
-            // writePrefix is set for every mirror the server confirmed (create() or bind()), and only then.
+            // writePrefix is set for every mirror the server confirmed (create(), an update or bind()), and only then.
             if ($this->writePrefix !== null) {
                 throw new JetStreamException(sprintf(
                     'purgeDeletes() refused: KV bucket "%s" is a mirror, and a purge of the origin does not reach it; '

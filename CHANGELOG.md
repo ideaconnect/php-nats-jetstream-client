@@ -18,7 +18,21 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.50.0] - 2026-12-17
+
+### Added
+
+- `[feature]` `KeyValueBucket::updateBucket()` and `KeyValueBucket::createOrUpdateBucket()` change an existing
+  bucket's config (ADR-8's `UpdateKeyValue` and `CreateOrUpdateKeyValue`, #388): raising its history, changing its
+  `ttl` or `max_bytes`, or turning on `limit_marker_ttl` used to need a stream config assembled by hand for
+  `JetStreamContext::updateStream()`. Both take the options of `create()`, and one private method builds the stream
+  config for all three, so they never send different configs for the same options. `updateBucket()` sends it as
+  `STREAM.UPDATE` (a missing bucket is the server's err_code 10059, and nothing is created); `createOrUpdateBucket()`
+  sends `STREAM.CREATE` and, on err_code 10058, the same config as `STREAM.UPDATE`. The options are the bucket's whole
+  config, as in nats.go: an option left out goes back to `create()`'s default. On nats-server 2.12 and later, an update
+  of a mirror bucket without `mirror` turns it into a standalone bucket for good (2.10 and 2.11 refuse it with err_code
+  10055); the README says so. The handle's mirror routing follows a successful update, as after `create()`, and a
+  refused one leaves it as it was. `create()`'s docblock no longer says that it updates a bucket: it only creates one.
 
 ### Documentation
 

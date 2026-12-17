@@ -231,7 +231,7 @@ a server without a feature shows up depends on the feature:
 | Multi-subject consumer filters | `createConsumer(..., ['filter_subjects' => [...]])` | 2.10 | `filter_subjects` |
 | KV keys and watch on several key patterns | `KeyValueBucket::keys(filter: [...])`, `listKeys(filter: [...])`, `watch($handler, [...])` | 2.10 | `filter_subjects` (one pattern is a `filter_subject`, 2.9) |
 | Per-message / KV TTL | `publish(..., ttl:)`, `KeyValueBucket::put(..., ttl:)`, `delete/purge(..., tombstoneTtl:)` | 2.11 | `allow_msg_ttl`, `Nats-TTL` |
-| Subject delete markers | KV/Object Store `watch()`/`get()` (handled automatically), `KeyValueBucket::create(['limit_marker_ttl' => ...])` | 2.11 | `subject_delete_marker_ttl`, `Nats-Marker-Reason` |
+| Subject delete markers | KV/Object Store `watch()`/`get()` (handled automatically), `KeyValueBucket::create(['limit_marker_ttl' => ...])`, `updateBucket(['limit_marker_ttl' => ...])` | 2.11 | `subject_delete_marker_ttl`, `Nats-Marker-Reason` |
 | Pull priority groups | `fetchBatch(..., $pull)`, `PullConsumerIterator::setGroup/setPriority/...`, `unpinConsumer()` | 2.11 (`prioritized` 2.12) | `priority_groups`/`priority_policy`, `Nats-Pin-Id` |
 | Batched / multi Direct Get | `directGetBatch()`, `directGetLastForSubjects()` | 2.11 | `allow_direct` |
 | Consumer pause | `pauseConsumer()`, `resumeConsumer()`, `createConsumer(..., ['pause_until' => ...])` | 2.11 | `pause_until`, `$JS.API.CONSUMER.PAUSE` |
@@ -1193,11 +1193,36 @@ $kv->put('token', 'xyz', 1)->await(); // PUT token, then PURGE token about 1 s l
 
 The client does not check the value: the server judges it. nats-server 2.11 and later refuse each of these with a `JetStreamException` with code 400 and err_code 10052, and create nothing: a negative value ("subject delete marker TTL must not be negative"), one below a second ("subject delete marker TTL must be at least 1 second"), and a bucket with `mirror` ("subject delete markers forbidden on mirrors").
 
-Markers need nats-server 2.11 or later. A 2.10 server does not know either field: it creates the bucket without them, and `create()` then fails with an `UnsupportedFeatureException` for `allow_msg_ttl`. The bucket exists by then, without markers. To create nothing on such a server, check the API level first: `$js->accountInfo()->await()->apiLevel` of 1 or more means the servers support markers (`null` on 2.10).
+Markers need nats-server 2.11 or later. A 2.10 server does not know either field: it creates the bucket without them, and `create()` then fails with an `UnsupportedFeatureException` for `allow_msg_ttl`. The bucket exists by then, without markers. `updateBucket()` and `createOrUpdateBucket()` with `limit_marker_ttl` fail the same way on such a server, after it applied the update without the marker fields ([Changing a bucket's config](#changing-a-buckets-config)). To create or change nothing on such a server, check the API level first: `$js->accountInfo()->await()->apiLevel` of 1 or more means the servers support markers (`null` on 2.10).
 
 `getStatus()` returns nine keys: `bucket`, `stream`, and from the stream's state `messages`, `last_sequence`, `bytes` and `subjects`; from its config `history` (`max_msgs_per_subject`), `ttl` (`max_age`, in nanoseconds) and `limit_marker_ttl` (`subject_delete_marker_ttl`, in nanoseconds). Each of the last three is 0 when the config lacks it.
 
 _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testCreateWithLimitMarkerTtlSendsAllowMsgTtlAndTheMarkerTtlInsteadOfTheOption`, `testCreateWithoutLimitMarkerTtlSendsNoMarkerFields`, `testCreateWithALimitMarkerTtlThatAsksForNothingSendsNoMarkerFields`, `testCreateWithANegativeLimitMarkerTtlSendsItAndPassesTheServersRefusalOn`, `testLimitMarkerTtlWinsOverRawMarkerFieldsInEitherOrder`, `testCreateWithLimitMarkerTtlFailsWhenTheReplyDropsAMarkerField`, `testGetStatusReportsHistoryTtlAndLimitMarkerTtlFromTheConfig`, `testGetStatusReportsZeroForTheConfigFieldsItLacks`, `testGetStatusReturnsTheConfigFieldsAsInts`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueLimitMarkersReportExpiredKeysAsPurges`)._
+
+#### Changing a bucket's config
+
+`create()` never changes a bucket that exists: one that exists with another config is refused with err_code 10058 ("stream name already in use with a different configuration"). `updateBucket()` changes it (ADR-8's `UpdateKeyValue`), and `createOrUpdateBucket()` creates the bucket, or changes it when it exists (ADR-8's `CreateOrUpdateKeyValue`). Both take the options of `create()` and build the same stream config from them. `updateBucket()` sends it as `STREAM.UPDATE`; `createOrUpdateBucket()` sends it as `STREAM.CREATE`, and again as `STREAM.UPDATE` when the server answers 10058. (`update()` is the compare-and-set write of a key.)
+
+```php
+$kv->create(['history' => 1])->await();
+
+// Later: keep five values per key, and leave a marker for 5 s where a key expires.
+$kv->updateBucket([
+	'history' => 5,
+	'limit_marker_ttl' => 5_000_000_000,
+])->await();
+
+// Where the bucket may not exist yet:
+$kv->createOrUpdateBucket(['history' => 5, 'limit_marker_ttl' => 5_000_000_000])->await();
+```
+
+The options are the bucket's whole config, not a patch, as in nats.go: an option left out goes back to `create()`'s default (`history` back to 1, no `ttl`, no markers), so pass every option the bucket should keep. `updateBucket()` of a bucket that does not exist fails with err_code 10059 ("stream not found") and creates nothing. The server judges what may change. It refuses the rest with a `JetStreamException` that carries its err_code, and the bucket stays as it was: for example another `storage` or `deny_delete: false` with 10052, and a mirror of another origin with 10055.
+
+Limit markers: on nats-server 2.11 and later, an update that leaves `limit_marker_ttl` out of a bucket that has markers asks to turn message TTLs off. The server refuses it with err_code 10052 ("message TTL status can not be disabled"), and nothing changes. To turn the markers off and keep per-key TTLs, pass `'allow_msg_ttl' => true` without `limit_marker_ttl`; the server never turns message TTLs off again. A 2.10 server applies an update with `limit_marker_ttl` without the marker fields (the other changes, such as `history`, take effect), and the call then fails with an `UnsupportedFeatureException` for `allow_msg_ttl`.
+
+A mirror bucket: pass its `mirror` again in every update. On nats-server 2.12 and later, an update of a mirror bucket without `mirror` turns it into a standalone bucket with its own subjects that no longer follows its origin, and that cannot be undone: a later update with the `mirror` is refused with err_code 10055. 2.10 and 2.11 refuse the update without `mirror` with 10055 instead. The client does not guard against it, as nats.go does not. After a successful update, the handle's routing follows the new config, as after `create()`: with `mirror`, its writes go through to the origin; without it, the handle uses the bucket's own subjects. A refused update leaves the routing as it was.
+
+_Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testUpdateBucketSendsTheConfigCreateSendsAsOneStreamUpdate`, `testCreateOrUpdateBucketSendsTheSameConfigAsStreamUpdateWhenTheBucketExists`, `testUpdateBucketOfAMissingBucketPassesTheServers10059OnAndSendsNothingElse`, `testUpdateBucketWithAMirrorWritesThroughToTheOrigin`, `testARefusedMirrorChangeKeepsTheMirrorPrefixes`, `testUpdateBucketWithoutTheMirrorPutsTheHandleOnTheBucketsOwnSubjects`, `testCreateOrUpdateBucketWithAMirrorWritesThroughToTheOrigin`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueUpdateBucketRaisesTheHistoryAndTurnsOnLimitMarkers`, `testJetStreamKeyValueUpdateBucketWithoutTheMirrorPromotesTheMirror`)._
 
 #### Listing and watching some of the keys
 
@@ -1235,7 +1260,7 @@ The call replays the latest record of every key, headers only, as `keys()` does,
 
 Records written after the call read the bucket are never removed. A marker is purged up to its own stream sequence: an old one at `seq` = the marker's sequence + 1, a young one at `seq` = the marker's own sequence, so a value put on a key between the replay and its purge survives (nats.go purges an old marker with the subject filter alone, which removes such a value too). A young marker at stream sequence 1 has nothing under it, so it gets no request at all (on nats-server 2.10 and 2.11, `seq: 1` removes every record of the key). The return value is the number of records removed, the sum of the server's `purged` counts, not a number of keys. A purge the server refuses throws its `JetStreamException`: the purges before it stay done, and the rest are not sent.
 
-A handle that fronts a mirror (made by `create()` with `mirror`, or by `bind()` to a mirror) is refused with a `JetStreamException` before anything is sent. A purge of the origin does not reach a mirror, so through such a handle the call would find nothing (a same-domain mirror) or clean only the mirror's own copies (a cross-domain one), and look as if it had worked. Call it on a handle of the origin bucket; the mirror keeps its copies of what it removes. A handle attached to a mirror without `bind()` is not known to be one.
+A handle that fronts a mirror (made by `create()`, `updateBucket()` or `createOrUpdateBucket()` with `mirror`, or by `bind()` to a mirror) is refused with a `JetStreamException` before anything is sent. A purge of the origin does not reach a mirror, so through such a handle the call would find nothing (a same-domain mirror) or clean only the mirror's own copies (a cross-domain one), and look as if it had worked. Call it on a handle of the origin bucket; the mirror keeps its copies of what it removes. A handle attached to a mirror without `bind()` is not known to be one.
 
 _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testPurgeDeletesPurgesAnOldMarkerUpToItsOwnSequence`, `testPurgeDeletesKeepsAYoungMarkerItself`, `testPurgeDeletesSkipsAYoungMarkerAtSequenceOneAndPurgesTheNextOne`, `testPurgeDeletesPurgesAnOldMarkerAtSequenceOne`, `testPurgeDeletesTreatsPurgeAndServerMarkersAsDeleteMarkersAndSkipsLiveKeys`, `testPurgeDeletesKeepsOnlyMarkersYoungerThanAPositiveThreshold`, `testPurgeDeletesReturnsTheSumOfThePurgedCounts`, `testPurgeDeletesThrowsARefusedPurgeAndSendsNoFurtherPurge`, `testPurgeDeletesRefusesAMirrorHandleBeforeSendingAnything`, `testPurgeDeletesThroughTheDomainPrefixFiltersOnTheStoredSubject`, `testPurgeDeletesCountsMarkersAsReplayProgress`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValuePurgeDeletesRemovesMarkersAndKeepsYoungOnes`, `testJetStreamKeyValuePurgeDeletesSkipsAYoungMarkerAtSequenceOne`)._
 
@@ -1248,7 +1273,8 @@ always prefixed, so `['bucket' => 'KV_x']` means the bucket literally named `KV_
 `name` (or a bare string entry) follows the nats.go convention of being used as-is when it already
 starts with `KV_`. Supply your own `subject_transforms` to source a non-KV stream verbatim.
 
-Mirror routing lives on the handle: the instance that ran `create()` resolves it automatically, but
+Mirror routing lives on the handle: the instance that ran `create()`, `updateBucket()` or
+`createOrUpdateBucket()` resolves it automatically, but
 any other handle for the same bucket, including a fresh `keyValue()` in the same process, must call
 `bind()` first. `bind()` reads `STREAM.INFO` and resolves the read and write prefixes, so reads hit
 the origin's subjects and writes go through to the origin instead of into a stream that ingests
