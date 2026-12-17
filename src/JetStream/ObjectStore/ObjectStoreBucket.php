@@ -136,8 +136,8 @@ final class ObjectStoreBucket
      * default (no TTL, no size limit, no compression, the description "Object Store bucket <name>", and no raw
      * option such as `metadata`), so pass every option the bucket should keep. The server judges what may change, and
      * its refusal is its JetStreamException with its err_code; the bucket stays as it was. For example another
-     * `storage` is refused with err_code 10052. A sealed bucket refuses every update with err_code 10052 and stays
-     * sealed.
+     * `storage` is refused with err_code 10052, and so is an update of a memory bucket that leaves `storage` out (the
+     * default is file storage). A sealed bucket refuses every update with err_code 10052 and stays sealed.
      *
      * Fast ingest: on nats-server 2.14 and later, an update without `allowBatched: true` (or the option
      * `allow_batched`) turns fast-ingest batches off on a bucket that has them, and {@see putFast()} and
