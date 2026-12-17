@@ -3785,6 +3785,265 @@ final class KeyValueBucketTest extends TestCase
         self::assertSame(5_000_000_000, $status['limit_marker_ttl']);
     }
 
+    // ─── Changing a bucket's config (#388) ─────────────────────────
+
+    /** The limit marker request of #388's examples: history 5, markers of 5 s. */
+    private const HISTORY_5_WITH_MARKERS = ['history' => 5, 'limit_marker_ttl' => 5_000_000_000];
+
+    /** A STREAM.CREATE or STREAM.UPDATE reply for the mirror bucket `dst`. */
+    private const MIRROR_DST_CONFIRMED = '{"config":{"name":"KV_dst"}}';
+
+    /** A put ack from the origin bucket `src`. */
+    private const PUT_ACK_FROM_SRC = '{"stream":"KV_src","seq":11}';
+
+    /**
+     * The STREAM.CREATE and STREAM.UPDATE requests written, in write order (#388): the API subject after
+     * `$JS.API.STREAM.` (e.g. `UPDATE.KV_cfg`) and the config decoded from the body.
+     *
+     * @return list<array{subject: string, config: array<string,mixed>}>
+     */
+    private static function streamChangeRequests(FakeTransport $transport): array
+    {
+        $written = implode('', $transport->writes);
+        preg_match_all('/PUB \$JS\.API\.STREAM\.((?:CREATE|UPDATE)\.\S+) \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+
+        $requests = [];
+        foreach ($heads as $head) {
+            $payload = substr($written, $head[0][1] + strlen($head[0][0]), (int) $head[2][0]);
+            $config = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            self::assertIsArray($config);
+            /** @var array<string,mixed> $config */
+            $requests[] = ['subject' => $head[1][0], 'config' => $config];
+        }
+
+        return $requests;
+    }
+
+    /**
+     * The subjects of the JetStream API requests written, in write order (#388).
+     *
+     * @return list<string>
+     */
+    private static function jetStreamApiRequestSubjects(FakeTransport $transport): array
+    {
+        preg_match_all('/^PUB (\$JS\.API\.\S+) /m', implode('', $transport->writes), $matches);
+
+        return $matches[1];
+    }
+
+    /**
+     * A connected handle of bucket $bucket whose requests are answered by $replies (JSON API replies) in order (#388).
+     *
+     * @param list<string> $replies
+     * @return array{transport: FakeTransport, kv: KeyValueBucket}
+     */
+    private function bucketAnswering(array $replies, string $bucket = 'cfg'): array
+    {
+        $transport = $this->kvTransport(array_map(static fn(string $reply): string => self::apiReply($reply), $replies));
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        return ['transport' => $transport, 'kv' => $client->jetStream()->keyValue($bucket)];
+    }
+
+    /**
+     * $config with its keys sorted: create() and an update put `name` and `subjects` in different places, so two
+     * configs with equal fields are compared without their key order, but still strictly on types (#388).
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    private static function sortedByKey(array $config): array
+    {
+        ksort($config);
+
+        return $config;
+    }
+
+    /**
+     * updateBucket() (ADR-8 UpdateKeyValue, #388) sends one STREAM.UPDATE whose config is the one create() sends for
+     * the same options: the subjects, the KV defaults, `history` mapped to `max_msgs_per_subject`, and
+     * `limit_marker_ttl` sent as `allow_msg_ttl` and `subject_delete_marker_ttl`, never as itself.
+     */
+    public function testUpdateBucketSendsTheConfigCreateSendsAsOneStreamUpdate(): void
+    {
+        $created = $this->bucketAnswering([self::MARKERS_CONFIRMED]);
+        $created['kv']->create(self::HISTORY_5_WITH_MARKERS)->await();
+        $updated = $this->bucketAnswering([self::MARKERS_CONFIRMED]);
+        $updated['kv']->updateBucket(self::HISTORY_5_WITH_MARKERS)->await();
+
+        $createRequests = self::streamChangeRequests($created['transport']);
+        $updateRequests = self::streamChangeRequests($updated['transport']);
+        self::assertSame(['CREATE.KV_cfg'], array_column($createRequests, 'subject'));
+        self::assertSame(['UPDATE.KV_cfg'], array_column($updateRequests, 'subject'));
+        self::assertSame(self::sortedByKey($createRequests[0]['config']), self::sortedByKey($updateRequests[0]['config']));
+
+        $config = $updateRequests[0]['config'];
+        self::assertSame('KV_cfg', $config['name'] ?? null);
+        self::assertSame(['$KV.cfg.>'], $config['subjects'] ?? null);
+        self::assertSame(5, $config['max_msgs_per_subject'] ?? null);
+        self::assertSame(true, $config['deny_delete'] ?? null);
+        self::assertSame(true, $config['allow_rollup_hdrs'] ?? null);
+        self::assertSame('new', $config['discard'] ?? null);
+        self::assertSame(true, $config['allow_direct'] ?? null);
+        self::assertSame(true, $config['allow_msg_ttl'] ?? null);
+        self::assertSame(5_000_000_000, $config['subject_delete_marker_ttl'] ?? null);
+        self::assertArrayNotHasKey('limit_marker_ttl', $config);
+        self::assertArrayNotHasKey('history', $config);
+    }
+
+    /**
+     * createOrUpdateBucket() (ADR-8 CreateOrUpdateKeyValue, #388) sends create()'s config as STREAM.CREATE first and,
+     * when the server answers err_code 10058 (the bucket exists with another config), the same config as
+     * STREAM.UPDATE.
+     */
+    public function testCreateOrUpdateBucketSendsTheSameConfigAsStreamUpdateWhenTheBucketExists(): void
+    {
+        $bucket = $this->bucketAnswering([
+            '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}',
+            self::MARKERS_CONFIRMED,
+        ]);
+        $bucket['kv']->createOrUpdateBucket(self::HISTORY_5_WITH_MARKERS)->await();
+
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertSame(['CREATE.KV_cfg', 'UPDATE.KV_cfg'], array_column($requests, 'subject'));
+        self::assertSame(self::sortedByKey($requests[0]['config']), self::sortedByKey($requests[1]['config']));
+        self::assertSame(['$KV.cfg.>'], $requests[1]['config']['subjects'] ?? null);
+        self::assertSame(5, $requests[1]['config']['max_msgs_per_subject'] ?? null);
+        self::assertSame(true, $requests[1]['config']['deny_delete'] ?? null);
+    }
+
+    /**
+     * updateBucket() of a bucket that does not exist (#388): the server's 404/10059 comes out as its plain
+     * JetStreamException, and the call sent nothing but the one STREAM.UPDATE, so nothing is created.
+     */
+    public function testUpdateBucketOfAMissingBucketPassesTheServers10059OnAndSendsNothingElse(): void
+    {
+        $bucket = $this->bucketAnswering(['{"error":{"code":404,"err_code":10059,"description":"stream not found"}}']);
+
+        try {
+            $bucket['kv']->updateBucket(['history' => 5])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10059, $e->getErrCode());
+        }
+
+        self::assertSame(['$JS.API.STREAM.UPDATE.KV_cfg'], self::jetStreamApiRequestSubjects($bucket['transport']));
+    }
+
+    /**
+     * updateBucket() with `mirror` on a fresh handle (#388): the update carries the translated mirror and no subjects
+     * of its own, and once the server confirmed it, the handle's writes go through to the origin, as after create().
+     */
+    public function testUpdateBucketWithAMirrorWritesThroughToTheOrigin(): void
+    {
+        $bucket = $this->bucketAnswering([self::MIRROR_DST_CONFIRMED, self::PUT_ACK_FROM_SRC], 'dst');
+        $bucket['kv']->updateBucket(['mirror' => 'src', 'history' => 5])->await();
+        $bucket['kv']->put('theme', 'blue')->await();
+
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertSame(['UPDATE.KV_dst'], array_column($requests, 'subject'));
+        self::assertSame(['name' => 'KV_src'], $requests[0]['config']['mirror'] ?? null);
+        self::assertSame([], $requests[0]['config']['subjects'] ?? null);
+        self::assertSame(true, $requests[0]['config']['mirror_direct'] ?? null);
+
+        $writes = implode('', $bucket['transport']->writes);
+        self::assertStringContainsString('PUB $KV.src.theme ', $writes);
+        self::assertStringNotContainsString('PUB $KV.dst.theme', $writes);
+    }
+
+    /**
+     * Mirror changes the server refuses with err_code 10055: another origin (every release), and no mirror at all
+     * (2.10 and 2.11; 2.12+ promotes the mirror instead).
+     *
+     * @return iterable<string, array{array<string,mixed>}>
+     */
+    public static function refusedMirrorChanges(): iterable
+    {
+        yield 'another origin' => [['mirror' => 'other', 'history' => 5]];
+        yield 'no mirror' => [['history' => 5]];
+    }
+
+    /**
+     * A refused update keeps the prefixes the server confirmed earlier (#388): after the 10055 refusal of an update
+     * that would have moved them, the mirror handle still writes through to its origin, not to its own subjects or to
+     * the other origin. A reset before the await would leave the handle writing into its own subjects.
+     *
+     * @param array<string,mixed> $options
+     */
+    #[DataProvider('refusedMirrorChanges')]
+    public function testARefusedMirrorChangeKeepsTheMirrorPrefixes(array $options): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::MIRROR_DST_CONFIRMED,
+            '{"error":{"code":400,"err_code":10055,"description":"stream mirror configuration can not be updated"}}',
+            self::PUT_ACK_FROM_SRC,
+        ], 'dst');
+        $bucket['kv']->create(['mirror' => 'src'])->await();
+
+        try {
+            $bucket['kv']->updateBucket($options)->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10055, $e->getErrCode());
+        }
+
+        $bucket['kv']->put('theme', 'blue')->await();
+
+        self::assertSame(['CREATE.KV_dst', 'UPDATE.KV_dst'], array_column(self::streamChangeRequests($bucket['transport']), 'subject'));
+        $writes = implode('', $bucket['transport']->writes);
+        self::assertStringContainsString('PUB $KV.src.theme ', $writes);
+        self::assertStringNotContainsString('PUB $KV.dst.theme', $writes);
+        self::assertStringNotContainsString('PUB $KV.other.theme', $writes);
+    }
+
+    /**
+     * An update of a mirror bucket without `mirror` (#388) sends the bucket's own subjects and no mirror, which
+     * nats-server 2.12+ takes as a promotion to a standalone bucket. Once the server confirmed it, the handle writes
+     * to the bucket's own subjects, as after a create() without `mirror`.
+     */
+    public function testUpdateBucketWithoutTheMirrorPutsTheHandleOnTheBucketsOwnSubjects(): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::MIRROR_DST_CONFIRMED,
+            '{"config":{"name":"KV_dst","subjects":["$KV.dst.>"]}}',
+            '{"stream":"KV_dst","seq":3}',
+        ], 'dst');
+        $bucket['kv']->create(['mirror' => 'src'])->await();
+        $bucket['kv']->updateBucket(['history' => 5])->await();
+        $bucket['kv']->put('theme', 'blue')->await();
+
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertSame(['CREATE.KV_dst', 'UPDATE.KV_dst'], array_column($requests, 'subject'));
+        self::assertSame(['$KV.dst.>'], $requests[1]['config']['subjects'] ?? null);
+        self::assertArrayNotHasKey('mirror', $requests[1]['config']);
+
+        $writes = implode('', $bucket['transport']->writes);
+        self::assertStringContainsString('PUB $KV.dst.theme ', $writes);
+        self::assertStringNotContainsString('PUB $KV.src.theme', $writes);
+    }
+
+    /**
+     * createOrUpdateBucket() with `mirror` of an existing bucket (#388): after the 10058 refusal of the create and the
+     * successful update, the handle's writes go through to the origin.
+     */
+    public function testCreateOrUpdateBucketWithAMirrorWritesThroughToTheOrigin(): void
+    {
+        $bucket = $this->bucketAnswering([
+            '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}',
+            self::MIRROR_DST_CONFIRMED,
+            self::PUT_ACK_FROM_SRC,
+        ], 'dst');
+        $bucket['kv']->createOrUpdateBucket(['mirror' => 'src', 'history' => 5])->await();
+        $bucket['kv']->put('theme', 'blue')->await();
+
+        self::assertSame(['CREATE.KV_dst', 'UPDATE.KV_dst'], array_column(self::streamChangeRequests($bucket['transport']), 'subject'));
+        $writes = implode('', $bucket['transport']->writes);
+        self::assertStringContainsString('PUB $KV.src.theme ', $writes);
+        self::assertStringNotContainsString('PUB $KV.dst.theme', $writes);
+    }
+
     // ─── Key Validation ─────────────────────────────────────────────
 
     public function testPutAcceptsAdr8KeyCharset(): void

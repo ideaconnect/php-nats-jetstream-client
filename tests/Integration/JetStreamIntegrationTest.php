@@ -2667,6 +2667,79 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * updateBucket() changes an existing bucket's config (#388): a bucket created with `history` 1, holding one key
+     * written twice, gets `history` 5 and limit markers of 5 s. getStatus() reports both, and the key's next two
+     * values are kept beside the one it had, so history() gives all three. Runs in both integration stages (2.12 and
+     * 2.14).
+     */
+    public function testJetStreamKeyValueUpdateBucketRaisesTheHistoryAndTurnsOnLimitMarkers(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'upd' . strtolower(bin2hex(random_bytes(2)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $kv = $client->jetStream()->keyValue($bucket);
+        $kv->create(['history' => 1])->await();
+        $kv->put('k', 'v1')->await();
+        $kv->put('k', 'v2')->await();
+
+        $kv->updateBucket(['history' => 5, 'limit_marker_ttl' => 5_000_000_000])->await();
+
+        $status = $kv->getStatus()->await();
+        self::assertSame(5, $status['history']);
+        self::assertSame(5_000_000_000, $status['limit_marker_ttl']);
+
+        $kv->put('k', 'v3')->await();
+        $kv->put('k', 'v4')->await();
+
+        $values = array_map(static fn(KeyValueEntry $entry): ?string => $entry->value, $kv->history('k')->await());
+        self::assertSame(['v2', 'v3', 'v4'], $values);
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
+     * An update of a mirror bucket without `mirror` (#388) promotes the mirror to a standalone bucket on nats-server
+     * 2.12 and later, as the README says: afterwards its config has no `mirror` and the bucket's own subjects, and
+     * the handle's writes land in the bucket itself. Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueUpdateBucketWithoutTheMirrorPromotesTheMirror(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(2)));
+        $originBucket = 'org' . $suffix;
+        $mirrorBucket = 'mir' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $origin = $js->keyValue($originBucket);
+        $origin->create()->await();
+        $mirror = $js->keyValue($mirrorBucket);
+        $mirror->create(['mirror' => $originBucket])->await();
+        self::assertSame('KV_' . $originBucket, $js->getStream('KV_' . $mirrorBucket)->await()->raw['config']['mirror']['name'] ?? null);
+
+        $mirror->updateBucket(['history' => 5])->await();
+
+        $config = $js->getStream('KV_' . $mirrorBucket)->await()->raw['config'] ?? [];
+        self::assertIsArray($config);
+        self::assertArrayNotHasKey('mirror', $config);
+        self::assertSame(['$KV.' . $mirrorBucket . '.>'], $config['subjects'] ?? null);
+
+        $ack = $mirror->put('k', 'own')->await();
+        self::assertSame('KV_' . $mirrorBucket, $ack->stream);
+        self::assertSame('own', $mirror->get('k')->await()?->value);
+
+        $mirror->deleteBucket()->await();
+        $origin->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies multiple KV watchers observe the same updates concurrently.
      */
     public function testJetStreamKeyValueConcurrentWatchers(): void
