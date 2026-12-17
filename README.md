@@ -650,17 +650,16 @@ $consumerInfo = $js->getConsumer('ORDERS', 'PROC')->await();
 echo $consumerInfo->streamName . PHP_EOL;
 echo $consumerInfo->name . PHP_EOL;
 
-$js->deleteConsumer('ORDERS', 'PROC')->await();
-$js->deleteStream('ORDERS')->await();
-$client->disconnect()->await();
-```
-
-A config read with `getStream()` can be sent back as it is, with one field changed, through `updateStream()`: the client casts the server's own `consumer_limits` (always `{}`) back to a JSON object on the wire, so the rest of the read config travels unchanged (#387).
-
-```php
+// A config read with getStream() can be sent back as it is, with one field changed, through
+// updateStream(): the client casts the server's own consumer_limits (always {}) back to a JSON
+// object on the wire, so the rest of the read config travels unchanged (#387).
 $config = $js->getStream('ORDERS')->await()->raw['config'];
 $config['max_msgs'] = 100;
 $js->updateStream('ORDERS', $config)->await();
+
+$js->deleteConsumer('ORDERS', 'PROC')->await();
+$js->deleteStream('ORDERS')->await();
+$client->disconnect()->await();
 ```
 
 Idempotent upserts are available when you do not want to branch on "exists vs. not": `createOrUpdateStream()` creates the stream or falls back to updating it when the name is already in use, and `addOrUpdateConsumer()` creates or updates a durable consumer. Both mirror nats.go / nats.java `CreateOrUpdateStream` / `CreateOrUpdateConsumer`.

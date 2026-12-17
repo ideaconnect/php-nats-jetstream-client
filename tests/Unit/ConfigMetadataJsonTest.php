@@ -401,7 +401,8 @@ final class ConfigMetadataJsonTest extends TestCase
     }
 
     /**
-     * The read-modify-write flow the README documents (`README.md:624`): a `STREAM.INFO` reply's
+     * The read-modify-write flow the README documents (the "JetStream Stream Update and Consumer Info"
+     * section): a `STREAM.INFO` reply's
      * `"consumer_limits":{}` decodes to a PHP `[]` ({@see \IDCT\NATS\JetStream\Models\StreamInfo::fromArray()}),
      * and sending `raw['config']` back through `updateStream()` with one field changed must not turn that `[]`
      * back into a wire list (#387).

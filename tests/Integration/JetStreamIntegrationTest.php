@@ -196,8 +196,9 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
-     * Verifies the read-modify-write flow the README documents (`README.md:624`): a config read with
-     * getStream() is sent back as it is, with one field changed, through updateStream(). The server
+     * Verifies the read-modify-write flow the README documents (the "JetStream Stream Update and
+     * Consumer Info" section): a config read with getStream() is sent back as it is, with one field
+     * changed, through updateStream(). The server
      * always returns `consumer_limits` as `{}`, which json_decode() turns into a PHP `[]`; sending that
      * back unchanged used to fail with err_code 10025 (#387). Needs no version gate: it passed on
      * nats-server 2.10 through 2.15 with the fix and failed on all of them without it, so it runs in both
