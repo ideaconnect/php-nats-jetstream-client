@@ -18,6 +18,17 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.50.1] - 2026-12-17
+
+### Fixed
+
+- `[bugfix]` `updateStream()`, `createStream()`, `addStream()` and `createOrUpdateStream()` sent an empty
+  `consumer_limits` read back from `getStream()`'s config as a JSON list, so the usual read-modify-write of a
+  stream's config (read it, change one field, send it back) failed with err_code 10025 on every nats-server
+  release 2.10 through 2.15 (#387). `requestStreamChange()` now casts a `consumer_limits` that is exactly an
+  empty PHP array to a JSON object, mirroring the existing `metadata` fix (#299); a non-empty list is left
+  unchanged, since every tested release either drops a cast one silently or refuses it with `unknown field`.
+
 ## [2.50.0] - 2026-12-17
 
 ### Added

@@ -269,4 +269,167 @@ final class ConfigMetadataJsonTest extends TestCase
 
         self::assertSame([], $array['metadata']);
     }
+
+    /**
+     * #387: the three public paths that build a stream config and send it with a `consumer_limits` value,
+     * each as a closure taking the JetStream context and the value to apply. The consumer path is out of
+     * scope: no durable consumer config field comes back from the server as `{}` (measured), so
+     * `addConsumer()`/`createConsumer()` need nothing here.
+     *
+     * @return iterable<string,array{\Closure(JetStreamContext,mixed):\Amp\Future<mixed>}>
+     */
+    public static function consumerLimitsPaths(): iterable
+    {
+        yield 'addStream set(consumer_limits)' => [
+            static fn(JetStreamContext $js, mixed $consumerLimits) => $js->addStream(
+                StreamConfiguration::create('ORDERS')->subjects('orders.>')->set('consumer_limits', $consumerLimits),
+            ),
+        ];
+        yield 'createStream' => [
+            static fn(JetStreamContext $js, mixed $consumerLimits) => $js->createStream('ORDERS', ['orders.>'], ['consumer_limits' => $consumerLimits]),
+        ];
+        yield 'updateStream' => [
+            static fn(JetStreamContext $js, mixed $consumerLimits) => $js->updateStream('ORDERS', ['subjects' => ['orders.>'], 'consumer_limits' => $consumerLimits]),
+        ];
+    }
+
+    /**
+     * The `consumer_limits` shapes measured against nats-server 2.10 through 2.15 (#387): an empty PHP array
+     * - what `getStream()->raw['config']['consumer_limits']` always holds, since the server's own `{}`
+     * decodes to `[]` - must be cast to a JSON object on the wire. Everything else is already sent unchanged
+     * and must stay that way: a non-empty map, a `stdClass` a caller passed through `set()`, and a list such
+     * as `[10]` (a caller's mistake, not a shape the server ever returns). Unlike `metadata`, a list here is
+     * a guard, not a shape to cast: casting every list, as `withJsonObjectMetadata()` does, would turn `[10]`
+     * into `{"0":10}`, which 2.10/2.11 accept and silently drop and 2.12+ refuse with `unknown field "0"`;
+     * left as a list it is refused loudly by every release, as it is today.
+     *
+     * @return iterable<string,array{mixed,string}>
+     */
+    public static function consumerLimitsShapes(): iterable
+    {
+        yield 'empty' => [[], '{}'];
+        yield 'non-empty map' => [['max_ack_pending' => 10], '{"max_ack_pending":10}'];
+        yield 'stdClass' => [(object) ['max_ack_pending' => 10], '{"max_ack_pending":10}'];
+        yield 'a list' => [[10], '[10]'];
+    }
+
+    /**
+     * @return iterable<string,array{\Closure(JetStreamContext,mixed):\Amp\Future<mixed>,mixed,string}>
+     */
+    public static function consumerLimitsPathsTimesShapes(): iterable
+    {
+        foreach (self::consumerLimitsPaths() as $pathLabel => [$call]) {
+            foreach (self::consumerLimitsShapes() as $shapeLabel => [$consumerLimits, $expectedJson]) {
+                yield $pathLabel . ' / ' . $shapeLabel => [$call, $consumerLimits, $expectedJson];
+            }
+        }
+    }
+
+    /**
+     * @param \Closure(JetStreamContext,mixed):\Amp\Future<mixed> $call
+     */
+    #[DataProvider('consumerLimitsPathsTimesShapes')]
+    public function testConsumerLimitsSerializesAsDescribed(\Closure $call, mixed $consumerLimits, string $expectedJson): void
+    {
+        [$js, $transport] = $this->jetStreamContext();
+
+        $call($js, $consumerLimits)->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertStringContainsString('"consumer_limits":' . $expectedJson, $writes);
+    }
+
+    /**
+     * A `consumer_limits` key that is simply absent must stay absent: the fix only casts a key that is
+     * present and exactly `[]` (#387's "a missing key" case, mirroring `withJsonObjectMetadata()`'s own
+     * guard for `metadata`). A broken `?? null` precedence that treats the missing key as `null !== []`
+     * (true) would add `"consumer_limits":{}` to every create/update that never asked for it.
+     *
+     * @return iterable<string,array{\Closure(JetStreamContext):\Amp\Future<mixed>}>
+     */
+    public static function consumerLimitsAbsentPaths(): iterable
+    {
+        yield 'addStream without consumer_limits' => [
+            static fn(JetStreamContext $js) => $js->addStream(StreamConfiguration::create('ORDERS')->subjects('orders.>')),
+        ];
+        yield 'createStream without consumer_limits' => [
+            static fn(JetStreamContext $js) => $js->createStream('ORDERS', ['orders.>']),
+        ];
+        yield 'updateStream without consumer_limits' => [
+            static fn(JetStreamContext $js) => $js->updateStream('ORDERS', ['subjects' => ['orders.>']]),
+        ];
+    }
+
+    /**
+     * @param \Closure(JetStreamContext):\Amp\Future<mixed> $call
+     */
+    #[DataProvider('consumerLimitsAbsentPaths')]
+    public function testConsumerLimitsAbsentKeyIsNotAdded(\Closure $call): void
+    {
+        [$js, $transport] = $this->jetStreamContext();
+
+        $call($js)->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertStringNotContainsString('consumer_limits', $writes);
+    }
+
+    /**
+     * `createOrUpdateStream()`'s CREATE-then-UPDATE fallback (#44) sends the caller's config twice: an empty
+     * `consumer_limits` must be cast to `{}` on both requests, and no write may hold `"consumer_limits":[]`
+     * (#387). A plain "the writes contain `{}`" would pass a fix placed in `updateStream()` only.
+     */
+    public function testCreateOrUpdateStreamFallbackCastsConsumerLimitsOnBothRequests(): void
+    {
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $createErr = '{"error":{"code":400,"err_code":10058,"description":"stream name already in use"}}';
+        $updateOk = '{"config":{"name":"ORDERS"}}';
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createErr), $createErr),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($updateOk), $updateOk),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $client->jetStream()->createOrUpdateStream('ORDERS', ['orders.>'], ['consumer_limits' => []])->await();
+
+        // writes: [0]=CONNECT [1]=PING [2]=mux SUB [3]=CREATE PUB [4]=UPDATE PUB (no per-request SUB/UNSUB).
+        self::assertStringContainsString('"consumer_limits":{}', $transport->writes[3]);
+        self::assertStringContainsString('"consumer_limits":{}', $transport->writes[4]);
+        self::assertStringNotContainsString('"consumer_limits":[]', implode('', $transport->writes));
+    }
+
+    /**
+     * The read-modify-write flow the README documents (the "JetStream Stream Update and Consumer Info"
+     * section): a `STREAM.INFO` reply's
+     * `"consumer_limits":{}` decodes to a PHP `[]` ({@see \IDCT\NATS\JetStream\Models\StreamInfo::fromArray()}),
+     * and sending `raw['config']` back through `updateStream()` with one field changed must not turn that `[]`
+     * back into a wire list (#387).
+     */
+    public function testReadModifyWriteRoundTripsConsumerLimitsAsJsonObject(): void
+    {
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $info = '{"config":{"name":"ORDERS","subjects":["orders.>"],"max_msgs":-1,"consumer_limits":{}}}';
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($info), $info),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($info), $info),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+        $js = $client->jetStream();
+
+        $fetched = $js->getStream('ORDERS')->await();
+        /** @var array<string,mixed> $config */
+        $config = is_array($fetched->raw['config'] ?? null) ? $fetched->raw['config'] : [];
+        self::assertSame([], $config['consumer_limits'] ?? null);
+
+        $config['max_msgs'] = 100;
+        $js->updateStream('ORDERS', $config)->await();
+
+        $writes = implode('', $transport->writes);
+        self::assertStringContainsString('"max_msgs":100', $writes);
+        self::assertStringContainsString('"consumer_limits":{}', $writes);
+    }
 }

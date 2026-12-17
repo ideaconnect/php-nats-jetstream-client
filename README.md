@@ -625,7 +625,7 @@ $client->disconnect()->await();
 
 > 📄 **Runnable example:** [`examples/stream-update-and-consumer-info.php`](examples/stream-update-and-consumer-info.php)
 
-_Verified by: [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testUpdateStream`, `testConsumerCrud`); [JetStreamIntegrationTest::testJetStreamUpdateStreamConfiguration](tests/Integration/JetStreamIntegrationTest.php); [features/jetstream-core/management.feature](features/jetstream-core/management.feature)._
+_Verified by: [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testUpdateStream`, `testConsumerCrud`); [ConfigMetadataJsonTest](tests/Unit/ConfigMetadataJsonTest.php) (`testConsumerLimitsSerializesAsDescribed`, `testCreateOrUpdateStreamFallbackCastsConsumerLimitsOnBothRequests`, `testReadModifyWriteRoundTripsConsumerLimitsAsJsonObject`); [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamUpdateStreamConfiguration`, `testJetStreamUpdateStreamWithAReadBackConfiguration`); [features/jetstream-core/management.feature](features/jetstream-core/management.feature)._
 
 ```php
 <?php
@@ -649,6 +649,13 @@ $consumerInfo = $js->getConsumer('ORDERS', 'PROC')->await();
 
 echo $consumerInfo->streamName . PHP_EOL;
 echo $consumerInfo->name . PHP_EOL;
+
+// A config read with getStream() can be sent back as it is, with one field changed, through
+// updateStream(): the client casts the server's own consumer_limits (always {}) back to a JSON
+// object on the wire, so the rest of the read config travels unchanged (#387).
+$config = $js->getStream('ORDERS')->await()->raw['config'];
+$config['max_msgs'] = 100;
+$js->updateStream('ORDERS', $config)->await();
 
 $js->deleteConsumer('ORDERS', 'PROC')->await();
 $js->deleteStream('ORDERS')->await();
