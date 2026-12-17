@@ -7,7 +7,8 @@ namespace IDCT\NATS\JetStream\ObjectStore;
 /**
  * Typed configuration for an Object Store bucket, mirroring nats.go `ObjectStoreConfig` /
  * nats.java `ObjectStoreConfiguration`. Maps semantic fields to the backing stream config that
- * {@see ObjectStoreBucket::create()} accepts.
+ * {@see ObjectStoreBucket::create()}, {@see ObjectStoreBucket::updateBucket()} and
+ * {@see ObjectStoreBucket::createOrUpdateBucket()} accept.
  */
 final class ObjectStoreConfig
 {

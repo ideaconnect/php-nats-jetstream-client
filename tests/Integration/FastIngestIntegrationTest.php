@@ -403,6 +403,38 @@ final class FastIngestIntegrationTest extends TestCase
     }
 
     /**
+     * #390: updateBucket() takes the whole config, `allow_batched` included. An update without it turns fast ingest off
+     * on a bucket created with it, so a fast upload is then refused with 10205; an update with `allowBatched: true`
+     * turns it back on, and a fast upload reads back.
+     */
+    public function testUpdateBucketWithoutAllowBatchedTurnsFastIngestOffAndWithItBackOn(): void
+    {
+        $js = $this->fastIngestServer();
+        $bucket = $this->bucket($js, allowBatched: true);
+
+        $bucket->updateBucket(new ObjectStoreConfig(ttlSeconds: 60))->await();
+
+        $config = $js->getStream($bucket->streamName())->await()->raw['config'] ?? null;
+        self::assertIsArray($config);
+        self::assertFalse($config['allow_batched'] ?? false);
+        self::assertSame(60_000_000_000, $config['max_age'] ?? null);
+        try {
+            $bucket->putFast('logo.txt', 'abcdefghij')->await();
+            self::fail('expected the server to refuse the batch');
+        } catch (JetStreamException $e) {
+            self::assertSame(10205, $e->getErrCode(), $e->getMessage());
+        }
+
+        $bucket->updateBucket(new ObjectStoreConfig(ttlSeconds: 60, allowBatched: true))->await();
+
+        $config = $js->getStream($bucket->streamName())->await()->raw['config'] ?? null;
+        self::assertIsArray($config);
+        self::assertTrue($config['allow_batched'] ?? false);
+        $bucket->putFast('logo.txt', 'abcdefghij')->await();
+        self::assertSame('abcdefghij', $bucket->get('logo.txt')->await()?->data);
+    }
+
+    /**
      * #327, on a server older than 2.14 (the 2.12 fixture): a fast upload throws UnsupportedFeatureException and its
      * first chunk, which the server stored as a plain publish, is purged; enableFastIngest() throws
      * UnsupportedFeatureException and leaves the stream without `allow_batched`. The second e2e stage leaves it out.

@@ -104,18 +104,97 @@ final class ObjectStoreBucket
     }
 
     /**
-     * Creates or updates the underlying Object Store stream. Accepts either a raw stream-config array
-     * or a typed {@see ObjectStoreConfig} (#39: TTL / MaxBytes / Storage / Replicas / Placement /
-     * compression).
+     * Creates the underlying Object Store stream for this bucket (STREAM.CREATE). Accepts either a raw stream-config
+     * array or a typed {@see ObjectStoreConfig} (#39: TTL / MaxBytes / Storage / Replicas / Placement /
+     * compression). It never changes an existing bucket: one that exists with another config is refused with err_code
+     * 10058 ("stream name already in use with a different configuration") and stays as it is. To change an existing
+     * bucket's config, use {@see updateBucket()} or {@see createOrUpdateBucket()}, which build their config from the
+     * same options.
+     *
+     * The config is the options over the Object Store defaults (the description "Object Store bucket <name>",
+     * `allow_direct`, `allow_rollup_hdrs` and `discard: new`), which `$options` may override, with the bucket's chunk
+     * and meta subjects.
      *
      * @param array<string,mixed>|ObjectStoreConfig $options
      * @return Future<StreamInfo>
      */
     public function create(array|ObjectStoreConfig $options = []): Future
     {
+        return $this->changeBucket(
+            $options,
+            fn(array $subjects, array $config): Future => $this->jetStream->createStream($this->streamName(), $subjects, $config),
+        );
+    }
+
+    /**
+     * Changes the config of this existing bucket (nats.go `UpdateObjectStore()`, #390): builds the stream config from
+     * `$options` exactly as {@see create()} does (the Object Store defaults and the bucket's chunk and meta subjects)
+     * and sends it as STREAM.UPDATE. A bucket that does not exist is refused with err_code 10059 ("stream not
+     * found"), and nothing is created.
+     *
+     * `$options` is the bucket's whole config, not a patch, as in nats.go: an option left out goes back to create()'s
+     * default (no TTL, no size limit, no compression, the description "Object Store bucket <name>", and no raw
+     * option such as `metadata`), so pass every option the bucket should keep. The server judges what may change, and
+     * its refusal is its JetStreamException with its err_code; the bucket stays as it was. For example another
+     * `storage` is refused with err_code 10052, and so is an update of a memory bucket that leaves `storage` out (the
+     * default is file storage). A sealed bucket refuses every update with err_code 10052 and stays sealed.
+     *
+     * Fast ingest: on nats-server 2.14 and later, an update without `allowBatched: true` (or the option
+     * `allow_batched`) turns fast-ingest batches off on a bucket that has them, and {@see putFast()} and
+     * {@see putStreamFast()} are then refused with err_code 10205. Pass the flag in every update of such a bucket.
+     *
+     * @param array<string,mixed>|ObjectStoreConfig $options
+     * @return Future<StreamInfo>
+     */
+    public function updateBucket(array|ObjectStoreConfig $options = []): Future
+    {
+        return $this->changeBucket(
+            $options,
+            fn(array $subjects, array $config): Future => $this->jetStream->updateStream(
+                $this->streamName(),
+                array_merge($config, ['subjects' => $subjects]),
+            ),
+        );
+    }
+
+    /**
+     * Creates this bucket, or changes its config when it exists (nats.go `CreateOrUpdateObjectStore()`, #390): sends
+     * the config {@see create()} builds from `$options` as STREAM.CREATE and, when the server answers err_code 10058
+     * (the bucket exists with another config), the same config as STREAM.UPDATE
+     * ({@see JetStreamContext::createOrUpdateStream()}). `$options` is the bucket's whole config, and an existing
+     * bucket is changed by the rules of {@see updateBucket()}.
+     *
+     * @param array<string,mixed>|ObjectStoreConfig $options
+     * @return Future<StreamInfo>
+     */
+    public function createOrUpdateBucket(array|ObjectStoreConfig $options = []): Future
+    {
+        return $this->changeBucket(
+            $options,
+            fn(array $subjects, array $config): Future => $this->jetStream->createOrUpdateStream(
+                $this->streamName(),
+                $subjects,
+                $config,
+            ),
+        );
+    }
+
+    /**
+     * Builds the bucket's stream config from `$options` and sends it with `$send`: a typed {@see ObjectStoreConfig}
+     * resolved to its stream fields, over the Object Store defaults, and the bucket's chunk and meta subjects. Shared
+     * by {@see create()}, {@see updateBucket()} and {@see createOrUpdateBucket()}, so that the three never send
+     * different configs for the same options.
+     *
+     * @param array<string,mixed>|ObjectStoreConfig $options
+     * @param \Closure(list<string>, array<string,mixed>): Future<StreamInfo> $send Sends the subjects and the rest of
+     *        the config.
+     * @return Future<StreamInfo>
+     */
+    private function changeBucket(array|ObjectStoreConfig $options, \Closure $send): Future
+    {
         $resolved = $options instanceof ObjectStoreConfig ? $options->toStreamConfig() : $options;
 
-        return async(function () use ($resolved): StreamInfo {
+        return async(function () use ($resolved, $send): StreamInfo {
             $defaults = [
                 'description' => 'Object Store bucket ' . $this->bucket,
                 'allow_direct' => true,
@@ -123,8 +202,7 @@ final class ObjectStoreBucket
                 'discard' => 'new',
             ];
 
-            return $this->jetStream->createStream(
-                $this->streamName(),
+            return $send(
                 [$this->chunkPrefix() . '>', $this->metaPrefix() . '>'],
                 array_merge($defaults, $resolved),
             )->await();
@@ -160,7 +238,8 @@ final class ObjectStoreBucket
      * Allows fast-ingest batches (`allow_batched`, NATS 2.14+) on an existing bucket, which {@see putFast()} and
      * {@see putStreamFast()} need: a read-modify-write of the stream config, as {@see seal()} does. For a new bucket,
      * create() takes the flag ({@see ObjectStoreConfig::$allowBatched}, or the option `allow_batched`); on an existing
-     * one the server refuses create() with a different config (err_code 10058).
+     * one the server refuses create() with a different config (err_code 10058). The other way for an existing bucket is
+     * {@see updateBucket()} with `allowBatched: true`, which sends the bucket's whole config.
      *
      * A server before 2.14 does not know the field: this throws an {@see UnsupportedFeatureException} and the stream
      * is left as it was.
