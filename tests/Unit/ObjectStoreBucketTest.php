@@ -14,6 +14,7 @@ use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ObjectStore\ObjectData;
 use IDCT\NATS\JetStream\ObjectStore\ObjectInfo;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreBucket;
+use IDCT\NATS\JetStream\ObjectStore\ObjectStoreConfig;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreWatchOptions;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
@@ -5539,5 +5540,207 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertStringContainsString('$JS.API.STREAM.UPDATE.OBJ_assets', $transport->writes[4]);
         self::assertStringContainsString('"allow_batched":true', $transport->writes[4]);
         self::assertStringContainsString('"max_bytes":1000', $transport->writes[4]);
+    }
+
+    /**
+     * A STREAM.INFO, STREAM.CREATE or STREAM.UPDATE reply for `assets` whose config holds a TTL of 60 s, 4096 bytes,
+     * compression and fast ingest, the way an existing bucket created with them reads back (#390).
+     */
+    private const ASSETS_WITH_LIMITS = '{"config":{"name":"OBJ_assets","subjects":["$O.assets.C.>","$O.assets.M.>"],'
+        . '"max_age":60000000000,"max_bytes":4096,"compression":"s2","allow_batched":true}}';
+
+    /**
+     * The STREAM.CREATE and STREAM.UPDATE requests written, in write order (#390): the API subject after
+     * `$JS.API.STREAM.` (e.g. `UPDATE.OBJ_assets`) and the config decoded from the body.
+     *
+     * @return list<array{subject: string, config: array<string,mixed>}>
+     */
+    private static function streamChangeRequests(FakeTransport $transport): array
+    {
+        $written = implode('', $transport->writes);
+        preg_match_all('/PUB \$JS\.API\.STREAM\.((?:CREATE|UPDATE)\.\S+) \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+
+        $requests = [];
+        foreach ($heads as $head) {
+            $payload = substr($written, $head[0][1] + strlen($head[0][0]), (int) $head[2][0]);
+            $config = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            self::assertIsArray($config);
+            /** @var array<string,mixed> $config */
+            $requests[] = ['subject' => $head[1][0], 'config' => $config];
+        }
+
+        return $requests;
+    }
+
+    /**
+     * The subjects of the JetStream API requests written, in write order (#390).
+     *
+     * @return list<string>
+     */
+    private static function jetStreamApiRequestSubjects(FakeTransport $transport): array
+    {
+        preg_match_all('/^PUB (\$JS\.API\.\S+) /m', implode('', $transport->writes), $matches);
+
+        return $matches[1];
+    }
+
+    /**
+     * $config with its keys sorted: create() and an update put `name` and `subjects` in different places, so two
+     * configs with equal fields are compared without their key order, but still strictly on types (#390).
+     *
+     * @param array<string,mixed> $config
+     * @return array<string,mixed>
+     */
+    private static function sortedByKey(array $config): array
+    {
+        ksort($config);
+
+        return $config;
+    }
+
+    /**
+     * A connected handle of the bucket `assets` whose requests are answered by $replies (JSON API replies) in order
+     * (#390).
+     *
+     * @param list<string> $replies
+     * @return array{transport: FakeTransport, store: ObjectStoreBucket}
+     */
+    private function storeAnswering(array $replies): array
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, array_map(
+            static fn(string $reply): string => sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($reply), $reply),
+            $replies,
+        ));
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        return ['transport' => $transport, 'store' => $client->jetStream()->objectStore('assets')];
+    }
+
+    /**
+     * The same options as a typed config and as raw stream fields (#390).
+     *
+     * @return iterable<string, array{ObjectStoreConfig|array<string,mixed>}>
+     */
+    public static function ttlSizeAndCompressionOptions(): iterable
+    {
+        yield 'typed config' => [new ObjectStoreConfig(ttlSeconds: 60, maxBytes: 4096, compression: 's2')];
+        yield 'raw stream fields' => [['max_age' => 60_000_000_000, 'max_bytes' => 4096, 'compression' => 's2']];
+    }
+
+    /**
+     * updateBucket() (nats.go UpdateObjectStore, #390) writes exactly one JetStream API request, a STREAM.UPDATE whose
+     * config is the one create() writes for the same options: the bucket's chunk and meta subjects, the Object Store
+     * defaults, and the options.
+     *
+     * @param ObjectStoreConfig|array<string,mixed> $options
+     */
+    #[DataProvider('ttlSizeAndCompressionOptions')]
+    public function testUpdateBucketSendsTheConfigCreateSendsAsOneStreamUpdate(ObjectStoreConfig|array $options): void
+    {
+        $created = $this->storeAnswering([self::ASSETS_WITH_LIMITS]);
+        $created['store']->create($options)->await();
+        $updated = $this->storeAnswering([self::ASSETS_WITH_LIMITS]);
+        $updated['store']->updateBucket($options)->await();
+
+        self::assertSame(['$JS.API.STREAM.UPDATE.OBJ_assets'], self::jetStreamApiRequestSubjects($updated['transport']));
+        $createRequests = self::streamChangeRequests($created['transport']);
+        $updateRequests = self::streamChangeRequests($updated['transport']);
+        self::assertSame(['CREATE.OBJ_assets'], array_column($createRequests, 'subject'));
+        self::assertSame(['UPDATE.OBJ_assets'], array_column($updateRequests, 'subject'));
+        self::assertSame(self::sortedByKey($createRequests[0]['config']), self::sortedByKey($updateRequests[0]['config']));
+
+        $config = $updateRequests[0]['config'];
+        self::assertSame('OBJ_assets', $config['name'] ?? null);
+        self::assertSame(['$O.assets.C.>', '$O.assets.M.>'], $config['subjects'] ?? null);
+        self::assertSame('Object Store bucket assets', $config['description'] ?? null);
+        self::assertSame(true, $config['allow_direct'] ?? null);
+        self::assertSame(true, $config['allow_rollup_hdrs'] ?? null);
+        self::assertSame('new', $config['discard'] ?? null);
+        self::assertSame(60_000_000_000, $config['max_age'] ?? null);
+        self::assertSame(4096, $config['max_bytes'] ?? null);
+        self::assertSame('s2', $config['compression'] ?? null);
+    }
+
+    /**
+     * updateBucket()'s options are the bucket's whole config, not a patch (#390): `new ObjectStoreConfig()` writes no
+     * max_age, max_bytes, compression or allow_batched, although the server's answers carry all four the way the
+     * existing bucket's STREAM.INFO would, and `new ObjectStoreConfig(allowBatched: true)` writes allow_batched true.
+     */
+    public function testUpdateBucketSendsTheWholeConfigNotAPatch(): void
+    {
+        $defaults = $this->storeAnswering([self::ASSETS_WITH_LIMITS, self::ASSETS_WITH_LIMITS]);
+        $defaults['store']->updateBucket(new ObjectStoreConfig())->await();
+        $batched = $this->storeAnswering([self::ASSETS_WITH_LIMITS, self::ASSETS_WITH_LIMITS]);
+        $batched['store']->updateBucket(new ObjectStoreConfig(allowBatched: true))->await();
+
+        $defaultsRequests = self::streamChangeRequests($defaults['transport']);
+        self::assertSame(['UPDATE.OBJ_assets'], array_column($defaultsRequests, 'subject'));
+        $config = $defaultsRequests[0]['config'];
+        self::assertArrayNotHasKey('max_age', $config);
+        self::assertArrayNotHasKey('max_bytes', $config);
+        self::assertArrayNotHasKey('compression', $config);
+        self::assertArrayNotHasKey('allow_batched', $config);
+        self::assertSame('Object Store bucket assets', $config['description'] ?? null);
+
+        $batchedRequests = self::streamChangeRequests($batched['transport']);
+        self::assertSame(['UPDATE.OBJ_assets'], array_column($batchedRequests, 'subject'));
+        self::assertSame(true, $batchedRequests[0]['config']['allow_batched'] ?? null);
+    }
+
+    /**
+     * createOrUpdateBucket() (nats.go CreateOrUpdateObjectStore, #390) writes create()'s config as STREAM.CREATE first
+     * and, when the server answers err_code 10058 (the bucket exists with another config), the same config as
+     * STREAM.UPDATE, with the bucket's own subjects.
+     */
+    public function testCreateOrUpdateBucketSendsTheSameConfigAsStreamUpdateWhenTheBucketExists(): void
+    {
+        $store = $this->storeAnswering([
+            '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}',
+            self::ASSETS_WITH_LIMITS,
+        ]);
+        $store['store']->createOrUpdateBucket(new ObjectStoreConfig(ttlSeconds: 60, maxBytes: 4096, compression: 's2'))->await();
+
+        $requests = self::streamChangeRequests($store['transport']);
+        self::assertSame(['CREATE.OBJ_assets', 'UPDATE.OBJ_assets'], array_column($requests, 'subject'));
+        self::assertSame(self::sortedByKey($requests[0]['config']), self::sortedByKey($requests[1]['config']));
+        self::assertSame(['$O.assets.C.>', '$O.assets.M.>'], $requests[1]['config']['subjects'] ?? null);
+        self::assertSame(true, $requests[1]['config']['allow_rollup_hdrs'] ?? null);
+        self::assertSame(60_000_000_000, $requests[1]['config']['max_age'] ?? null);
+    }
+
+    /**
+     * createOrUpdateBucket() of a bucket the server creates (#390) writes the STREAM.CREATE and nothing else.
+     */
+    public function testCreateOrUpdateBucketOfANewBucketSendsOnlyTheCreate(): void
+    {
+        $store = $this->storeAnswering([self::ASSETS_WITH_LIMITS, self::ASSETS_WITH_LIMITS]);
+        $store['store']->createOrUpdateBucket(new ObjectStoreConfig(ttlSeconds: 60))->await();
+
+        self::assertSame(['$JS.API.STREAM.CREATE.OBJ_assets'], self::jetStreamApiRequestSubjects($store['transport']));
+    }
+
+    /**
+     * updateBucket() of a bucket that does not exist (#390): the server's 404/10059 comes out as its plain
+     * JetStreamException, and the call wrote nothing but the one STREAM.UPDATE, so nothing is created.
+     */
+    public function testUpdateBucketOfAMissingBucketPassesTheServers10059OnAndSendsNothingElse(): void
+    {
+        $store = $this->storeAnswering(['{"error":{"code":404,"err_code":10059,"description":"stream not found"}}']);
+
+        try {
+            $store['store']->updateBucket(new ObjectStoreConfig(ttlSeconds: 60))->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10059, $e->getErrCode());
+        }
+
+        self::assertSame(['$JS.API.STREAM.UPDATE.OBJ_assets'], self::jetStreamApiRequestSubjects($store['transport']));
     }
 }

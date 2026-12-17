@@ -22,6 +22,7 @@ use IDCT\NATS\JetStream\KeyValue\KeyValueEntry;
 use IDCT\NATS\JetStream\KeyValue\KeyWatchOptions;
 use IDCT\NATS\JetStream\ObjectStore\ObjectData;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreBucket;
+use IDCT\NATS\JetStream\ObjectStore\ObjectStoreConfig;
 use IDCT\NATS\JetStream\Schedule;
 use IDCT\NATS\Tests\Support\DroppingTransport;
 use IDCT\NATS\Tests\Support\FrameAtATimeTransport;
@@ -2462,6 +2463,129 @@ final class JetStreamIntegrationTest extends TestCase
         $client->unsubscribe($sid)->await();
         $store->deleteBucket()->await();
         $client->disconnect()->await();
+    }
+
+    /**
+     * updateBucket() changes an existing bucket's config (#390): a bucket holding one object gets a TTL of an hour,
+     * 1 MiB, `s2` and a description of its own. The stream's config then has the four values and the bucket's chunk
+     * and meta subjects, the object reads back, and a put() of the same name and one of a new name are stored and read
+     * back. An update without the subjects would leave every put() without a responder, and one without the Object
+     * Store defaults would refuse the put() of the same name (no rollup); the server accepts both. Runs in both
+     * integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamObjectStoreUpdateBucketChangesTheConfigAndTheBucketStaysWritable(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'osupd' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $store = $js->objectStore($bucket);
+        $store->create()->await();
+
+        try {
+            $store->put('logo.txt', 'v1')->await();
+
+            $store->updateBucket(new ObjectStoreConfig(ttlSeconds: 3600, maxBytes: 1048576, compression: 's2', description: 'updated assets'))->await();
+
+            $config = $js->getStream('OBJ_' . $bucket)->await()->raw['config'] ?? null;
+            self::assertIsArray($config);
+            self::assertSame(3_600_000_000_000, $config['max_age'] ?? null);
+            self::assertSame(1048576, $config['max_bytes'] ?? null);
+            self::assertSame('s2', $config['compression'] ?? null);
+            self::assertSame('updated assets', $config['description'] ?? null);
+            self::assertSame(['$O.' . $bucket . '.C.>', '$O.' . $bucket . '.M.>'], $config['subjects'] ?? null);
+            $before = $store->get('logo.txt')->await();
+            self::assertSame('v1', $before?->data);
+
+            $store->put('logo.txt', 'v2')->await();
+            $store->put('new.txt', 'fresh')->await();
+            $overwritten = $store->get('logo.txt')->await();
+            $added = $store->get('new.txt')->await();
+            self::assertSame('v2', $overwritten?->data);
+            self::assertSame('fresh', $added?->data);
+        } finally {
+            $store->deleteBucket()->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * updateBucket() with another `storage` (#390): the server refuses it with err_code 10052, and the stream's
+     * config is the same as before, the TTL that came with the refused update included. Runs in both integration
+     * stages (2.12 and 2.14).
+     */
+    public function testJetStreamObjectStoreUpdateBucketWithAnotherStorageIsRefused(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'osupd' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $store = $js->objectStore($bucket);
+        $store->create(new ObjectStoreConfig(ttlSeconds: 60))->await();
+
+        try {
+            $before = $js->getStream('OBJ_' . $bucket)->await()->raw['config'] ?? null;
+            self::assertIsArray($before);
+            self::assertSame('file', $before['storage'] ?? null);
+
+            try {
+                $store->updateBucket(new ObjectStoreConfig(ttlSeconds: 120, storage: 'memory'))->await();
+                self::fail('the server must refuse another storage');
+            } catch (JetStreamException $e) {
+                self::assertSame(10052, $e->getErrCode(), $e->getMessage());
+            }
+
+            self::assertSame($before, $js->getStream('OBJ_' . $bucket)->await()->raw['config'] ?? null);
+        } finally {
+            $store->deleteBucket()->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * updateBucket() of a sealed bucket (#390): the server refuses every update with err_code 10052, whether the
+     * update leaves `sealed` out (it would unseal the bucket) or carries `sealed: true` (it would allow deletes
+     * again). The bucket stays sealed, keeps its TTL, and its object reads back. Runs in both integration stages
+     * (2.12 and 2.14).
+     */
+    public function testJetStreamObjectStoreUpdateBucketOfASealedBucketIsRefused(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'osupd' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $store = $js->objectStore($bucket);
+        $store->create()->await();
+
+        try {
+            $store->put('logo.txt', 'v1')->await();
+            self::assertTrue($store->seal()->await());
+
+            foreach ([new ObjectStoreConfig(ttlSeconds: 3600), ['sealed' => true, 'max_age' => 3_600_000_000_000]] as $options) {
+                try {
+                    $store->updateBucket($options)->await();
+                    self::fail('the server must refuse an update of a sealed bucket');
+                } catch (JetStreamException $e) {
+                    self::assertSame(10052, $e->getErrCode(), $e->getMessage());
+                }
+
+                $config = $js->getStream('OBJ_' . $bucket)->await()->raw['config'] ?? null;
+                self::assertIsArray($config);
+                self::assertTrue($config['sealed'] ?? false);
+                self::assertSame(0, $config['max_age'] ?? 0);
+            }
+
+            self::assertSame('v1', $store->get('logo.txt')->await()?->data);
+        } finally {
+            $store->deleteBucket()->await();
+            $client->disconnect()->await();
+        }
     }
 
     /**
