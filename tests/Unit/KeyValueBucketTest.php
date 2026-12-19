@@ -3977,7 +3977,8 @@ final class KeyValueBucketTest extends TestCase
      * outside 1..64, and a non-int `history`, with a plain JetStreamException before sending anything (#393): a
      * negative value and one above 64 are refused rather than mapped like 0, and a string or a float - which the
      * server would otherwise refuse itself (`'5'`, err_code 10025 "invalid JSON") or silently accept (`5.0`, sent
-     * as `5`) - are refused here instead.
+     * as `5`) - are refused here instead. A bool is refused too, which a loose `$history == 0` check (in place of
+     * the `=== 0`/`=== null` one above) would not catch: `false` would then be silently mapped to 1.
      *
      * @return iterable<string, array{string, array<string,mixed>, string}>
      */
@@ -3999,6 +4000,7 @@ final class KeyValueBucketTest extends TestCase
             yield "{$method}() with the raw key at 65" => [$method, ['max_msgs_per_subject' => 65], $outOfRange(65)];
             yield "{$method}() with history '5'" => [$method, ['history' => '5'], $wrongType('string')];
             yield "{$method}() with history 5.0" => [$method, ['history' => 5.0], $wrongType('float')];
+            yield "{$method}() with history false" => [$method, ['history' => false], $wrongType('bool')];
         }
     }
 

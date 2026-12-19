@@ -294,7 +294,7 @@ final class KeyValueBucket
         // and the raw `max_msgs_per_subject` key both land here (mapKvOptions() renames the former),
         // so this one check covers both names for create(), updateBucket() and createOrUpdateBucket().
         // nats.go and async-nats map 0 to 1 the same way and refuse anything above 64 before sending
-        // a request; unlike async-nats, a negative value is refused here rather than mapped to 1,
+        // any stream request; unlike async-nats, a negative value is refused here rather than mapped to 1,
         // since -1 means "unlimited" in a stream config and a caller may ask for it on purpose.
         $history = $config['max_msgs_per_subject'];
         if ($history === null || $history === 0) {

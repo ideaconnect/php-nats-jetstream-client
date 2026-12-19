@@ -34,7 +34,8 @@ of the next release that names the release and the entry it corrects.
 
 - A call that passes `history` (or the raw `max_msgs_per_subject` key) above 64, a negative value, or a non-int such
   as a string or a float (`5.0`, previously sent as `5`) now throws a `JetStreamException` instead of sending it. `0`
-  and `null` still mean `1`, as before.
+  and `null` now mean `1`; before, the server stored them as `-1`, a bucket that keeps every revision of every key
+  (see `### Fixed` above).
 - `updateBucket()` or `createOrUpdateBucket()` with `history` 0 against a bucket an earlier release made with
   `history` 0 now changes it to `1` instead of leaving it at `-1`: on nats-server 2.12 and later the server then drops
   every revision but the newest of each key at once; on 2.10 and 2.11 the older revisions stay until the key's next
