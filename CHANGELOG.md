@@ -23,11 +23,11 @@ of the next release that names the release and the entry it corrects.
 ### Documentation
 
 - `[docs]` The README's "Changing a bucket's config" sections for KV and Object Store did not say that a bucket
-  `nats kv add` of natscli 0.1.5 or earlier made, or `nats object add` made (every natscli release up to 0.5.2), can
+  `nats kv add` of natscli 0.1.6 or earlier made, or `nats object add` made (every natscli release up to 0.5.2), can
   have an empty `placement` (`{}` in its stored config) on nats-server 2.10 and on 2.11.0 to 2.11.8, which this
-  client never sends, so `create()` of such a bucket is refused with err_code 10058 and changes nothing; for Object
-  Store the reverse fails the same way, since `nats object add` of a bucket `create()` made is refused just as it is
-  for a bucket nats.go's `CreateObjectStore` made (#395). Both sections now name the way round
+  client never sends, so `create()` of such a bucket is refused with err_code 10058 and changes nothing; the reverse
+  fails the same way too, since `nats kv add` or `nats object add` of a bucket `create()` made is refused just as it
+  is for a bucket nats.go's `CreateKeyValue` or `CreateObjectStore` made (#395). Both sections now name the way round
   (`create(['placement' => ['cluster' => '']])`), and say that nats-server 2.11.9 and later drop an empty placement,
   also from buckets made before the upgrade, so neither direction needs it there.
 
