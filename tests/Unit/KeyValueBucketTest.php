@@ -974,12 +974,14 @@ final class KeyValueBucketTest extends TestCase
      * the prefixes were applied BEFORE the await and never reset, so after a rejected cross-domain
      * mirror create every put published through the foreign API to the origin bucket and every get
      * read the origin subject - silent write misdirection and read blindness on a bucket whose
-     * create failed.
+     * create failed. The lookup create() makes after the 10058 (#394) finds a bucket without a
+     * description, so the 10058 is the call's answer.
      */
     public function testFailedMirrorCreateLeavesHandleOnPlainBucketSubjects(): void
     {
         $createError = '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}';
         $putAck = '{"stream":"KV_dst","seq":1}';
+        $noDescription = '{"config":{"name":"KV_dst"}}';
 
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
@@ -987,6 +989,7 @@ final class KeyValueBucketTest extends TestCase
         ]);
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createError), $createError),   // STREAM.CREATE -> rejected
+            sprintf("MSG _INBOX.i 1 %d\r\n%s\r\n", strlen($noDescription), $noDescription), // STREAM.INFO: no description (#394)
             sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($putAck), $putAck),             // put ack
             $this->kvDirectReply('$KV.dst.theme', 'blue', 1, 1),                          // Direct Get
         ]);
@@ -3913,6 +3916,187 @@ final class KeyValueBucketTest extends TestCase
         self::assertSame(true, $requests[1]['config']['deny_delete'] ?? null);
     }
 
+    // ─── create() of a bucket that differs only in its description (#394) ─────────────────────────
+
+    /** The server's answer to a STREAM.CREATE of a bucket that exists with another config. */
+    private const NAME_IN_USE = '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}';
+
+    /**
+     * STREAM.INFO of `cfg` as an earlier release of this client made it, with history 5: its default description and
+     * the other fields a real bucket reports.
+     */
+    private const CFG_WITH_THE_OLD_DESCRIPTION = '{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"description":"KV bucket cfg",'
+        . '"retention":"limits","max_consumers":-1,"max_msgs":-1,"max_bytes":-1,"max_age":0,"max_msgs_per_subject":5,'
+        . '"max_msg_size":-1,"storage":"file","num_replicas":1,"duplicate_window":120000000000,"deny_delete":true,'
+        . '"discard":"new","allow_direct":true,"allow_rollup_hdrs":true},"state":{"messages":0}}';
+
+    /** STREAM.INFO of `cfg` as nats.go makes it: no description, history 5. */
+    private const CFG_WITHOUT_A_DESCRIPTION = '{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"retention":"limits",'
+        . '"max_consumers":-1,"max_msgs":-1,"max_bytes":-1,"max_age":0,"max_msgs_per_subject":5,"storage":"file",'
+        . '"num_replicas":1,"duplicate_window":120000000000,"deny_delete":true,"discard":"new","allow_direct":true},'
+        . '"state":{"messages":0}}';
+
+    /** The reply to the STREAM.CREATE sent once more with the bucket's description. */
+    private const CFG_CREATED_WITH_ITS_DESCRIPTION = '{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],'
+        . '"description":"KV bucket cfg","max_msgs_per_subject":5},"state":{"messages":3}}';
+
+    /**
+     * create() without a description of a bucket whose description is the only difference (#394): after the server's
+     * 10058, create() reads the bucket and sends the same STREAM.CREATE once more with the bucket's description and
+     * nothing else changed, never a STREAM.UPDATE, and returns that second reply's StreamInfo. The first request
+     * carries no description at all (nats.go parity: a new bucket gets none).
+     */
+    public function testCreateOfABucketThatDiffersOnlyInItsDescriptionSendsTheCreateOnceMoreWithThatDescription(): void
+    {
+        $bucket = $this->bucketAnswering([self::NAME_IN_USE, self::CFG_WITH_THE_OLD_DESCRIPTION, self::CFG_CREATED_WITH_ITS_DESCRIPTION]);
+        $info = $bucket['kv']->create(['history' => 5])->await();
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_cfg', '$JS.API.STREAM.INFO.KV_cfg', '$JS.API.STREAM.CREATE.KV_cfg'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertArrayNotHasKey('description', $requests[0]['config']);
+        self::assertSame(
+            self::sortedByKey(array_merge($requests[0]['config'], ['description' => 'KV bucket cfg'])),
+            self::sortedByKey($requests[1]['config']),
+        );
+        self::assertSame(json_decode(self::CFG_CREATED_WITH_ITS_DESCRIPTION, true, 16, JSON_THROW_ON_ERROR), $info->raw);
+    }
+
+    /**
+     * create() of a bucket that differs in more than its description (#394): the STREAM.CREATE sent once more with the
+     * bucket's description is refused with 10058 as well, and that refusal is the call's answer, a plain
+     * JetStreamException. Nothing else is sent.
+     */
+    public function testCreateOfABucketThatDiffersInMoreThanItsDescriptionThrowsTheSecondRefusal(): void
+    {
+        $bucket = $this->bucketAnswering([self::NAME_IN_USE, self::CFG_WITH_THE_OLD_DESCRIPTION, self::NAME_IN_USE]);
+
+        try {
+            $bucket['kv']->create()->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_cfg', '$JS.API.STREAM.INFO.KV_cfg', '$JS.API.STREAM.CREATE.KV_cfg'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+    }
+
+    /**
+     * create() with a description of its own (#394): the caller asked for that description, so the server's 10058 is
+     * the answer at once. The bucket is not read and no second create is sent.
+     */
+    public function testCreateWithADescriptionOfItsOwnThrowsTheRefusalWithoutALookup(): void
+    {
+        $bucket = $this->bucketAnswering([self::NAME_IN_USE, self::CFG_WITH_THE_OLD_DESCRIPTION, self::CFG_CREATED_WITH_ITS_DESCRIPTION]);
+
+        try {
+            $bucket['kv']->create(['description' => 'mine'])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(['$JS.API.STREAM.CREATE.KV_cfg'], self::jetStreamApiRequestSubjects($bucket['transport']));
+    }
+
+    /**
+     * create() of a bucket that has no description (#394): its description cannot be what differs, so a second create
+     * would get the same answer. The call throws the 10058 after the lookup and sends nothing else.
+     */
+    public function testCreateOfABucketWithoutADescriptionThrowsTheRefusalAfterTheLookup(): void
+    {
+        $bucket = $this->bucketAnswering([self::NAME_IN_USE, self::CFG_WITHOUT_A_DESCRIPTION, self::CFG_CREATED_WITH_ITS_DESCRIPTION]);
+
+        try {
+            $bucket['kv']->create()->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_cfg', '$JS.API.STREAM.INFO.KV_cfg'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+    }
+
+    /**
+     * create() whose lookup of the existing bucket is refused (#394; here 404/10059, the bucket deleted in between):
+     * the call throws the create's 10058, not the lookup's error, and sends nothing else.
+     */
+    public function testCreateWhoseLookupIsRefusedThrowsTheFirstRefusal(): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::NAME_IN_USE,
+            '{"error":{"code":404,"err_code":10059,"description":"stream not found"}}',
+            self::CFG_CREATED_WITH_ITS_DESCRIPTION,
+        ]);
+
+        try {
+            $bucket['kv']->create()->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_cfg', '$JS.API.STREAM.INFO.KV_cfg'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+    }
+
+    /**
+     * create() and updateBucket() without options send no `description` key (#394, nats.go parity: nats.go sends the
+     * caller's description, empty by default, and leaves an empty one out). An update therefore clears the
+     * description an earlier release of this client gave the bucket.
+     */
+    public function testCreateAndUpdateBucketWithoutADescriptionSendNone(): void
+    {
+        $created = $this->bucketAnswering([self::CFG_CREATED_WITH_ITS_DESCRIPTION]);
+        $created['kv']->create()->await();
+        $updated = $this->bucketAnswering([self::CFG_CREATED_WITH_ITS_DESCRIPTION]);
+        $updated['kv']->updateBucket()->await();
+
+        $createRequests = self::streamChangeRequests($created['transport']);
+        $updateRequests = self::streamChangeRequests($updated['transport']);
+        self::assertSame(['CREATE.KV_cfg'], array_column($createRequests, 'subject'));
+        self::assertSame(['UPDATE.KV_cfg'], array_column($updateRequests, 'subject'));
+        self::assertArrayNotHasKey('description', $createRequests[0]['config']);
+        self::assertArrayNotHasKey('description', $updateRequests[0]['config']);
+    }
+
+    /**
+     * create() of a mirror bucket accepted at the second STREAM.CREATE (#394): the handle's prefixes come from the
+     * request that succeeded, so a put() afterwards writes through to the origin `src`, as after a create() accepted
+     * at once.
+     */
+    public function testCreateOfAMirrorAcceptedAtTheSecondCreateWritesThroughToTheOrigin(): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::NAME_IN_USE,
+            '{"config":{"name":"KV_dst","description":"KV bucket dst","mirror":{"name":"KV_src"}}}',
+            self::MIRROR_DST_CONFIRMED,
+            self::PUT_ACK_FROM_SRC,
+        ], 'dst');
+
+        $bucket['kv']->create(['mirror' => 'src'])->await();
+        $bucket['kv']->put('theme', 'blue')->await();
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_dst', '$JS.API.STREAM.INFO.KV_dst', '$JS.API.STREAM.CREATE.KV_dst'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+        $writes = implode('', $bucket['transport']->writes);
+        self::assertStringContainsString('PUB $KV.src.theme ', $writes);
+        self::assertStringNotContainsString('PUB $KV.dst.theme', $writes);
+    }
+
     /**
      * updateBucket() of a bucket that does not exist (#388): the server's 404/10059 comes out as its plain
      * JetStreamException, and the call sent nothing but the one STREAM.UPDATE, so nothing is created.
@@ -6339,13 +6523,15 @@ final class KeyValueBucketTest extends TestCase
      * atomic with the re-apply AFTER the successful await, so a rejected re-create cannot blind a
      * working mirror handle (reads at the wrong subjects, writes into a stream that ingests
      * nothing). Complements testFailedMirrorCreateLeavesHandleOnPlainBucketSubjects, which pins the
-     * fresh-handle side.
+     * fresh-handle side. The lookup create() makes after the 10058 (#394) finds a bucket without a
+     * description, so the 10058 is the call's answer.
      */
     public function testFailedRecreateKeepsConfirmedMirrorPrefixes(): void
     {
         $createReply = '{"config":{"name":"KV_dst"}}';
         $createError = '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}';
         $putAck = '{"stream":"KV_src","seq":3}';
+        $noDescription = '{"config":{"name":"KV_dst"}}';
 
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
@@ -6354,6 +6540,7 @@ final class KeyValueBucketTest extends TestCase
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createReply), $createReply),    // create #1 -> confirmed
             sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($createError), $createError),    // create #2 -> rejected
+            sprintf("MSG _INBOX.i 1 %d\r\n%s\r\n", strlen($noDescription), $noDescription), // STREAM.INFO: no description (#394)
             sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($putAck), $putAck),              // put ack
             $this->kvDirectReply('$KV.src.cache', 'warm', 3, 1),                           // Direct Get
         ]);
