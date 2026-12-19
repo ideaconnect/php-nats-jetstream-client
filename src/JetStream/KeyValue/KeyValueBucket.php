@@ -14,6 +14,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
+use IDCT\NATS\JetStream\CreatesBucketStreams;
 use IDCT\NATS\JetStream\DecodesApiErrors;
 use IDCT\NATS\JetStream\JetStreamApi;
 use IDCT\NATS\JetStream\JetStreamContext;
@@ -32,6 +33,7 @@ use function Amp\delay;
  */
 final class KeyValueBucket
 {
+    use CreatesBucketStreams;
     use DecodesApiErrors;
 
     /**
@@ -108,6 +110,14 @@ final class KeyValueBucket
      * that drops the fields (before 2.11) fails the call with an UnsupportedFeatureException, and the bucket exists
      * without markers.
      *
+     * A new bucket gets no description unless `$options` gives one, as in nats.go, so that nats.go's `CreateKeyValue`
+     * and `nats kv add` accept a bucket this client made. An existing bucket that differs only in its description is
+     * accepted when `$options` has no `description` (#394), whether another client or an earlier release of this one
+     * (which gave every bucket the description "KV bucket <name>") made it: on err_code 10058, create() reads the
+     * bucket (STREAM.INFO) and, when it has a description, sends the same STREAM.CREATE once more with that
+     * description and nothing else changed. The server judges every other field again, so a bucket with another config
+     * is still refused with 10058 and stays as it is. A `description` in `$options` must match the bucket's.
+     *
      * @param array<string,mixed> $options
      * @return Future<StreamInfo>
      */
@@ -115,7 +125,12 @@ final class KeyValueBucket
     {
         return $this->changeBucket(
             $options,
-            fn(array $subjects, array $config): Future => $this->jetStream->createStream($this->streamName(), $subjects, $config),
+            fn(array $subjects, array $config): Future => $this->createBucketStream(
+                $this->jetStream,
+                $this->streamName(),
+                $subjects,
+                $config,
+            ),
         );
     }
 
@@ -126,8 +141,10 @@ final class KeyValueBucket
      * refused with err_code 10059 ("stream not found"), and nothing is created.
      *
      * `$options` is the bucket's whole config, not a patch, as in nats.go: an option left out goes back to create()'s
-     * default (`history` back to 1, no `ttl`, no markers), so pass every option the bucket should keep. The server
-     * judges what may change, and its refusal is its JetStreamException with its err_code; the bucket stays as it was.
+     * default (`history` back to 1, no `ttl`, no markers, no description), so pass every option the bucket should keep.
+     * A `description` left out clears the bucket's, the description "KV bucket <name>" that an earlier release of this
+     * client gave every bucket included, as nats.go's `UpdateKeyValue` does (#394). The server judges what may change,
+     * and its refusal is its JetStreamException with its err_code; the bucket stays as it was.
      * For example another `storage` and `deny_delete: false` are refused with err_code 10052, and a mirror of another
      * origin with 10055.
      *
@@ -236,7 +253,6 @@ final class KeyValueBucket
     private function bucketStreamConfig(array $options): array
     {
         $defaults = [
-            'description' => 'KV bucket ' . $this->bucket,
             'max_msgs_per_subject' => 1,
             'allow_direct' => true,
             'allow_rollup_hdrs' => true,

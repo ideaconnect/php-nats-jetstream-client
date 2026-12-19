@@ -5636,7 +5636,7 @@ final class ObjectStoreBucketTest extends TestCase
     /**
      * updateBucket() (nats.go UpdateObjectStore, #390) writes exactly one JetStream API request, a STREAM.UPDATE whose
      * config is the one create() writes for the same options: the bucket's chunk and meta subjects, the Object Store
-     * defaults, and the options.
+     * defaults, and the options, with no description (#394).
      *
      * @param ObjectStoreConfig|array<string,mixed> $options
      */
@@ -5658,7 +5658,7 @@ final class ObjectStoreBucketTest extends TestCase
         $config = $updateRequests[0]['config'];
         self::assertSame('OBJ_assets', $config['name'] ?? null);
         self::assertSame(['$O.assets.C.>', '$O.assets.M.>'], $config['subjects'] ?? null);
-        self::assertSame('Object Store bucket assets', $config['description'] ?? null);
+        self::assertArrayNotHasKey('description', $config);
         self::assertSame(true, $config['allow_direct'] ?? null);
         self::assertSame(true, $config['allow_rollup_hdrs'] ?? null);
         self::assertSame('new', $config['discard'] ?? null);
@@ -5669,8 +5669,9 @@ final class ObjectStoreBucketTest extends TestCase
 
     /**
      * updateBucket()'s options are the bucket's whole config, not a patch (#390): `new ObjectStoreConfig()` writes no
-     * max_age, max_bytes, compression or allow_batched, although the server's answers carry all four the way the
-     * existing bucket's STREAM.INFO would, and `new ObjectStoreConfig(allowBatched: true)` writes allow_batched true.
+     * max_age, max_bytes, compression, allow_batched or description (#394), although the server's answers carry the
+     * first four the way the existing bucket's STREAM.INFO would, and `new ObjectStoreConfig(allowBatched: true)`
+     * writes allow_batched true.
      */
     public function testUpdateBucketSendsTheWholeConfigNotAPatch(): void
     {
@@ -5686,7 +5687,7 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertArrayNotHasKey('max_bytes', $config);
         self::assertArrayNotHasKey('compression', $config);
         self::assertArrayNotHasKey('allow_batched', $config);
-        self::assertSame('Object Store bucket assets', $config['description'] ?? null);
+        self::assertArrayNotHasKey('description', $config);
 
         $batchedRequests = self::streamChangeRequests($batched['transport']);
         self::assertSame(['UPDATE.OBJ_assets'], array_column($batchedRequests, 'subject'));
@@ -5712,6 +5713,162 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertSame(['$O.assets.C.>', '$O.assets.M.>'], $requests[1]['config']['subjects'] ?? null);
         self::assertSame(true, $requests[1]['config']['allow_rollup_hdrs'] ?? null);
         self::assertSame(60_000_000_000, $requests[1]['config']['max_age'] ?? null);
+    }
+
+    // ─── create() of a bucket that differs only in its description (#394) ─────────────────────────
+
+    /** The server's answer to a STREAM.CREATE of a bucket that exists with another config. */
+    private const NAME_IN_USE = '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}';
+
+    /**
+     * STREAM.INFO of `assets` as an earlier release of this client made it, with `max_bytes` 4096: its default
+     * description and the other fields a real bucket reports.
+     */
+    private const ASSETS_WITH_THE_OLD_DESCRIPTION = '{"config":{"name":"OBJ_assets","subjects":["$O.assets.C.>","$O.assets.M.>"],'
+        . '"description":"Object Store bucket assets","retention":"limits","max_consumers":-1,"max_msgs":-1,'
+        . '"max_bytes":4096,"max_age":0,"max_msgs_per_subject":-1,"max_msg_size":-1,"storage":"file","num_replicas":1,'
+        . '"duplicate_window":120000000000,"discard":"new","allow_direct":true,"allow_rollup_hdrs":true},"state":{"messages":0}}';
+
+    /** STREAM.INFO of `assets` as nats.go makes it: no description. */
+    private const ASSETS_WITHOUT_A_DESCRIPTION = '{"config":{"name":"OBJ_assets","subjects":["$O.assets.C.>","$O.assets.M.>"],'
+        . '"retention":"limits","max_bytes":4096,"storage":"file","num_replicas":1,"discard":"new","allow_direct":true,'
+        . '"allow_rollup_hdrs":true},"state":{"messages":0}}';
+
+    /** The reply to the STREAM.CREATE sent once more with the bucket's description. */
+    private const ASSETS_CREATED_WITH_ITS_DESCRIPTION = '{"config":{"name":"OBJ_assets","subjects":["$O.assets.C.>","$O.assets.M.>"],'
+        . '"description":"Object Store bucket assets","max_bytes":4096},"state":{"messages":2}}';
+
+    /**
+     * create() without a description of a bucket whose description is the only difference (#394): after the server's
+     * 10058, create() reads the bucket and sends the same STREAM.CREATE once more with the bucket's description and
+     * nothing else changed, never a STREAM.UPDATE, and returns that second reply's StreamInfo. The first request
+     * carries no description at all (nats.go parity: a new bucket gets none).
+     */
+    public function testCreateOfABucketThatDiffersOnlyInItsDescriptionSendsTheCreateOnceMoreWithThatDescription(): void
+    {
+        $store = $this->storeAnswering([self::NAME_IN_USE, self::ASSETS_WITH_THE_OLD_DESCRIPTION, self::ASSETS_CREATED_WITH_ITS_DESCRIPTION]);
+        $info = $store['store']->create(new ObjectStoreConfig(maxBytes: 4096))->await();
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.OBJ_assets', '$JS.API.STREAM.INFO.OBJ_assets', '$JS.API.STREAM.CREATE.OBJ_assets'],
+            self::jetStreamApiRequestSubjects($store['transport']),
+        );
+        $requests = self::streamChangeRequests($store['transport']);
+        self::assertArrayNotHasKey('description', $requests[0]['config']);
+        self::assertSame(
+            self::sortedByKey(array_merge($requests[0]['config'], ['description' => 'Object Store bucket assets'])),
+            self::sortedByKey($requests[1]['config']),
+        );
+        self::assertSame(json_decode(self::ASSETS_CREATED_WITH_ITS_DESCRIPTION, true, 16, JSON_THROW_ON_ERROR), $info->raw);
+    }
+
+    /**
+     * create() of a bucket that differs in more than its description (#394): the STREAM.CREATE sent once more with the
+     * bucket's description is refused with 10058 as well, and that refusal is the call's answer, a plain
+     * JetStreamException. Nothing else is sent.
+     */
+    public function testCreateOfABucketThatDiffersInMoreThanItsDescriptionThrowsTheSecondRefusal(): void
+    {
+        $store = $this->storeAnswering([self::NAME_IN_USE, self::ASSETS_WITH_THE_OLD_DESCRIPTION, self::NAME_IN_USE]);
+
+        try {
+            $store['store']->create()->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.OBJ_assets', '$JS.API.STREAM.INFO.OBJ_assets', '$JS.API.STREAM.CREATE.OBJ_assets'],
+            self::jetStreamApiRequestSubjects($store['transport']),
+        );
+    }
+
+    /**
+     * create() with a description of its own (#394), as a typed config and as a raw array: the caller asked for that
+     * description, so the server's 10058 is the answer at once. The bucket is not read and no second create is sent.
+     */
+    public function testCreateWithADescriptionOfItsOwnThrowsTheRefusalWithoutALookup(): void
+    {
+        foreach ([new ObjectStoreConfig(description: 'mine'), ['description' => 'mine']] as $options) {
+            $store = $this->storeAnswering([self::NAME_IN_USE, self::ASSETS_WITH_THE_OLD_DESCRIPTION, self::ASSETS_CREATED_WITH_ITS_DESCRIPTION]);
+
+            try {
+                $store['store']->create($options)->await();
+                self::fail('Expected a JetStreamException');
+            } catch (JetStreamException $e) {
+                self::assertSame(10058, $e->getErrCode());
+            }
+
+            self::assertSame(['$JS.API.STREAM.CREATE.OBJ_assets'], self::jetStreamApiRequestSubjects($store['transport']));
+        }
+    }
+
+    /**
+     * create() of a bucket that has no description (#394): its description cannot be what differs, so a second create
+     * would get the same answer. The call throws the 10058 after the lookup and sends nothing else.
+     */
+    public function testCreateOfABucketWithoutADescriptionThrowsTheRefusalAfterTheLookup(): void
+    {
+        $store = $this->storeAnswering([self::NAME_IN_USE, self::ASSETS_WITHOUT_A_DESCRIPTION, self::ASSETS_CREATED_WITH_ITS_DESCRIPTION]);
+
+        try {
+            $store['store']->create()->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.OBJ_assets', '$JS.API.STREAM.INFO.OBJ_assets'],
+            self::jetStreamApiRequestSubjects($store['transport']),
+        );
+    }
+
+    /**
+     * create() whose lookup of the existing bucket is refused (#394; here 404/10059, the bucket deleted in between):
+     * the call throws the create's 10058, not the lookup's error, and sends nothing else.
+     */
+    public function testCreateWhoseLookupIsRefusedThrowsTheFirstRefusal(): void
+    {
+        $store = $this->storeAnswering([
+            self::NAME_IN_USE,
+            '{"error":{"code":404,"err_code":10059,"description":"stream not found"}}',
+            self::ASSETS_CREATED_WITH_ITS_DESCRIPTION,
+        ]);
+
+        try {
+            $store['store']->create()->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.OBJ_assets', '$JS.API.STREAM.INFO.OBJ_assets'],
+            self::jetStreamApiRequestSubjects($store['transport']),
+        );
+    }
+
+    /**
+     * create() and updateBucket() without a description send no `description` key (#394, nats.go parity: nats.go sends
+     * the caller's description, empty by default, and leaves an empty one out). An update therefore clears the
+     * description an earlier release of this client gave the bucket.
+     */
+    public function testCreateAndUpdateBucketWithoutADescriptionSendNone(): void
+    {
+        $created = $this->storeAnswering([self::ASSETS_CREATED_WITH_ITS_DESCRIPTION]);
+        $created['store']->create()->await();
+        $updated = $this->storeAnswering([self::ASSETS_CREATED_WITH_ITS_DESCRIPTION]);
+        $updated['store']->updateBucket(new ObjectStoreConfig())->await();
+
+        $createRequests = self::streamChangeRequests($created['transport']);
+        $updateRequests = self::streamChangeRequests($updated['transport']);
+        self::assertSame(['CREATE.OBJ_assets'], array_column($createRequests, 'subject'));
+        self::assertSame(['UPDATE.OBJ_assets'], array_column($updateRequests, 'subject'));
+        self::assertArrayNotHasKey('description', $createRequests[0]['config']);
+        self::assertArrayNotHasKey('description', $updateRequests[0]['config']);
     }
 
     /**

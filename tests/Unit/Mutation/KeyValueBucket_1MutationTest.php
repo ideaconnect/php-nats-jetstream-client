@@ -211,7 +211,7 @@ final class KeyValueBucket_1MutationTest extends \PHPUnit\Framework\TestCase
     /**
      * Pins every default field create() injects into the KV stream config, plus the subjects entry.
      * The options passed deliberately do NOT overlap any default, so array_merge($defaults, $mapped)
-     * must still carry all defaults.
+     * must still carry all defaults. A description is not among them (#394): a new bucket gets none.
      */
     public function testCreateEmitsAllDefaultStreamConfigFields(): void
     {
@@ -227,8 +227,8 @@ final class KeyValueBucket_1MutationTest extends \PHPUnit\Framework\TestCase
 
         $create = $transport->writes[3];
 
-        // kills ArrayItemRemoval @ 53, Concat @ 54, ConcatOperandRemoval @ 54 (x2)
-        self::assertStringContainsString('"description":"KV bucket cfg"', $create);
+        // #394: no default description (nats.go parity)
+        self::assertStringNotContainsString('"description"', $create);
         // kills DecrementInteger @ 55, IncrementInteger @ 55
         self::assertStringContainsString('"max_msgs_per_subject":1', $create);
         // kills TrueValue @ 56

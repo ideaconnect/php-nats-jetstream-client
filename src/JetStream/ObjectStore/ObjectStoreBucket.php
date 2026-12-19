@@ -15,6 +15,7 @@ use IDCT\NATS\Exception\NatsException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
+use IDCT\NATS\JetStream\CreatesBucketStreams;
 use IDCT\NATS\JetStream\DecodesApiErrors;
 use IDCT\NATS\JetStream\FastPublisher;
 use IDCT\NATS\JetStream\JetStreamApi;
@@ -31,6 +32,7 @@ use function Amp\async;
  */
 final class ObjectStoreBucket
 {
+    use CreatesBucketStreams;
     use DecodesApiErrors;
 
     private const DEFAULT_CHUNK_SIZE = 131072; // 128 KiB
@@ -111,9 +113,17 @@ final class ObjectStoreBucket
      * bucket's config, use {@see updateBucket()} or {@see createOrUpdateBucket()}, which build their config from the
      * same options.
      *
-     * The config is the options over the Object Store defaults (the description "Object Store bucket <name>",
-     * `allow_direct`, `allow_rollup_hdrs` and `discard: new`), which `$options` may override, with the bucket's chunk
-     * and meta subjects.
+     * The config is the options over the Object Store defaults (`allow_direct`, `allow_rollup_hdrs` and
+     * `discard: new`), which `$options` may override, with the bucket's chunk and meta subjects.
+     *
+     * A new bucket gets no description unless `$options` gives one, as in nats.go, so that nats.go's
+     * `CreateObjectStore` accepts a bucket this client made. An existing bucket that differs only in its description is
+     * accepted when `$options` has no description (no `description` key in an array, a null `description` in an
+     * {@see ObjectStoreConfig}) (#394), whether another client or an earlier release of this one (which gave every
+     * bucket the description "Object Store bucket <name>") made it: on err_code 10058, create() reads the bucket
+     * (STREAM.INFO) and, when it has a description, sends the same STREAM.CREATE once more with that description and
+     * nothing else changed. The server judges every other field again, so a bucket with another config is still
+     * refused with 10058 and stays as it is. A description in `$options` must match the bucket's.
      *
      * @param array<string,mixed>|ObjectStoreConfig $options
      * @return Future<StreamInfo>
@@ -122,7 +132,12 @@ final class ObjectStoreBucket
     {
         return $this->changeBucket(
             $options,
-            fn(array $subjects, array $config): Future => $this->jetStream->createStream($this->streamName(), $subjects, $config),
+            fn(array $subjects, array $config): Future => $this->createBucketStream(
+                $this->jetStream,
+                $this->streamName(),
+                $subjects,
+                $config,
+            ),
         );
     }
 
@@ -133,11 +148,12 @@ final class ObjectStoreBucket
      * found"), and nothing is created.
      *
      * `$options` is the bucket's whole config, not a patch, as in nats.go: an option left out goes back to create()'s
-     * default (no TTL, no size limit, no compression, the description "Object Store bucket <name>", and no raw
-     * option such as `metadata`), so pass every option the bucket should keep. The server judges what may change, and
-     * its refusal is its JetStreamException with its err_code; the bucket stays as it was. For example another
-     * `storage` is refused with err_code 10052, and so is an update of a memory bucket that leaves `storage` out (the
-     * default is file storage). A sealed bucket refuses every update with err_code 10052 and stays sealed.
+     * default (no TTL, no size limit, no compression, no description, and no raw option such as `metadata`), so pass
+     * every option the bucket should keep. A description left out clears the bucket's, the description "Object Store
+     * bucket <name>" that an earlier release of this client gave every bucket included (#394). The server judges what
+     * may change, and its refusal is its JetStreamException with its err_code; the bucket stays as it was. For example
+     * another `storage` is refused with err_code 10052, and so is an update of a memory bucket that leaves `storage` out
+     * (the default is file storage). A sealed bucket refuses every update with err_code 10052 and stays sealed.
      *
      * Fast ingest: on nats-server 2.14 and later, an update without `allowBatched: true` (or the option
      * `allow_batched`) turns fast-ingest batches off on a bucket that has them, and {@see putFast()} and
@@ -196,7 +212,6 @@ final class ObjectStoreBucket
 
         return async(function () use ($resolved, $send): StreamInfo {
             $defaults = [
-                'description' => 'Object Store bucket ' . $this->bucket,
                 'allow_direct' => true,
                 'allow_rollup_hdrs' => true,
                 'discard' => 'new',

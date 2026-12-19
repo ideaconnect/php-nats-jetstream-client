@@ -155,10 +155,10 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
     }
 
     /**
-     * create(): the default stream config (description / allow_direct / subjects array) is serialized
-     * onto the STREAM.CREATE request.
+     * create(): the default stream config (allow_direct / subjects array) is serialized onto the STREAM.CREATE
+     * request, and no description (#394: a new bucket gets none, as in nats.go).
      */
-    public function testCreateSerializesDefaultDescriptionAndDirectAndSubjects(): void
+    public function testCreateSerializesNoDefaultDescriptionAndDirectAndSubjects(): void
     {
         $client = $this->client([
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen('{"config":{"name":"OBJ_assets"}}'), '{"config":{"name":"OBJ_assets"}}'),
@@ -167,11 +167,8 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
         $client->jetStream()->objectStore('assets')->create()->await();
         $w = $this->writes();
 
-        // kills ArrayItemRemoval @ 79, Concat/ConcatOperandRemoval @ 80 - exact description string.
-        self::assertStringContainsString('"description":"Object Store bucket assets"', $w);
-        self::assertStringNotContainsString('"description":"assetsObject Store bucket "', $w);
-        self::assertStringNotContainsString('"description":"assets"', $w);
-        self::assertStringNotContainsString('"description":"Object Store bucket "', $w);
+        // #394: no default description.
+        self::assertStringNotContainsString('"description"', $w);
 
         // kills TrueValue @ 81 - allow_direct defaults to true, never false.
         self::assertStringContainsString('"allow_direct":true', $w);
