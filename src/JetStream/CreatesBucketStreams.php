@@ -17,12 +17,12 @@ use function Amp\async;
 trait CreatesBucketStreams
 {
     /**
-     * Sends `$config` as STREAM.CREATE of `$stream`. An existing bucket that differs only in its description is accepted:
-     * when `$config` carries no `description` (the caller gave none) and the server answers err_code 10058 ("stream
-     * name already in use with a different configuration"), the bucket is read (STREAM.INFO), and when it has a
-     * description, the same STREAM.CREATE is sent once more with that description and nothing else changed. The server
-     * then judges every other field again, so a bucket with another config is still refused with 10058, and nothing is
-     * changed: no STREAM.UPDATE is ever sent, and no other field is taken from the bucket.
+     * Sends `$config` as STREAM.CREATE of `$stream`. An existing bucket that differs only in its description is
+     * accepted: when `$config` carries no `description` (the caller gave none) and the server answers err_code 10058
+     * ("stream name already in use with a different configuration"), the bucket is read (STREAM.INFO), and when it has
+     * a description, the same STREAM.CREATE is sent once more with that description and nothing else changed. The
+     * server then judges every other field again, so a bucket with another config is still refused with 10058, and
+     * nothing is changed: no STREAM.UPDATE is ever sent, and no other field is taken from the bucket.
      *
      * A bucket without a description, a lookup that fails with a JetStreamException, and a `$config` with a
      * `description` of its own end with the first 10058. A second create would get the same answer in the first case;

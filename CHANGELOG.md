@@ -18,6 +18,37 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Upgrade notes
+
+- `KeyValueBucket::create()` and `ObjectStoreBucket::create()` no longer give a new bucket a description (#394): earlier
+  releases gave every bucket "KV bucket <name>" or "Object Store bucket <name>". An earlier release's `create()` of a
+  bucket this release made therefore fails with err_code 10058 ("stream name already in use with a different
+  configuration"), as nats.go's `CreateKeyValue` and `CreateObjectStore` did on buckets the earlier releases made.
+  Upgrade every service that calls `create()` on such a bucket, or pass an empty description on the side that stays on
+  the earlier release (`create(['description' => ''])`, `new ObjectStoreConfig(description: '')`). Buckets the earlier
+  releases made keep their description and keep working with this release's `create()`.
+- `updateBucket()` and `createOrUpdateBucket()` of both classes send no description unless the options give one, so an
+  update clears the description of a bucket an earlier release made, as nats.go's `UpdateKeyValue` does: the options
+  are the bucket's whole config, and the default is now no description. Pass `description` to keep one.
+
+### Fixed
+
+- `[bugfix]` `KeyValueBucket::create()` and `ObjectStoreBucket::create()` failed with err_code 10058 on a bucket that
+  nats.go, the `nats` CLI or infrastructure code made with the same settings, and nats.go's create of a bucket this
+  client made failed the same way (#394). Both sent a default description that such a bucket does not have, and the
+  server compares the description as part of the config. A new bucket now gets no description unless the options give
+  one (nats.go leaves an empty description out of the request), and `create()` without a description accepts an
+  existing bucket that differs from its options only in its description: on 10058 it reads the bucket (`STREAM.INFO`)
+  and, when the bucket has a description, sends the same `STREAM.CREATE` once more with that description and nothing
+  else changed, so buckets the earlier releases made keep working. The server judges every other field again, so a
+  bucket with another config is still refused with 10058 and stays as it is: no `STREAM.UPDATE` is sent, and no other
+  field is taken from the bucket. A bucket without a description, or a lookup refused with a `JetStreamException`, ends
+  with the first 10058; a description in the options must match the bucket's. One internal trait,
+  `CreatesBucketStreams`, holds the rule for both classes. `updateBucket()` and `createOrUpdateBucket()` get no such
+  step. The README's "Changing a bucket's config" sections and the docblocks say so.
+
 ## [2.51.0] - 2026-12-17
 
 ### Added
