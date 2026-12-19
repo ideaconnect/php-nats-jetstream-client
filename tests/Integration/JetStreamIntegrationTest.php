@@ -2589,6 +2589,325 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * The stream config nats.go v1.56.0's `CreateKeyValue(KeyValueConfig{Bucket: ...})` sends for a bucket without
+     * other options (`prepareKeyValueConfig()`): no description (#394).
+     */
+    private const NATS_GO_KEY_VALUE_CONFIG = [
+        'max_msgs_per_subject' => 1, 'max_bytes' => -1, 'max_age' => 0, 'max_msg_size' => -1, 'storage' => 'file',
+        'num_replicas' => 1, 'allow_rollup_hdrs' => true, 'deny_delete' => true, 'duplicate_window' => 120_000_000_000,
+        'max_msgs' => -1, 'max_consumers' => -1, 'allow_direct' => true, 'discard' => 'new', 'compression' => 'none',
+    ];
+
+    /**
+     * The stream config nats.go v1.56.0's `CreateObjectStore(ObjectStoreConfig{Bucket: ...})` sends for a bucket without
+     * other options (`prepareObjectStoreConfig()`): no description (#394).
+     */
+    private const NATS_GO_OBJECT_STORE_CONFIG = [
+        'max_age' => 0, 'max_bytes' => -1, 'storage' => 'file', 'num_replicas' => 1, 'discard' => 'new',
+        'allow_rollup_hdrs' => true, 'allow_direct' => true, 'compression' => 'none',
+    ];
+
+    /**
+     * The stream config KeyValueBucket::create() sent before #394 for a bucket without options: the description
+     * "KV bucket <name>" and the KV defaults.
+     *
+     * @return array<string,mixed>
+     */
+    private static function earlierReleasesKeyValueConfig(string $bucket): array
+    {
+        return [
+            'description' => 'KV bucket ' . $bucket, 'max_msgs_per_subject' => 1, 'allow_direct' => true,
+            'allow_rollup_hdrs' => true, 'deny_delete' => true, 'discard' => 'new',
+        ];
+    }
+
+    /**
+     * The stream config ObjectStoreBucket::create() sent before #394 for a bucket without options: the description
+     * "Object Store bucket <name>" and the Object Store defaults.
+     *
+     * @return array<string,mixed>
+     */
+    private static function earlierReleasesObjectStoreConfig(string $bucket): array
+    {
+        return [
+            'description' => 'Object Store bucket ' . $bucket, 'allow_direct' => true, 'allow_rollup_hdrs' => true,
+            'discard' => 'new',
+        ];
+    }
+
+    /**
+     * The config of `$stream` as the server reports it (STREAM.INFO).
+     *
+     * @return array<string,mixed>
+     */
+    private static function streamConfigOf(JetStreamContext $js, string $stream): array
+    {
+        $config = $js->getStream($stream)->await()->raw['config'] ?? null;
+        self::assertIsArray($config);
+
+        /** @var array<string,mixed> $config */
+        return $config;
+    }
+
+    /**
+     * create() of a KV bucket that nats.go made with the same settings (#394): made through createStream() with the
+     * stream config nats.go sends, which has no description. create() succeeds, the config is unchanged, and put()
+     * and get() work. Before #394 the default description made it fail with 10058. Runs in both integration stages
+     * (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueCreateAcceptsABucketNatsGoMade(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'kvgo' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->createStream('KV_' . $bucket, ['$KV.' . $bucket . '.>'], self::NATS_GO_KEY_VALUE_CONFIG)->await();
+
+        try {
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertArrayNotHasKey('description', $before);
+
+            $kv = $js->keyValue($bucket);
+            $kv->create()->await();
+
+            self::assertSame($before, self::streamConfigOf($js, 'KV_' . $bucket));
+            $kv->put('k', 'v')->await();
+            self::assertSame('v', $kv->get('k')->await()?->value);
+        } finally {
+            $js->deleteStream('KV_' . $bucket)->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of a KV bucket that an earlier release of this client made (#394), with the description "KV bucket
+     * <name>" that it gave every bucket: create() succeeds at its second STREAM.CREATE, and the bucket keeps its
+     * description and the rest of its config. Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueCreateAcceptsABucketAnEarlierReleaseMadeAndKeepsItsDescription(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'kvold' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->createStream('KV_' . $bucket, ['$KV.' . $bucket . '.>'], self::earlierReleasesKeyValueConfig($bucket))->await();
+
+        try {
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+
+            $js->keyValue($bucket)->create()->await();
+
+            $after = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertSame('KV bucket ' . $bucket, $after['description'] ?? null);
+            self::assertSame($before, $after);
+        } finally {
+            $js->deleteStream('KV_' . $bucket)->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * The reverse (#394): a KV bucket that create() made has no description, so nats.go's create of it, the stream
+     * config nats.go sends through createStream(), succeeds. Before #394 it failed with 10058. Runs in both
+     * integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueNatsGosCreateAcceptsABucketCreateMade(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'kvrev' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $kv = $js->keyValue($bucket);
+        $kv->create()->await();
+
+        try {
+            self::assertArrayNotHasKey('description', self::streamConfigOf($js, 'KV_' . $bucket));
+
+            $info = $js->createStream('KV_' . $bucket, ['$KV.' . $bucket . '.>'], self::NATS_GO_KEY_VALUE_CONFIG)->await();
+
+            self::assertSame('KV_' . $bucket, $info->name);
+        } finally {
+            $kv->deleteBucket()->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of a KV bucket that an earlier release of this client made with `history` 5 (#394): the bucket differs
+     * in more than its description, so the second STREAM.CREATE is refused with 10058 too, and the bucket keeps
+     * `history` 5 and its description. A STREAM.UPDATE in place of the second create would turn its history to 1.
+     * Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueCreateOfABucketAnEarlierReleaseMadeWithAnotherHistoryIsRefused(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'kvhist' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->createStream(
+            'KV_' . $bucket,
+            ['$KV.' . $bucket . '.>'],
+            array_merge(self::earlierReleasesKeyValueConfig($bucket), ['max_msgs_per_subject' => 5]),
+        )->await();
+
+        try {
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+
+            try {
+                $js->keyValue($bucket)->create()->await();
+                self::fail('the server must refuse a bucket with another history');
+            } catch (JetStreamException $e) {
+                self::assertSame(10058, $e->getErrCode(), $e->getMessage());
+            }
+
+            $after = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertSame(5, $after['max_msgs_per_subject'] ?? null);
+            self::assertSame($before, $after);
+        } finally {
+            $js->deleteStream('KV_' . $bucket)->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of an Object Store bucket that nats.go made with the same settings (#394): made through createStream()
+     * with the stream config nats.go sends, which has no description. create() succeeds, the config is unchanged, and
+     * put() and get() work. Before #394 the default description made it fail with 10058. Runs in both integration
+     * stages (2.12 and 2.14).
+     */
+    public function testJetStreamObjectStoreCreateAcceptsABucketNatsGoMade(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'osgo' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->createStream('OBJ_' . $bucket, ['$O.' . $bucket . '.C.>', '$O.' . $bucket . '.M.>'], self::NATS_GO_OBJECT_STORE_CONFIG)->await();
+
+        try {
+            $before = self::streamConfigOf($js, 'OBJ_' . $bucket);
+            self::assertArrayNotHasKey('description', $before);
+
+            $store = $js->objectStore($bucket);
+            $store->create()->await();
+
+            self::assertSame($before, self::streamConfigOf($js, 'OBJ_' . $bucket));
+            $store->put('logo.txt', 'data')->await();
+            self::assertSame('data', $store->get('logo.txt')->await()?->data);
+        } finally {
+            $js->deleteStream('OBJ_' . $bucket)->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of an Object Store bucket that an earlier release of this client made (#394), with the description
+     * "Object Store bucket <name>" that it gave every bucket: create() succeeds at its second STREAM.CREATE, as a raw
+     * array and as a typed config, and the bucket keeps its description and the rest of its config. Runs in both
+     * integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamObjectStoreCreateAcceptsABucketAnEarlierReleaseMadeAndKeepsItsDescription(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'osold' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->createStream('OBJ_' . $bucket, ['$O.' . $bucket . '.C.>', '$O.' . $bucket . '.M.>'], self::earlierReleasesObjectStoreConfig($bucket))->await();
+
+        try {
+            $before = self::streamConfigOf($js, 'OBJ_' . $bucket);
+
+            $js->objectStore($bucket)->create()->await();
+            $js->objectStore($bucket)->create(new ObjectStoreConfig())->await();
+
+            $after = self::streamConfigOf($js, 'OBJ_' . $bucket);
+            self::assertSame('Object Store bucket ' . $bucket, $after['description'] ?? null);
+            self::assertSame($before, $after);
+        } finally {
+            $js->deleteStream('OBJ_' . $bucket)->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * The reverse (#394): an Object Store bucket that create() made has no description, so nats.go's create of it,
+     * the stream config nats.go sends through createStream(), succeeds. Before #394 it failed with 10058. Runs in
+     * both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamObjectStoreNatsGosCreateAcceptsABucketCreateMade(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'osrev' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $store = $js->objectStore($bucket);
+        $store->create()->await();
+
+        try {
+            self::assertArrayNotHasKey('description', self::streamConfigOf($js, 'OBJ_' . $bucket));
+
+            $info = $js->createStream('OBJ_' . $bucket, ['$O.' . $bucket . '.C.>', '$O.' . $bucket . '.M.>'], self::NATS_GO_OBJECT_STORE_CONFIG)->await();
+
+            self::assertSame('OBJ_' . $bucket, $info->name);
+        } finally {
+            $store->deleteBucket()->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of an Object Store bucket that an earlier release of this client made with `max_bytes` 1 MiB (#394):
+     * the bucket differs in more than its description, so the second STREAM.CREATE is refused with 10058 too, and the
+     * bucket keeps its size limit and its description. A STREAM.UPDATE in place of the second create would remove
+     * the limit. Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamObjectStoreCreateOfABucketAnEarlierReleaseMadeWithAnotherSizeLimitIsRefused(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ossize' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->createStream(
+            'OBJ_' . $bucket,
+            ['$O.' . $bucket . '.C.>', '$O.' . $bucket . '.M.>'],
+            array_merge(self::earlierReleasesObjectStoreConfig($bucket), ['max_bytes' => 1_048_576]),
+        )->await();
+
+        try {
+            $before = self::streamConfigOf($js, 'OBJ_' . $bucket);
+
+            try {
+                $js->objectStore($bucket)->create()->await();
+                self::fail('the server must refuse a bucket with another size limit');
+            } catch (JetStreamException $e) {
+                self::assertSame(10058, $e->getErrCode(), $e->getMessage());
+            }
+
+            $after = self::streamConfigOf($js, 'OBJ_' . $bucket);
+            self::assertSame(1_048_576, $after['max_bytes'] ?? null);
+            self::assertSame($before, $after);
+        } finally {
+            $js->deleteStream('OBJ_' . $bucket)->await();
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
      * Verifies stream retention/storage/discard policy options persist after create.
      */
     public function testJetStreamStreamPoliciesPersist(): void
