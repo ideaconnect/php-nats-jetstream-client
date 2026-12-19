@@ -110,6 +110,10 @@ final class KeyValueBucket
      * that drops the fields (before 2.11) fails the call with an UnsupportedFeatureException, and the bucket exists
      * without markers.
      *
+     * `history` (and the raw `max_msgs_per_subject` key, checked the same way) must be an int from 1 to 64
+     * (ADR-8); `0` or `null` means `1`. Anything else - a negative int, one above 64, or a non-int such as a
+     * string, a float or a bool - is refused with a `JetStreamException` before any request is sent.
+     *
      * A new bucket gets no description unless `$options` gives one, as in nats.go, so that nats.go's `CreateKeyValue`
      * and `nats kv add` accept a bucket this client made. An existing bucket that differs only in its description is
      * accepted when `$options` has no `description` (#394), whether another client or an earlier release of this one
@@ -284,7 +288,25 @@ final class KeyValueBucket
             ));
         }
 
-        return [$subjects, array_merge($defaults, $mapped), $mirror];
+        $config = array_merge($defaults, $mapped);
+
+        // ADR-8: a bucket's history per key is 1 to 64, and 1 when the user gives none. `history`
+        // and the raw `max_msgs_per_subject` key both land here (mapKvOptions() renames the former),
+        // so this one check covers both names for create(), updateBucket() and createOrUpdateBucket().
+        // nats.go and async-nats map 0 to 1 the same way and refuse anything above 64 before sending
+        // any stream request; unlike async-nats, a negative value is refused here rather than mapped to 1,
+        // since -1 means "unlimited" in a stream config and a caller may ask for it on purpose.
+        $history = $config['max_msgs_per_subject'];
+        if ($history === null || $history === 0) {
+            $config['max_msgs_per_subject'] = 1;
+        } elseif (!is_int($history) || $history < 1 || $history > 64) {
+            throw new JetStreamException(sprintf(
+                'Invalid KV history %s: it must be an int from 1 to 64 (ADR-8); 0 or null means 1',
+                is_int($history) ? $history : get_debug_type($history),
+            ));
+        }
+
+        return [$subjects, $config, $mirror];
     }
 
     /**

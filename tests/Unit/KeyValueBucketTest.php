@@ -3916,6 +3916,113 @@ final class KeyValueBucketTest extends TestCase
         self::assertSame(true, $requests[1]['config']['deny_delete'] ?? null);
     }
 
+    // ─── `history` / `max_msgs_per_subject` range (#393) ─────────────────────────
+
+    /** A STREAM.CREATE/UPDATE reply confirming max_msgs_per_subject 1, for tests that only check the request sent. */
+    private const HISTORY_ONE_CONFIRMED = '{"config":{"name":"KV_cfg","subjects":["$KV.cfg.>"],"max_msgs_per_subject":1}}';
+
+    /**
+     * create(), updateBucket() and createOrUpdateBucket() each send `max_msgs_per_subject` 1, with no `history` key,
+     * for `history` 0, `history` null and the raw `max_msgs_per_subject` key at 0 (#393): `bucketStreamConfig()`
+     * maps all three to 1, ADR-8's "no value given" default, in exactly one request.
+     *
+     * @return iterable<string, array{string, array<string,mixed>}>
+     */
+    public static function historyZeroOrNullVariants(): iterable
+    {
+        foreach (['create', 'updateBucket', 'createOrUpdateBucket'] as $method) {
+            yield "{$method}() with history 0" => [$method, ['history' => 0]];
+            yield "{$method}() with history null" => [$method, ['history' => null]];
+            yield "{$method}() with the raw key at 0" => [$method, ['max_msgs_per_subject' => 0]];
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     */
+    #[DataProvider('historyZeroOrNullVariants')]
+    public function testHistoryZeroOrNullSendsMaxMsgsPerSubjectOneInOneRequest(string $method, array $options): void
+    {
+        $bucket = $this->bucketAnswering([self::HISTORY_ONE_CONFIRMED]);
+        $bucket['kv']->$method($options)->await();
+
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertCount(1, $requests);
+        self::assertSame(1, $requests[0]['config']['max_msgs_per_subject'] ?? null);
+        self::assertArrayNotHasKey('history', $requests[0]['config']);
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function historyAdr8Boundaries(): iterable
+    {
+        yield 'the low boundary (1)' => [1];
+        yield 'the high boundary (64)' => [64];
+    }
+
+    /** create() sends `history` 1 and 64 unchanged: the ADR-8 boundaries (#393). */
+    #[DataProvider('historyAdr8Boundaries')]
+    public function testCreateSendsHistoryAtTheAdr8BoundariesUnchanged(int $history): void
+    {
+        $bucket = $this->bucketAnswering([self::HISTORY_ONE_CONFIRMED]);
+        $bucket['kv']->create(['history' => $history])->await();
+
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertSame($history, $requests[0]['config']['max_msgs_per_subject'] ?? null);
+    }
+
+    /**
+     * create(), updateBucket() and createOrUpdateBucket() refuse a `history` (or the raw `max_msgs_per_subject` key)
+     * outside 1..64, and a non-int `history`, with a plain JetStreamException before sending anything (#393): a
+     * negative value and one above 64 are refused rather than mapped like 0, and a string or a float - which the
+     * server would otherwise refuse itself (`'5'`, err_code 10025 "invalid JSON") or silently accept (`5.0`, sent
+     * as `5`) - are refused here instead. A bool is refused too, which a loose `$history == 0` check (in place of
+     * the `=== 0`/`=== null` one above) would not catch: `false` would then be silently mapped to 1.
+     *
+     * @return iterable<string, array{string, array<string,mixed>, string}>
+     */
+    public static function invalidHistoryVariants(): iterable
+    {
+        $outOfRange = static fn(int $value): string => sprintf(
+            'Invalid KV history %d: it must be an int from 1 to 64 (ADR-8); 0 or null means 1',
+            $value,
+        );
+        $wrongType = static fn(string $type): string => sprintf(
+            'Invalid KV history %s: it must be an int from 1 to 64 (ADR-8); 0 or null means 1',
+            $type,
+        );
+
+        foreach (['create', 'updateBucket', 'createOrUpdateBucket'] as $method) {
+            yield "{$method}() with history -1" => [$method, ['history' => -1], $outOfRange(-1)];
+            yield "{$method}() with history 65" => [$method, ['history' => 65], $outOfRange(65)];
+            yield "{$method}() with the raw key at -1" => [$method, ['max_msgs_per_subject' => -1], $outOfRange(-1)];
+            yield "{$method}() with the raw key at 65" => [$method, ['max_msgs_per_subject' => 65], $outOfRange(65)];
+            yield "{$method}() with history '5'" => [$method, ['history' => '5'], $wrongType('string')];
+            yield "{$method}() with history 5.0" => [$method, ['history' => 5.0], $wrongType('float')];
+            yield "{$method}() with history false" => [$method, ['history' => false], $wrongType('bool')];
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     */
+    #[DataProvider('invalidHistoryVariants')]
+    public function testInvalidHistoryIsRefusedBeforeSendingAnything(string $method, array $options, string $message): void
+    {
+        $bucket = $this->bucketAnswering([]);
+
+        try {
+            $bucket['kv']->$method($options)->await();
+            self::fail('expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame($message, $e->getMessage());
+        }
+
+        self::assertSame([], self::jetStreamApiRequestSubjects($bucket['transport']));
+    }
+
     // ─── create() of a bucket that differs only in its description (#394) ─────────────────────────
 
     /** The server's answer to a STREAM.CREATE of a bucket that exists with another config. */

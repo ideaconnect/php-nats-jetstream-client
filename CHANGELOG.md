@@ -18,6 +18,29 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.51.2] - 2026-12-19
+
+### Fixed
+
+- `[bugfix]` `KeyValueBucket::create()`, `updateBucket()` and `createOrUpdateBucket()` sent `history`
+  (`max_msgs_per_subject`) unchecked (#393): `0`, `null` or a negative value made a bucket that kept every revision of
+  every key and that `bind()` and nats.go's `KeyValue()` refused to open, and a value above 64 made one outside
+  ADR-8's range. `bucketStreamConfig()` now checks the merged config, covering both `history` and the raw
+  `max_msgs_per_subject` key for all three methods: `0` or `null` is sent as `1`, an int from 1 to 64 as given, and
+  anything else - a negative int, one above 64, or a non-int such as a string or a float - throws a
+  `JetStreamException` before any request is sent, matching nats.go and async-nats.
+
+### Upgrade notes
+
+- A call that passes `history` (or the raw `max_msgs_per_subject` key) above 64, a negative value, or a non-int such
+  as a string or a float (`5.0`, previously sent as `5`) now throws a `JetStreamException` instead of sending it. `0`
+  and `null` now mean `1`; before, the server stored them as `-1`, a bucket that keeps every revision of every key
+  (see `### Fixed` above).
+- `updateBucket()` or `createOrUpdateBucket()` with `history` 0 against a bucket an earlier release made with
+  `history` 0 now changes it to `1` instead of leaving it at `-1`: on nats-server 2.12 and later the server then drops
+  every revision but the newest of each key at once; on 2.10 and 2.11 the older revisions stay until the key's next
+  write.
+
 ## [2.51.1] - 2026-12-19
 
 ### Upgrade notes
