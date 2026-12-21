@@ -3714,6 +3714,7 @@ Your own read already waiting is woken when another fiber's read stops a subscri
 - `testASecond10058IsThrownAfterTwoRequests` - when both forms are refused with 10058, the second refusal (told apart by its description) is thrown as a plain JetStreamException after exactly two STREAM.CREATEs (#401).
 - `testAnotherRefusalOfTheFirstCreateIsThrownAfterOneRequest` - a first answer other than 10058 (10052) is thrown after one request: the second form is sent only on 10058 (#401).
 - `testACreateWithSubjectsRefusedWith10058IsOneRequest` - createStream('S', ['s.>']) refused with 10058 sends one request with its subjects and throws the 10058 (#401).
+- `testACreateWhoseSubjectsIsNotAnEmptyListIsOneRequestAsGiven` - addStream() of a builder with `set('subjects', null)` refused with 10058 sends one request whose `subjects` is null and throws the 10058: only an empty list takes the two forms (#401).
 - `testUpdateStreamLeavesAnEmptySubjectsListOut` - updateStream('M', ['subjects' => [], 'mirror' => ...]) sends one STREAM.UPDATE whose body is exactly the mirror and the name (#401).
 - `testCreateOrUpdateStreamsUpdateLegLeavesAnEmptySubjectsListOut` - createOrUpdateStream() of a mirror refused in both forms sends CREATE (no key), CREATE (`[]`), then an UPDATE without the key equal to the first create (#401).
 - `testUpdateStreamKeepsSubjectsOfItsOwn` - updateStream('S', ['subjects' => ['s.>']]) sends the subjects as given (#401).

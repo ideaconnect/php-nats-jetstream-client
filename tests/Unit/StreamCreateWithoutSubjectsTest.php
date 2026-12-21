@@ -291,6 +291,27 @@ final class StreamCreateWithoutSubjectsTest extends TestCase
     }
 
     /**
+     * Only an empty list takes the two forms: a `subjects` that is not a list (null, set through the builder's escape
+     * hatch) is sent as given in one request, and its 10058 is thrown as it is.
+     */
+    public function testACreateWhoseSubjectsIsNotAnEmptyListIsOneRequestAsGiven(): void
+    {
+        [$js, $transport] = $this->contextAnswering([self::NAME_IN_USE, self::CREATED]);
+
+        try {
+            $js->addStream(StreamConfiguration::create('S')->set('subjects', null))->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(['$JS.API.STREAM.CREATE.S'], self::apiSubjects($transport));
+        $body = self::apiBodies($transport)[0];
+        self::assertArrayHasKey('subjects', $body);
+        self::assertNull($body['subjects']);
+    }
+
+    /**
      * U7: updateStream() leaves an empty `subjects` list out, with no retry.
      */
     public function testUpdateStreamLeavesAnEmptySubjectsListOut(): void
