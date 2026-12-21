@@ -6,6 +6,8 @@ namespace IDCT\NATS\Tests\Integration;
 
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\JetStream\ApiErrCode;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -122,12 +124,84 @@ final class NatsCliInteropIntegrationTest extends TestCase
         }
     }
 
+    /**
+     * create() of a mirror bucket that `nats kv add --mirror` made (#401): natscli sends no `subjects` key for a
+     * mirror, and create() now sends none either, so the bucket is accepted as it is. Before #401 create() sent
+     * `"subjects":[]` and was refused with err_code 10058 on every server release.
+     */
+    public function testCreateAcceptsAMirrorBucketNatsCliMade(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $origin = 'iomo' . $suffix;
+        $mirror = 'iomc' . $suffix;
+        $client = $this->connect();
+        $js = $client->jetStream();
+
+        try {
+            $js->keyValue($origin)->create()->await();
+            $add = $this->runNats(['kv', 'add', $mirror, '--mirror', $origin]);
+            self::assertSame(0, $add['code'], 'nats kv add --mirror failed: ' . $add['err']);
+
+            $info = $js->keyValue($mirror)->create(['mirror' => $origin])->await();
+
+            self::assertSame('KV_' . $mirror, $info->name);
+        } finally {
+            $this->deleteStreams($client, ['KV_' . $mirror, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * The reverse (#401): `nats kv add --mirror` of a mirror bucket that create() made exits 0, since both send the
+     * mirror without a `subjects` key (on a server that has not restarted since; after a restart natscli refuses its
+     * own mirror buckets too, for their duplicate window). Before #401 natscli refused it: "bucket name already in use".
+     */
+    public function testNatsCliAcceptsAMirrorBucketCreateMade(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $origin = 'iorm' . $suffix;
+        $mirror = 'iorc' . $suffix;
+        $client = $this->connect();
+        $js = $client->jetStream();
+
+        try {
+            $js->keyValue($origin)->create()->await();
+            $js->keyValue($mirror)->create(['mirror' => $origin])->await();
+
+            $add = $this->runNats(['kv', 'add', $mirror, '--mirror', $origin]);
+
+            self::assertSame(0, $add['code'], 'nats kv add --mirror of the bucket create() made failed: ' . $add['err'] . $add['out']);
+        } finally {
+            $this->deleteStreams($client, ['KV_' . $mirror, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
     private function connect(): NatsClient
     {
         $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
         $client->connect()->await();
 
         return $client;
+    }
+
+    /**
+     * Deletes each of `$streams` in order, leaving out one that does not exist (10059), so that a test that failed
+     * before it made all of them still cleans up the rest.
+     *
+     * @param list<string> $streams
+     */
+    private function deleteStreams(NatsClient $client, array $streams): void
+    {
+        foreach ($streams as $stream) {
+            try {
+                $client->jetStream()->deleteStream($stream)->await();
+            } catch (JetStreamException $e) {
+                if ($e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
+                    throw $e;
+                }
+            }
+        }
     }
 
     /**

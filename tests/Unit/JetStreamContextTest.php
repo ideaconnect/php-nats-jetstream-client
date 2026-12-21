@@ -3995,7 +3995,8 @@ final class JetStreamContextTest extends TestCase
         self::assertSame('AGG', $created->name);
         self::assertSame([], $created->subjects);
         self::assertStringContainsString('"sources":[', $transport->writes[3]);
-        self::assertStringContainsString('"subjects":[]', $transport->writes[3]);
+        // No `subjects` key at all, as nats.go sends it (#401): `[]` differs from no list once the server restarted.
+        self::assertStringNotContainsString('"subjects"', $transport->writes[3]);
     }
 
     public function testCreateStreamAllowsMirrorWithoutSubjects(): void
@@ -4020,7 +4021,8 @@ final class JetStreamContextTest extends TestCase
         self::assertSame('MIRROR', $created->name);
         self::assertSame([], $created->subjects);
         self::assertStringContainsString('"mirror":{"name":"ORIGIN"}', $transport->writes[3]);
-        self::assertStringContainsString('"subjects":[]', $transport->writes[3]);
+        // No `subjects` key at all, as nats.go sends it (#401): `[]` differs from no list once the server restarted.
+        self::assertStringNotContainsString('"subjects"', $transport->writes[3]);
     }
 
     public function testCreateConsumerRejectsEmptyFilterSubject(): void

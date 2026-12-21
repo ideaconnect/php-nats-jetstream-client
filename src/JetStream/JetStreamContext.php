@@ -356,6 +356,12 @@ final class JetStreamContext
      * nothing (ADR-44, #272). A negative `subject_delete_marker_ttl` is invalid rather than off, so it
      * counts as a request for the feature. The same holds for {@see addStream()} and {@see updateStream()}.
      *
+     * A stream without subjects of its own (a mirror, or one that only sources) goes out without the `subjects` key,
+     * as nats.go sends it, and when the server answers err_code 10058 once more with `"subjects":[]` and nothing else
+     * changed (#401, {@see requestStreamCreate()}). So the create of such a stream that exists with the same config
+     * succeeds whether the server holds it without the list (after a restart, in a cluster, or made by nats.go or the
+     * `nats` CLI) or with the empty list that earlier releases sent, on a server that has not restarted since.
+     *
      * @param list<string> $subjects
      * @param array<string,mixed> $options Additional stream config fields.
      * @return Future<StreamInfo>
@@ -379,13 +385,15 @@ final class JetStreamContext
                 'subjects' => $subjects,
             ]);
 
-            return $this->requestStreamChange($this->apiSubject(JetStreamApi::STREAM_CREATE_PREFIX) . $name, $name, $payload);
+            return $this->requestStreamCreate($name, $payload);
         });
     }
 
     /**
      * Creates a stream from a typed {@see StreamConfiguration} builder (#53), the discoverable
-     * alternative to the array-based {@see createStream()}.
+     * alternative to the array-based {@see createStream()}. A config without subjects is sent as
+     * createStream() sends it: without the `subjects` key, and on err_code 10058 once more with
+     * `"subjects":[]` (#401).
      *
      * @return Future<StreamInfo>
      */
@@ -393,15 +401,15 @@ final class JetStreamContext
     {
         self::assertValidJsName($config->name(), 'stream');
 
-        return async(fn(): StreamInfo => $this->requestStreamChange(
-            $this->apiSubject(JetStreamApi::STREAM_CREATE_PREFIX) . $config->name(),
-            $config->name(),
-            $config->toArray(),
-        ));
+        return async(fn(): StreamInfo => $this->requestStreamCreate($config->name(), $config->toArray()));
     }
 
     /**
      * Updates an existing stream configuration.
+     *
+     * An empty `subjects` list is left out of the request (#401), with no retry: the server reads both the same way
+     * for an update, but it keeps an empty list an update sent in its memory, and a later create of the stream without
+     * the key would then need {@see createStream()}'s second request until the server restarts.
      *
      * @param array<string,mixed> $config Full stream config to apply.
      * @return Future<StreamInfo>
@@ -412,6 +420,9 @@ final class JetStreamContext
 
         return async(function () use ($name, $config): StreamInfo {
             $payload = array_merge($config, ['name' => $name]);
+            if (($payload['subjects'] ?? null) === []) {
+                unset($payload['subjects']);
+            }
 
             return $this->requestStreamChange($this->apiSubject(JetStreamApi::STREAM_UPDATE_PREFIX) . $name, $name, $payload);
         });
@@ -5832,6 +5843,47 @@ final class JetStreamContext
         );
 
         return StreamInfo::fromArray($response);
+    }
+
+    /**
+     * Sends `$config` as STREAM.CREATE of the stream `$name` (#401). A config whose `subjects` is an empty list (a
+     * mirror, or a stream that only sources) goes out without the key, as nats.go sends it, and when the server
+     * answers err_code 10058 ("stream name already in use with a different configuration"), the same request is sent
+     * once more with `"subjects":[]` and nothing else changed. The answer to that second request is the result,
+     * success or error. Any other answer to the first request passes on as it is, and a config with subjects of its
+     * own is always one request.
+     *
+     * The server compares a CREATE of an existing stream with the stream's config as a whole, and `[]` is not the same
+     * as no list there. A stream made with `[]` holds the empty list only in the server's memory: the store writes the
+     * config without the key, so after a restart the list is gone, and in a cluster every node reads the config
+     * without it from the start. The form without the key matches those streams and the ones nats.go and the `nats`
+     * CLI make; the second request matches a stream made with `[]` on a server that has not restarted since (earlier
+     * releases of this client made every mirror and source-only stream that way).
+     *
+     * Shared by {@see createStream()} and {@see addStream()}; {@see updateStream()} leaves an empty list out without
+     * a retry.
+     *
+     * @param array<string,mixed> $config The full request body.
+     */
+    private function requestStreamCreate(string $name, array $config): StreamInfo
+    {
+        $subject = $this->apiSubject(JetStreamApi::STREAM_CREATE_PREFIX) . $name;
+        if (($config['subjects'] ?? null) !== []) {
+            return $this->requestStreamChange($subject, $name, $config);
+        }
+
+        $withoutSubjects = $config;
+        unset($withoutSubjects['subjects']);
+
+        try {
+            return $this->requestStreamChange($subject, $name, $withoutSubjects);
+        } catch (JetStreamException $e) {
+            if (!self::isStreamNameInUseError($e)) {
+                throw $e;
+            }
+        }
+
+        return $this->requestStreamChange($subject, $name, $config);
     }
 
     /**

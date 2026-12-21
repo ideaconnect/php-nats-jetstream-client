@@ -18,6 +18,47 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.51.4] - 2026-12-21
+
+### Fixed
+
+- `[bugfix]` `KeyValueBucket::create()` of an existing mirror bucket failed with err_code 10058 ("stream name already
+  in use with a different configuration") once the nats-server that holds it had restarted, at once in a cluster, and
+  for a mirror bucket that nats.go or the `nats` CLI made, on any server (#401). `JetStreamContext::createStream()` and
+  `addStream()` of an existing stream without subjects of its own (a plain mirror, a stream that only sources) failed
+  the same way in the same cases. The client sent `"subjects":[]` for such a stream, and the server compares a create
+  of an existing stream with the stored config as a whole, where an empty list is not the same as none: it keeps the
+  empty list only in memory, its store and a cluster's assignment have no `subjects` key, and nats.go never sends one.
+  A `STREAM.CREATE` whose `subjects` is empty now goes out without the key; when the server answers 10058, the same
+  request is sent once more with `"subjects":[]` and nothing else changed, and its answer is the result, so a stream an
+  earlier release made keeps working on a server that has not restarted since. Any other answer to the first request
+  passes on as it is, and a create with subjects of its own is still one request. `updateStream()`, and through it the
+  update legs of `createOrUpdateStream()`, `updateBucket()` and `createOrUpdateBucket()`, leaves an empty `subjects`
+  list out, with no retry. The #394 and #399 corrections of `create()` run on top of it, so `create()` of an existing
+  mirror bucket now sends one request for a bucket this release made, two for one 2.51.3 made, and five for one 2.51.2
+  or earlier made, on a server that has not restarted since; after a restart, and in a cluster, it sends four (both
+  forms, the lookup, then the create without the key and without the duplicate window, which the server drops from a
+  mirror there). The README's "Changing a bucket's config" and "Mirrored and sourced KV buckets" sections and the
+  docblocks say so.
+
+### Upgrade notes
+
+- An earlier release's `create()` of a mirror bucket, and its `createStream()` or `addStream()` of a stream without
+  subjects, fail with err_code 10058 on a bucket or stream that this release made or updated (#401): this release sends
+  no `subjects` key, and the earlier releases send `"subjects":[]`. That is what they already get after a restart of the
+  server and in a cluster. Upgrade every service that creates such a bucket or stream.
+- `nats kv add --mirror` of a mirror bucket that this release made now succeeds, on a server that has not restarted
+  since. After a restart natscli refuses its own mirror buckets too ("bucket name already in use"), since the server
+  drops a mirror's duplicate window there.
+
+### Documentation
+
+- `[docs]` 2.51.3's `[bugfix]` entry (#399) said that `create()` of a mirror or sourced bucket that nats.go, the `nats`
+  CLI or infrastructure code made now works, and that nats.go's create of such a bucket this client made works too.
+  For a mirror bucket neither held: the two still differed in `subjects` (nats.go sends no key, 2.51.3 sent
+  `"subjects":[]`), so both directions were still refused with err_code 10058 until #401. They hold for sourced
+  buckets, which have subjects of their own.
+
 ## [2.51.3] - 2026-12-21
 
 ### Fixed

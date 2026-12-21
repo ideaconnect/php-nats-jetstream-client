@@ -148,6 +148,16 @@ final class KeyValueBucket
      * with the description correction above when that applies too. It is one retry with every correction that
      * applies, never a second one, and no STREAM.UPDATE. A bucket with another window is still refused with 10058.
      *
+     * A mirror bucket has no subjects of its own, and each of its STREAM.CREATEs goes out without the `subjects` key,
+     * as nats.go and `nats kv add` send it, and on 10058 once more with `"subjects":[]` and nothing else changed (#401,
+     * {@see JetStreamContext::createStream()}). The server stores a mirror without the list, so after a restart and in
+     * a cluster it no longer matches `[]`; the second form matches a mirror bucket an earlier release made, on a server
+     * that has not restarted since. The fallback above runs once both forms are refused. On a server that has not
+     * restarted since the bucket was made, create() of an existing mirror bucket sends one request when this release
+     * made it, two when 2.51.3 made it, and five when 2.51.2 or earlier made it (both forms, the lookup, then both
+     * forms without the window); after a restart, and in a cluster, it sends four (both forms, the lookup, then the
+     * create without the key and without the window, which the server drops from a mirror there).
+     *
      * @param array<string,mixed> $options
      * @return Future<StreamInfo>
      */
