@@ -5852,6 +5852,31 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * create() with a raw `duplicate_window` of its own, of a bucket without a window or a description (#399): the
+     * Object Store has no default window (nats.go's `CreateObjectStore` sends none), so a window in its config is
+     * always the caller's and is never left out of a second create, as KeyValueBucket::create() leaves out its default
+     * one. No correction applies, and the call throws the first 10058 after the lookup.
+     */
+    public function testCreateNeverLeavesARawDuplicateWindowOut(): void
+    {
+        $store = $this->storeAnswering([self::NAME_IN_USE, self::ASSETS_WITHOUT_A_DESCRIPTION, self::ASSETS_CREATED_WITH_ITS_DESCRIPTION]);
+
+        try {
+            $store['store']->create(['duplicate_window' => 30_000_000_000])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.OBJ_assets', '$JS.API.STREAM.INFO.OBJ_assets'],
+            self::jetStreamApiRequestSubjects($store['transport']),
+        );
+        self::assertSame(30_000_000_000, self::streamChangeRequests($store['transport'])[0]['config']['duplicate_window'] ?? null);
+    }
+
+    /**
      * create() and updateBucket() without a description send no `description` key (#394, nats.go parity: nats.go sends
      * the caller's description, empty by default, and leaves an empty one out). An update therefore clears the
      * description an earlier release of this client gave the bucket.

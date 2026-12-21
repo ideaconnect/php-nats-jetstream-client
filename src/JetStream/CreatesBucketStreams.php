@@ -17,28 +17,50 @@ use function Amp\async;
 trait CreatesBucketStreams
 {
     /**
-     * Sends `$config` as STREAM.CREATE of `$stream`. An existing bucket that differs only in its description is
-     * accepted: when `$config` carries no `description` (the caller gave none) and the server answers err_code 10058
-     * ("stream name already in use with a different configuration"), the bucket is read (STREAM.INFO), and when it has
-     * a description, the same STREAM.CREATE is sent once more with that description and nothing else changed. The
-     * server then judges every other field again, so a bucket with another config is still refused with 10058, and
-     * nothing is changed: no STREAM.UPDATE is ever sent, and no other field is taken from the bucket.
+     * Sends `$config` as STREAM.CREATE of `$stream`. An existing bucket that differs only in its description, or only
+     * in a default duplicate window it lacks, is accepted: when the server answers err_code 10058 ("stream name
+     * already in use with a different configuration") and a correction may apply, the bucket is read (STREAM.INFO),
+     * and the same STREAM.CREATE is sent once more with every correction that applies and nothing else changed:
      *
-     * A bucket without a description, a lookup that fails with a JetStreamException, and a `$config` with a
-     * `description` of its own end with the first 10058. A second create would get the same answer in the first case;
-     * in the last, the caller asked for that description. Any other refusal of the first create passes on as it is.
+     * - the description (#394): when `$config` carries no `description` (the caller gave none) and the bucket has a
+     *   non-empty one, it is added;
+     * - the duplicate window (#399): when `$duplicateWindowIsDefault` says that the `duplicate_window` in `$config` is
+     *   the default (the caller gave none) and the bucket's is missing or 0, it is left out.
+     *
+     * The server then judges every other field again, so a bucket with another config is still refused with 10058,
+     * and nothing is changed: no STREAM.UPDATE is ever sent, no field but the description is taken from the bucket,
+     * and there is never a second retry.
+     *
+     * The first 10058 is the answer when no correction may apply (a `$config` with a `description` of its own and no
+     * default window; the bucket is not read then), when the lookup fails with a JetStreamException, and when no
+     * correction applies to the bucket (no description to add, and a window of its own). A second create would get
+     * the same answer in the last case; in the first, the caller asked for that description. Any other refusal of the
+     * first create passes on as it is.
      *
      * @param list<string> $subjects
      * @param array<string,mixed> $config The rest of the stream config.
+     * @param bool $duplicateWindowIsDefault Whether a `duplicate_window` in `$config` is the default rather than the
+     *        caller's: only then may it be left out of the second create.
      * @return Future<StreamInfo>
      */
-    private function createBucketStream(JetStreamContext $jetStream, string $stream, array $subjects, array $config): Future
-    {
-        return async(function () use ($jetStream, $stream, $subjects, $config): StreamInfo {
+    private function createBucketStream(
+        JetStreamContext $jetStream,
+        string $stream,
+        array $subjects,
+        array $config,
+        bool $duplicateWindowIsDefault = false,
+    ): Future {
+        return async(function () use ($jetStream, $stream, $subjects, $config, $duplicateWindowIsDefault): StreamInfo {
             try {
                 return $jetStream->createStream($stream, $subjects, $config)->await();
             } catch (JetStreamException $refused) {
-                if ($refused->getErrCode() !== ApiErrCode::STREAM_NAME_IN_USE || array_key_exists('description', $config)) {
+                if ($refused->getErrCode() !== ApiErrCode::STREAM_NAME_IN_USE) {
+                    throw $refused;
+                }
+
+                $mayAddDescription = !array_key_exists('description', $config);
+                $mayLeaveOutWindow = $duplicateWindowIsDefault && array_key_exists('duplicate_window', $config);
+                if (!$mayAddDescription && !$mayLeaveOutWindow) {
                     throw $refused;
                 }
 
@@ -48,16 +70,30 @@ trait CreatesBucketStreams
                     throw $refused;
                 }
 
-                $description = is_array($existing) ? ($existing['description'] ?? null) : null;
-                if (!is_string($description) || $description === '') {
+                if (!is_array($existing)) {
                     throw $refused;
                 }
 
-                return $jetStream->createStream(
-                    $stream,
-                    $subjects,
-                    array_merge($config, ['description' => $description]),
-                )->await();
+                $retry = $config;
+                $corrected = false;
+
+                $description = $existing['description'] ?? null;
+                if ($mayAddDescription && is_string($description) && $description !== '') {
+                    $retry['description'] = $description;
+                    $corrected = true;
+                }
+
+                $window = $existing['duplicate_window'] ?? null;
+                if ($mayLeaveOutWindow && ($window === null || $window === 0)) {
+                    unset($retry['duplicate_window']);
+                    $corrected = true;
+                }
+
+                if (!$corrected) {
+                    throw $refused;
+                }
+
+                return $jetStream->createStream($stream, $subjects, $retry)->await();
             }
         });
     }

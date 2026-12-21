@@ -2778,6 +2778,239 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * The stream config nats.go v1.56.0's `CreateKeyValue(KeyValueConfig{Bucket: ..., Mirror: ...})` sends for a mirror
+     * of `$origin` (#399): its defaults with the 2-minute duplicate window, the mirror and `mirror_direct`, and no
+     * subjects.
+     *
+     * @return array<string,mixed>
+     */
+    private static function natsGoMirrorKeyValueConfig(string $origin): array
+    {
+        return self::NATS_GO_KEY_VALUE_CONFIG + ['mirror' => ['name' => 'KV_' . $origin], 'mirror_direct' => true];
+    }
+
+    /**
+     * The stream config nats.go v1.56.0's `CreateKeyValue(KeyValueConfig{Bucket: $bucket, Sources: ...})` sends for a
+     * bucket sourced from `$origin` (#399): its defaults with the 2-minute duplicate window and the source with the
+     * KV subject transform. Its subjects are the bucket's own.
+     *
+     * @return array<string,mixed>
+     */
+    private static function natsGoSourcedKeyValueConfig(string $origin, string $bucket): array
+    {
+        return self::NATS_GO_KEY_VALUE_CONFIG + ['sources' => [[
+            'name' => 'KV_' . $origin,
+            'subject_transforms' => [['src' => '$KV.' . $origin . '.>', 'dest' => '$KV.' . $bucket . '.>']],
+        ]]];
+    }
+
+    /**
+     * The stream config an earlier release's `create(['mirror' => $origin])` sent (#399): the KV defaults with the
+     * mirror and `mirror_direct`, no description and no duplicate window, so the server stores none.
+     *
+     * @return array<string,mixed>
+     */
+    private static function earlierReleasesMirrorKeyValueConfig(string $origin): array
+    {
+        return [
+            'max_msgs_per_subject' => 1, 'allow_direct' => true, 'allow_rollup_hdrs' => true, 'deny_delete' => true,
+            'discard' => 'new', 'mirror' => ['name' => 'KV_' . $origin], 'mirror_direct' => true,
+        ];
+    }
+
+    /**
+     * create() of a mirror bucket that nats.go made with the same settings (#399): made through createStream() with
+     * the stream config nats.go sends, which has a duplicate window of 2 minutes that the server stores as given.
+     * create(['mirror' => origin]) succeeds, and the config is unchanged. Before #399 create() sent no window and was
+     * refused with 10058 on every release. Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueCreateAcceptsAMirrorBucketNatsGoMade(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $origin = 'kvmo' . $suffix;
+        $bucket = 'kvmgo' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->keyValue($origin)->create()->await();
+
+        try {
+            $js->createStream('KV_' . $bucket, [], self::natsGoMirrorKeyValueConfig($origin))->await();
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertSame(120_000_000_000, $before['duplicate_window'] ?? null);
+
+            $js->keyValue($bucket)->create(['mirror' => $origin])->await();
+
+            self::assertSame($before, self::streamConfigOf($js, 'KV_' . $bucket));
+        } finally {
+            self::deleteStreamsIfTheyExist($js, ['KV_' . $bucket, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of a sourced bucket that nats.go made with the same settings (#399): made through createStream() with
+     * the stream config nats.go sends, which has a duplicate window of 2 minutes. create(['sources' => [origin]])
+     * succeeds, and the config is unchanged. Before #399 create() sent no window: 2.10 to 2.12 filled in the same
+     * 2 minutes, and 2.14 and later, which do not for a stream with sources, refused it with 10058. Runs in both
+     * integration stages (2.12 and 2.14); only the 2.14 stage showed the failure.
+     */
+    public function testJetStreamKeyValueCreateAcceptsASourcedBucketNatsGoMade(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $origin = 'kvso' . $suffix;
+        $bucket = 'kvsgo' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->keyValue($origin)->create()->await();
+
+        try {
+            $js->createStream('KV_' . $bucket, ['$KV.' . $bucket . '.>'], self::natsGoSourcedKeyValueConfig($origin, $bucket))->await();
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertSame(120_000_000_000, $before['duplicate_window'] ?? null);
+
+            $js->keyValue($bucket)->create(['sources' => [$origin]])->await();
+
+            self::assertSame($before, self::streamConfigOf($js, 'KV_' . $bucket));
+        } finally {
+            self::deleteStreamsIfTheyExist($js, ['KV_' . $bucket, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * The reverse (#399): a mirror bucket and a sourced bucket that create() made have nats.go's duplicate window, so
+     * nats.go's create of each, the stream config nats.go sends through createStream(), succeeds. Before #399 the
+     * mirror one was refused with 10058 on every release, the sourced one on 2.14 and later. Runs in both integration
+     * stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueNatsGosCreateAcceptsAMirrorAndASourcedBucketCreateMade(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $origin = 'kvro' . $suffix;
+        $mirror = 'kvrm' . $suffix;
+        $sourced = 'kvrs' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->keyValue($origin)->create()->await();
+
+        try {
+            $js->keyValue($mirror)->create(['mirror' => $origin])->await();
+            $js->keyValue($sourced)->create(['sources' => [$origin]])->await();
+
+            $mirrorInfo = $js->createStream('KV_' . $mirror, [], self::natsGoMirrorKeyValueConfig($origin))->await();
+            $sourcedInfo = $js->createStream(
+                'KV_' . $sourced,
+                ['$KV.' . $sourced . '.>'],
+                self::natsGoSourcedKeyValueConfig($origin, $sourced),
+            )->await();
+
+            self::assertSame('KV_' . $mirror, $mirrorInfo->name);
+            self::assertSame('KV_' . $sourced, $sourcedInfo->name);
+        } finally {
+            self::deleteStreamsIfTheyExist($js, ['KV_' . $mirror, 'KV_' . $sourced, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of a mirror bucket that an earlier release of this client made (#399), with the config its
+     * `create(['mirror' => origin])` sent: no description and no duplicate window, so the server stores none.
+     * create(['mirror' => origin]) succeeds at its second STREAM.CREATE, which leaves the default window out, and the
+     * config is unchanged: still no window. A STREAM.UPDATE in place of the second create would give the bucket one.
+     * Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueCreateAcceptsAMirrorBucketAnEarlierReleaseMadeAndLeavesItWithoutAWindow(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $origin = 'kvmeo' . $suffix;
+        $bucket = 'kvme' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->keyValue($origin)->create()->await();
+
+        try {
+            $js->createStream('KV_' . $bucket, [], self::earlierReleasesMirrorKeyValueConfig($origin))->await();
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertSame(0, $before['duplicate_window'] ?? 0);
+
+            $js->keyValue($bucket)->create(['mirror' => $origin])->await();
+
+            self::assertSame($before, self::streamConfigOf($js, 'KV_' . $bucket));
+        } finally {
+            self::deleteStreamsIfTheyExist($js, ['KV_' . $bucket, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * create() of a mirror bucket that a release before #394 made (#399): the description "KV bucket <name>" and no
+     * duplicate window. create(['mirror' => origin]) succeeds at its second STREAM.CREATE, which carries both
+     * corrections, and the config is unchanged: the description kept, still no window. One correction per retry
+     * would be refused again. Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueCreateAcceptsAMirrorBucketAReleaseBefore394MadeAndKeepsItsConfig(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $origin = 'kvmpo' . $suffix;
+        $bucket = 'kvmp' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->keyValue($origin)->create()->await();
+
+        try {
+            $js->createStream(
+                'KV_' . $bucket,
+                [],
+                array_merge(self::earlierReleasesKeyValueConfig($bucket), self::earlierReleasesMirrorKeyValueConfig($origin)),
+            )->await();
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertSame('KV bucket ' . $bucket, $before['description'] ?? null);
+            self::assertSame(0, $before['duplicate_window'] ?? 0);
+
+            $js->keyValue($bucket)->create(['mirror' => $origin])->await();
+
+            self::assertSame($before, self::streamConfigOf($js, 'KV_' . $bucket));
+        } finally {
+            self::deleteStreamsIfTheyExist($js, ['KV_' . $bucket, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * Deletes each of `$streams` in order, leaving out one that does not exist (10059), so that a test that failed
+     * before it made all of them still cleans up the rest.
+     *
+     * @param list<string> $streams
+     */
+    private static function deleteStreamsIfTheyExist(JetStreamContext $js, array $streams): void
+    {
+        foreach ($streams as $stream) {
+            try {
+                $js->deleteStream($stream)->await();
+            } catch (JetStreamException $e) {
+                if ($e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
+                    throw $e;
+                }
+            }
+        }
+    }
+
+    /**
      * create() of an Object Store bucket that nats.go made with the same settings (#394): made through createStream()
      * with the stream config nats.go sends, which has no description. create() succeeds, the config is unchanged, and
      * put() and get() work. Before #394 the default description made it fail with 10058. Runs in both integration

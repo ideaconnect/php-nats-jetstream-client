@@ -975,13 +975,14 @@ final class KeyValueBucketTest extends TestCase
      * mirror create every put published through the foreign API to the origin bucket and every get
      * read the origin subject - silent write misdirection and read blindness on a bucket whose
      * create failed. The lookup create() makes after the 10058 (#394) finds a bucket without a
-     * description, so the 10058 is the call's answer.
+     * description and with a duplicate window of its own (#399), so no correction applies and the
+     * 10058 is the call's answer.
      */
     public function testFailedMirrorCreateLeavesHandleOnPlainBucketSubjects(): void
     {
         $createError = '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}';
         $putAck = '{"stream":"KV_dst","seq":1}';
-        $noDescription = '{"config":{"name":"KV_dst"}}';
+        $noDescription = '{"config":{"name":"KV_dst","duplicate_window":120000000000}}';
 
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
@@ -4204,6 +4205,292 @@ final class KeyValueBucketTest extends TestCase
         self::assertStringNotContainsString('PUB $KV.dst.theme', $writes);
     }
 
+    // ─── The duplicate window of a mirror or sourced bucket (#399) ─────────────────────────
+
+    /** STREAM.INFO of `dst` as an earlier release of this client made it with `mirror` `src`: no description, no window. */
+    private const EARLIER_MIRROR_DST = '{"config":{"name":"KV_dst","retention":"limits","max_consumers":-1,"max_msgs":-1,'
+        . '"max_bytes":-1,"max_age":0,"max_msgs_per_subject":1,"max_msg_size":-1,"storage":"file","num_replicas":1,'
+        . '"mirror":{"name":"KV_src"},"deny_delete":true,"discard":"new","allow_direct":true,"mirror_direct":true,'
+        . '"allow_rollup_hdrs":true},"state":{"messages":0}}';
+
+    /** The reply to the second STREAM.CREATE of `dst`, told apart from every other reply by its message count. */
+    private const MIRROR_DST_CREATED_AT_THE_SECOND_CREATE = '{"config":{"name":"KV_dst","mirror":{"name":"KV_src"}},"state":{"messages":7}}';
+
+    /**
+     * STREAM.INFO of the mirror bucket `dst` with the given extra config fields.
+     *
+     * @param array<string,mixed> $fields
+     */
+    private static function mirrorDstInfo(array $fields): string
+    {
+        return json_encode(['config' => array_merge(['name' => 'KV_dst', 'mirror' => ['name' => 'KV_src']], $fields)], JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * The `duplicate_window` create() sends (#399; null: no key): nats.go's for a mirror or sourced bucket, 2 minutes
+     * or a shorter `ttl` (nats.go v1.56.0 `prepareKeyValueConfig()`); none for a plain bucket, whose default the
+     * server fills in itself; a caller's own as given, 0 included.
+     *
+     * @return iterable<string, array{array<string,mixed>, int|null}>
+     */
+    public static function duplicateWindowsCreateSends(): iterable
+    {
+        yield 'a mirror' => [['mirror' => 'src'], 120_000_000_000];
+        yield 'sources' => [['sources' => ['src']], 120_000_000_000];
+        yield 'a mirror with ttl 60 s' => [['mirror' => 'src', 'ttl' => 60_000_000_000], 60_000_000_000];
+        yield 'sources with ttl 60 s' => [['sources' => ['src'], 'ttl' => 60_000_000_000], 60_000_000_000];
+        yield 'a mirror with ttl 5 min' => [['mirror' => 'src', 'ttl' => 300_000_000_000], 120_000_000_000];
+        yield 'sources with ttl 5 min' => [['sources' => ['src'], 'ttl' => 300_000_000_000], 120_000_000_000];
+        yield 'a mirror with ttl 0' => [['mirror' => 'src', 'ttl' => 0], 120_000_000_000];
+        yield 'a mirror with a ttl that is not an int' => [['mirror' => 'src', 'ttl' => 6.0e10], 120_000_000_000];
+        yield 'a plain bucket' => [[], null];
+        yield 'a plain bucket with ttl 60 s' => [['ttl' => 60_000_000_000], null];
+        yield 'an empty list of sources' => [['sources' => []], null];
+        yield 'a mirror with its own 30 s' => [['mirror' => 'src', 'duplicate_window' => 30_000_000_000], 30_000_000_000];
+        yield 'a plain bucket with its own 30 s' => [['duplicate_window' => 30_000_000_000], 30_000_000_000];
+        yield 'a mirror with its own 0' => [['mirror' => 'src', 'duplicate_window' => 0], 0];
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     */
+    #[DataProvider('duplicateWindowsCreateSends')]
+    public function testCreateSendsNatsGosDuplicateWindowForAMirrorOrSourcedBucketOnly(array $options, ?int $window): void
+    {
+        $bucket = $this->bucketAnswering([self::MIRROR_DST_CONFIRMED], 'dst');
+        $bucket['kv']->create($options)->await();
+
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertSame(['CREATE.KV_dst'], array_column($requests, 'subject'));
+        if ($window === null) {
+            self::assertArrayNotHasKey('duplicate_window', $requests[0]['config']);
+        } else {
+            self::assertSame($window, $requests[0]['config']['duplicate_window'] ?? null);
+        }
+    }
+
+    /**
+     * Mirror and sourced options for the methods that share create()'s config (#399).
+     *
+     * @return iterable<string, array{array<string,mixed>, int}>
+     */
+    public static function mirrorAndSourcedOptions(): iterable
+    {
+        yield 'a mirror' => [['mirror' => 'src'], 120_000_000_000];
+        yield 'a mirror with ttl 60 s' => [['mirror' => 'src', 'ttl' => 60_000_000_000], 60_000_000_000];
+        yield 'sources with ttl 60 s' => [['sources' => ['src'], 'ttl' => 60_000_000_000], 60_000_000_000];
+    }
+
+    /**
+     * updateBucket() and createOrUpdateBucket() (its STREAM.CREATE refused with 10058, then its STREAM.UPDATE) send
+     * the duplicate window create() sends (#399), so an update gives a mirror or sourced bucket an earlier release
+     * made nats.go's window.
+     *
+     * @param array<string,mixed> $options
+     */
+    #[DataProvider('mirrorAndSourcedOptions')]
+    public function testUpdateBucketAndCreateOrUpdateBucketSendTheDuplicateWindowCreateSends(array $options, int $window): void
+    {
+        $created = $this->bucketAnswering([self::MIRROR_DST_CONFIRMED], 'dst');
+        $created['kv']->create($options)->await();
+        $updated = $this->bucketAnswering([self::MIRROR_DST_CONFIRMED], 'dst');
+        $updated['kv']->updateBucket($options)->await();
+        $createdOrUpdated = $this->bucketAnswering([self::NAME_IN_USE, self::MIRROR_DST_CONFIRMED], 'dst');
+        $createdOrUpdated['kv']->createOrUpdateBucket($options)->await();
+
+        $createRequests = self::streamChangeRequests($created['transport']);
+        $updateRequests = self::streamChangeRequests($updated['transport']);
+        $createOrUpdateRequests = self::streamChangeRequests($createdOrUpdated['transport']);
+        self::assertSame(['UPDATE.KV_dst'], array_column($updateRequests, 'subject'));
+        self::assertSame(['CREATE.KV_dst', 'UPDATE.KV_dst'], array_column($createOrUpdateRequests, 'subject'));
+        self::assertSame($window, $createRequests[0]['config']['duplicate_window'] ?? null);
+        self::assertSame($window, $updateRequests[0]['config']['duplicate_window'] ?? null);
+        self::assertSame($window, $createOrUpdateRequests[0]['config']['duplicate_window'] ?? null);
+        self::assertSame($window, $createOrUpdateRequests[1]['config']['duplicate_window'] ?? null);
+    }
+
+    /**
+     * STREAM.INFO replies of a mirror bucket stored without a duplicate window (#399): the server leaves a zero window
+     * out of its reply, and a reply that has it as 0 means the same.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function mirrorBucketsWithoutAWindow(): iterable
+    {
+        yield 'no duplicate_window' => [self::EARLIER_MIRROR_DST];
+        yield 'duplicate_window 0' => [self::mirrorDstInfo(['duplicate_window' => 0])];
+    }
+
+    /**
+     * create() of a mirror bucket that an earlier release of this client made (#399): stored without a duplicate
+     * window, it refuses the default window with 10058. create() reads the bucket and sends the same STREAM.CREATE
+     * once more without the window and with nothing else changed, never a STREAM.UPDATE, and returns that second
+     * reply's StreamInfo. The handle's prefixes come from the request that succeeded, so a put() writes through to the
+     * origin.
+     */
+    #[DataProvider('mirrorBucketsWithoutAWindow')]
+    public function testCreateOfAMirrorBucketWithoutADuplicateWindowSendsTheCreateOnceMoreWithoutIt(string $existing): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::NAME_IN_USE,
+            $existing,
+            self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE,
+            self::PUT_ACK_FROM_SRC,
+        ], 'dst');
+
+        $info = $bucket['kv']->create(['mirror' => 'src'])->await();
+        $bucket['kv']->put('theme', 'blue')->await();
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_dst', '$JS.API.STREAM.INFO.KV_dst', '$JS.API.STREAM.CREATE.KV_dst'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertSame(120_000_000_000, $requests[0]['config']['duplicate_window'] ?? null);
+        $withoutTheWindow = $requests[0]['config'];
+        unset($withoutTheWindow['duplicate_window']);
+        self::assertSame(self::sortedByKey($withoutTheWindow), self::sortedByKey($requests[1]['config']));
+        self::assertSame(json_decode(self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE, true, 16, JSON_THROW_ON_ERROR), $info->raw);
+
+        $writes = implode('', $bucket['transport']->writes);
+        self::assertStringContainsString('PUB $KV.src.theme ', $writes);
+        self::assertStringNotContainsString('PUB $KV.dst.theme', $writes);
+    }
+
+    /**
+     * create() of a mirror bucket that a release before #394 made, with the description "KV bucket dst" and no
+     * duplicate window (#399): both corrections go into the one second STREAM.CREATE, the description added and the
+     * window left out. One correction per retry would be refused again.
+     */
+    public function testCreateOfAMirrorBucketWithADescriptionAndNoWindowSendsBothCorrectionsInOneCreate(): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::NAME_IN_USE,
+            self::mirrorDstInfo(['description' => 'KV bucket dst']),
+            self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE,
+        ], 'dst');
+
+        $bucket['kv']->create(['mirror' => 'src'])->await();
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_dst', '$JS.API.STREAM.INFO.KV_dst', '$JS.API.STREAM.CREATE.KV_dst'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+        $requests = self::streamChangeRequests($bucket['transport']);
+        $corrected = array_merge($requests[0]['config'], ['description' => 'KV bucket dst']);
+        unset($corrected['duplicate_window']);
+        self::assertSame(self::sortedByKey($corrected), self::sortedByKey($requests[1]['config']));
+    }
+
+    /**
+     * create() with a `duplicate_window` of its own (#399): the caller asked for that window, so it is never left out.
+     * The bucket has no window and no description, so no correction applies: the call throws the first 10058, a plain
+     * JetStreamException, after the lookup (the description might have been the difference).
+     */
+    public function testCreateWithADuplicateWindowOfItsOwnNeverLeavesItOut(): void
+    {
+        $bucket = $this->bucketAnswering([self::NAME_IN_USE, self::EARLIER_MIRROR_DST, self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE], 'dst');
+
+        try {
+            $bucket['kv']->create(['mirror' => 'src', 'duplicate_window' => 30_000_000_000])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(JetStreamException::class, $e::class);
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_dst', '$JS.API.STREAM.INFO.KV_dst'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+    }
+
+    /**
+     * create() of a mirror bucket with another duplicate window, 30 s (#399): only a missing or zero window is left
+     * out, so no correction applies and the call throws the first 10058 after the lookup.
+     */
+    public function testCreateOfAMirrorBucketWithAnotherDuplicateWindowThrowsTheRefusalAfterTheLookup(): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::NAME_IN_USE,
+            self::mirrorDstInfo(['duplicate_window' => 30_000_000_000]),
+            self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE,
+        ], 'dst');
+
+        try {
+            $bucket['kv']->create(['mirror' => 'src'])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_dst', '$JS.API.STREAM.INFO.KV_dst'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+    }
+
+    /**
+     * create() of a mirror bucket with a description of its own, of a bucket without a window (#399): the default
+     * window is still left out of the second STREAM.CREATE, which keeps the caller's description and takes none
+     * from the bucket.
+     */
+    public function testCreateWithADescriptionOfItsOwnStillLeavesTheDefaultWindowOut(): void
+    {
+        $bucket = $this->bucketAnswering([
+            self::NAME_IN_USE,
+            self::mirrorDstInfo(['description' => 'KV bucket dst']),
+            self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE,
+        ], 'dst');
+
+        $bucket['kv']->create(['mirror' => 'src', 'description' => 'mine'])->await();
+
+        $requests = self::streamChangeRequests($bucket['transport']);
+        self::assertSame(['CREATE.KV_dst', 'CREATE.KV_dst'], array_column($requests, 'subject'));
+        self::assertSame(120_000_000_000, $requests[0]['config']['duplicate_window'] ?? null);
+        self::assertSame('mine', $requests[1]['config']['description'] ?? null);
+        self::assertArrayNotHasKey('duplicate_window', $requests[1]['config']);
+    }
+
+    /**
+     * create() with a description and a duplicate window of its own (#399): neither correction may apply, so the
+     * server's 10058 is the answer at once. The bucket is not read and no second create is sent.
+     */
+    public function testCreateWithADescriptionAndADuplicateWindowOfItsOwnThrowsTheRefusalWithoutALookup(): void
+    {
+        $bucket = $this->bucketAnswering([self::NAME_IN_USE, self::EARLIER_MIRROR_DST, self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE], 'dst');
+
+        try {
+            $bucket['kv']->create(['mirror' => 'src', 'description' => 'mine', 'duplicate_window' => 0])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(['$JS.API.STREAM.CREATE.KV_dst'], self::jetStreamApiRequestSubjects($bucket['transport']));
+    }
+
+    /**
+     * create() whose lookup answers without a `config` (#399): the reply says nothing about the bucket, so no
+     * correction is based on it, and the call throws the first 10058 after the lookup.
+     */
+    public function testCreateWhoseLookupHasNoConfigThrowsTheFirstRefusal(): void
+    {
+        $bucket = $this->bucketAnswering([self::NAME_IN_USE, '{"state":{"messages":0}}', self::MIRROR_DST_CREATED_AT_THE_SECOND_CREATE], 'dst');
+
+        try {
+            $bucket['kv']->create(['mirror' => 'src'])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10058, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['$JS.API.STREAM.CREATE.KV_dst', '$JS.API.STREAM.INFO.KV_dst'],
+            self::jetStreamApiRequestSubjects($bucket['transport']),
+        );
+    }
+
     /**
      * updateBucket() of a bucket that does not exist (#388): the server's 404/10059 comes out as its plain
      * JetStreamException, and the call sent nothing but the one STREAM.UPDATE, so nothing is created.
@@ -6631,14 +6918,15 @@ final class KeyValueBucketTest extends TestCase
      * working mirror handle (reads at the wrong subjects, writes into a stream that ingests
      * nothing). Complements testFailedMirrorCreateLeavesHandleOnPlainBucketSubjects, which pins the
      * fresh-handle side. The lookup create() makes after the 10058 (#394) finds a bucket without a
-     * description, so the 10058 is the call's answer.
+     * description and with a duplicate window of its own (#399), so no correction applies and the
+     * 10058 is the call's answer.
      */
     public function testFailedRecreateKeepsConfirmedMirrorPrefixes(): void
     {
         $createReply = '{"config":{"name":"KV_dst"}}';
         $createError = '{"error":{"code":400,"err_code":10058,"description":"stream name already in use with a different configuration"}}';
         $putAck = '{"stream":"KV_src","seq":3}';
-        $noDescription = '{"config":{"name":"KV_dst"}}';
+        $noDescription = '{"config":{"name":"KV_dst","duplicate_window":120000000000}}';
 
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
