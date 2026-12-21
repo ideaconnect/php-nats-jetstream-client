@@ -20,6 +20,42 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` `KeyValueBucket::create()` of a mirror bucket (any server) or a sourced bucket (nats-server 2.14 and
+  later) that nats.go, the `nats` CLI or infrastructure code made with the same settings failed with err_code 10058
+  ("stream name already in use with a different configuration"), and nats.go's create of such a bucket this client
+  made failed the same way (#399). nats.go's `CreateKeyValue` sends a duplicate window for every bucket, 2 minutes or
+  the bucket's TTL when that is shorter, and this client sent none: the server fills in the same 2 minutes for a plain
+  stream, but not for a mirror and, since 2.14, not for a stream with sources. A mirror or sourced bucket now gets
+  nats.go's window unless the options give a `duplicate_window` (sent as given, 0 included); a plain bucket still gets
+  none, since the server stores the same default and a server whose duplicate window limit is below 2 minutes keeps
+  creating it. This also fixes `create()` of a sourced bucket that an earlier release made on nats-server 2.10 to 2.12
+  (the server filled in 2 minutes there), which failed with 10058 on its own bucket once the server ran 2.14 or later.
+  `updateBucket()` and `createOrUpdateBucket()` build the same config and send the same window. The #394 fallback of
+  `create()` takes a second correction, so the mirror and sourced buckets earlier releases made without a window keep
+  working: on 10058, when the options give no `duplicate_window` and the bucket's is missing or 0, the second
+  `STREAM.CREATE` leaves the window out, and adds the bucket's description in the same request when the options give
+  none and the bucket has one. It is still one retry with every correction that applies, no `STREAM.UPDATE`, and no
+  field but the description taken from the bucket; a bucket with another window is still refused with 10058.
+  `ObjectStoreBucket::create()` is unchanged (nats.go's `CreateObjectStore` sends no window). The README's "Changing a
+  bucket's config" and "Mirrored and sourced KV buckets" sections and the docblocks say so.
+
+### Upgrade notes
+
+- An earlier release's `create()` of a mirror bucket this release made now fails with err_code 10058, and so does its
+  `create()` of a sourced bucket this release made on nats-server 2.14 or later (#399): this release stores nats.go's
+  duplicate window there, and the earlier releases send none. That is what nats.go's `CreateKeyValue` gets on the
+  earlier releases' buckets today. Upgrade every service that calls `create()` on such a bucket, or pass the window on
+  the side that stays on the earlier release: `create([..., 'duplicate_window' => 120_000_000_000])`, or the bucket's
+  `ttl` when that is shorter than 2 minutes.
+- On a server whose JetStream limits cap the duplicate window below 2 minutes (a `duplicate_window` under
+  `jetstream { limits { ... } }`), `create()` of a new mirror or sourced bucket now fails with err_code 10052
+  ("duplicates window can not be larger then server limit of ..."), as nats.go's does. Pass `'duplicate_window' => 0`
+  (a mirror) or a window within the limit to create it as before. A plain bucket is not affected.
+- `updateBucket()` or `createOrUpdateBucket()` of a mirror or sourced bucket that an earlier release made without a
+  window gives it nats.go's window; `create()` leaves it as it is.
+
 ### Documentation
 
 - `[docs]` The README's "Changing a bucket's config" sections for KV and Object Store did not say that a bucket
