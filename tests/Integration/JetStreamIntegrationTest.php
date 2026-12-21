@@ -3003,7 +3003,7 @@ final class JetStreamIntegrationTest extends TestCase
             try {
                 $js->deleteStream($stream)->await();
             } catch (JetStreamException $e) {
-                if ($e->getErrCode() !== 10059) {
+                if ($e->getErrCode() !== ApiErrCode::STREAM_NOT_FOUND) {
                     throw $e;
                 }
             }
