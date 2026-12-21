@@ -53,6 +53,13 @@ final class KeyValueBucket
     private const HISTORY_TIMEOUT_S = 5.0;
 
     /**
+     * The duplicate window (ns) nats.go's `CreateKeyValue` sends for a bucket whose TTL is not shorter (#399): 2
+     * minutes, the server's own default for a plain stream. A mirror or sourced bucket gets it from
+     * {@see bucketStreamConfig()}.
+     */
+    private const DEFAULT_DUPLICATE_WINDOW_NS = 120_000_000_000;
+
+    /**
      * READ-side subject prefix override, set only when this handle fronts an EXTERNAL
      * (cross-domain) mirror: mirrored records keep the origin's `$KV.<origin>.` subjects, so reads
      * against the local mirror stream must use that prefix. Null = own `$KV.<bucket>.` prefix.
@@ -122,6 +129,22 @@ final class KeyValueBucket
      * description and nothing else changed. The server judges every other field again, so a bucket with another config
      * is still refused with 10058 and stays as it is. A `description` in `$options` must match the bucket's.
      *
+     * A mirror or sourced bucket gets nats.go's duplicate window unless `$options` gives a `duplicate_window` (#399):
+     * 2 minutes, or the `ttl` when that is shorter. nats.go's `CreateKeyValue` and `nats kv add` send it for every
+     * bucket, and the server does not fill it in for a mirror (any release) or, since nats-server 2.14, for a stream
+     * with sources, so without it such a bucket would differ from the one nats.go makes. It also matches a sourced
+     * bucket that an earlier release made on nats-server 2.10 to 2.12, where the server filled in 2 minutes, after an
+     * upgrade to 2.14 or later. A plain bucket gets no window from the client: the server stores the same 2 minutes,
+     * and a server whose `duplicate_window` limit is below 2 minutes still creates it. On such a server, a new mirror
+     * or sourced bucket is refused with err_code 10052, as nats.go's is; pass a `duplicate_window` within the limit
+     * (or 0 for a mirror).
+     *
+     * The same fallback accepts a mirror or sourced bucket stored without a window, as an earlier release of this
+     * client made them (a mirror on any server, a sourced bucket on 2.14 and later): when `$options` has no
+     * `duplicate_window` and the bucket's is missing or 0, the second STREAM.CREATE leaves the window out, together
+     * with the description correction above when that applies too. It is one retry with every correction that
+     * applies, never a second one, and no STREAM.UPDATE. A bucket with another window is still refused with 10058.
+     *
      * @param array<string,mixed> $options
      * @return Future<StreamInfo>
      */
@@ -134,6 +157,7 @@ final class KeyValueBucket
                 $this->streamName(),
                 $subjects,
                 $config,
+                !array_key_exists('duplicate_window', $options),
             ),
         );
     }
@@ -141,8 +165,9 @@ final class KeyValueBucket
     /**
      * Changes the config of this existing bucket (ADR-8 UpdateKeyValue, nats.go `UpdateKeyValue()`, #388): builds the
      * stream config from `$options` exactly as {@see create()} does (the KV defaults, the KV option names,
-     * `limit_marker_ttl`, `mirror` and `sources`) and sends it as STREAM.UPDATE. A bucket that does not exist is
-     * refused with err_code 10059 ("stream not found"), and nothing is created.
+     * `limit_marker_ttl`, `mirror` and `sources`, and the duplicate window of a mirror or sourced bucket, #399) and sends
+     * it as STREAM.UPDATE. A bucket that does not exist is refused with err_code 10059 ("stream not found"), and nothing
+     * is created.
      *
      * `$options` is the bucket's whole config, not a patch, as in nats.go: an option left out goes back to create()'s
      * default (`history` back to 1, no `ttl`, no markers, no description), so pass every option the bucket should keep.
@@ -289,6 +314,20 @@ final class KeyValueBucket
         }
 
         $config = array_merge($defaults, $mapped);
+
+        // nats.go CreateKeyValue parity (#399): nats.go sends a duplicate window of 2 minutes, or the bucket's TTL when
+        // that is shorter, for every bucket. The server fills in the same default for a plain stream, but not for a
+        // mirror (any release) and, since nats-server 2.14, not for a stream with sources either: there the window is
+        // sent, so that such a bucket is stored as nats.go makes it. A plain bucket gets no key, so that a server whose
+        // duplicate window limit is below 2 minutes still creates it. A caller's own `duplicate_window`, 0 included, is
+        // sent as given.
+        $sourced = isset($config['sources']) && is_array($config['sources']) && $config['sources'] !== [];
+        if (($mirror !== null || $sourced) && !array_key_exists('duplicate_window', $options)) {
+            $maxAge = $config['max_age'] ?? null;
+            $config['duplicate_window'] = is_int($maxAge) && $maxAge > 0 && $maxAge < self::DEFAULT_DUPLICATE_WINDOW_NS
+                ? $maxAge
+                : self::DEFAULT_DUPLICATE_WINDOW_NS;
+        }
 
         // ADR-8: a bucket's history per key is 1 to 64, and 1 when the user gives none. `history`
         // and the raw `max_msgs_per_subject` key both land here (mapKvOptions() renames the former),
