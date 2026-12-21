@@ -37,6 +37,12 @@ trait CreatesBucketStreams
      * the same answer in the last case; in the first, the caller asked for that description. Any other refusal of the
      * first create passes on as it is.
      *
+     * Each create goes through {@see JetStreamContext::createStream()}, so a bucket without subjects of its own (a
+     * mirror) is sent without the `subjects` key and, on 10058, once more with `"subjects":[]` (#401). The lookup
+     * happens only after both forms of the first create were refused, and the corrected create tries both forms
+     * again: a mirror bucket's create() sends up to five requests (two creates, the lookup, two creates), while this
+     * trait's own retry stays one.
+     *
      * @param list<string> $subjects
      * @param array<string,mixed> $config The rest of the stream config.
      * @param bool $duplicateWindowIsDefault Whether a `duplicate_window` in `$config` is the default rather than the
