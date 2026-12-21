@@ -16,6 +16,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
+use IDCT\NATS\JetStream\Configuration\StreamConfiguration;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\KeyValue\KeyValueEntry;
@@ -2820,9 +2821,10 @@ final class JetStreamIntegrationTest extends TestCase
 
     /**
      * create() of a mirror bucket that nats.go made with the same settings (#399): made through createStream() with
-     * the stream config nats.go sends, which has a duplicate window of 2 minutes that the server stores as given.
-     * create(['mirror' => origin]) succeeds, and the config is unchanged. Before #399 create() sent no window and was
-     * refused with 10058 on every release. Runs in both integration stages (2.12 and 2.14).
+     * the stream config nats.go sends, which has a duplicate window of 2 minutes that the server stores as given, and
+     * no `subjects` key, as nats.go sends it (createStream() sent `[]` before #401, so this test made this client's own
+     * form then). create(['mirror' => origin]) succeeds, and the config is unchanged. Before #399 create() sent no
+     * window and was refused with 10058 on every release. Runs in both integration stages (2.12 and 2.14).
      */
     public function testJetStreamKeyValueCreateAcceptsAMirrorBucketNatsGoMade(): void
     {
@@ -2885,9 +2887,9 @@ final class JetStreamIntegrationTest extends TestCase
 
     /**
      * The reverse (#399): a mirror bucket and a sourced bucket that create() made have nats.go's duplicate window, so
-     * nats.go's create of each, the stream config nats.go sends through createStream(), succeeds. Before #399 the
-     * mirror one was refused with 10058 on every release, the sourced one on 2.14 and later. Runs in both integration
-     * stages (2.12 and 2.14).
+     * nats.go's create of each, the stream config nats.go sends through createStream(), succeeds (for the mirror
+     * without a `subjects` key since #401, as nats.go sends it). Before #399 the mirror one was refused with 10058 on
+     * every release, the sourced one on 2.14 and later. Runs in both integration stages (2.12 and 2.14).
      */
     public function testJetStreamKeyValueNatsGosCreateAcceptsAMirrorAndASourcedBucketCreateMade(): void
     {
@@ -2923,10 +2925,11 @@ final class JetStreamIntegrationTest extends TestCase
 
     /**
      * create() of a mirror bucket that an earlier release of this client made (#399), with the config its
-     * `create(['mirror' => origin])` sent: no description and no duplicate window, so the server stores none.
-     * create(['mirror' => origin]) succeeds at its second STREAM.CREATE, which leaves the default window out, and the
-     * config is unchanged: still no window. A STREAM.UPDATE in place of the second create would give the bucket one.
-     * Runs in both integration stages (2.12 and 2.14).
+     * `create(['mirror' => origin])` sent: no description, no duplicate window, and `"subjects":[]` (sent raw, since
+     * createStream() leaves an empty list out, #401), so the server stores no window. create(['mirror' => origin])
+     * succeeds at the trait's second STREAM.CREATE, which leaves the default window out, in its second form of
+     * `subjects`, and the config is unchanged: still no window. A STREAM.UPDATE in place of the second create would
+     * give the bucket one. Runs in both integration stages (2.12 and 2.14).
      */
     public function testJetStreamKeyValueCreateAcceptsAMirrorBucketAnEarlierReleaseMadeAndLeavesItWithoutAWindow(): void
     {
@@ -2941,7 +2944,7 @@ final class JetStreamIntegrationTest extends TestCase
         $js->keyValue($origin)->create()->await();
 
         try {
-            $js->createStream('KV_' . $bucket, [], self::earlierReleasesMirrorKeyValueConfig($origin))->await();
+            self::rawStreamCreate($client, 'KV_' . $bucket, self::earlierReleasesMirrorKeyValueConfig($origin) + ['subjects' => []]);
             $before = self::streamConfigOf($js, 'KV_' . $bucket);
             self::assertSame(0, $before['duplicate_window'] ?? 0);
 
@@ -2955,10 +2958,10 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
-     * create() of a mirror bucket that a release before #394 made (#399): the description "KV bucket <name>" and no
-     * duplicate window. create(['mirror' => origin]) succeeds at its second STREAM.CREATE, which carries both
-     * corrections, and the config is unchanged: the description kept, still no window. One correction per retry
-     * would be refused again. Runs in both integration stages (2.12 and 2.14).
+     * create() of a mirror bucket that a release before #394 made (#399): the description "KV bucket <name>", no
+     * duplicate window, and `"subjects":[]` (sent raw, #401). create(['mirror' => origin]) succeeds at the trait's
+     * second STREAM.CREATE, which carries both corrections, and the config is unchanged: the description kept, still
+     * no window. One correction per retry would be refused again. Runs in both integration stages (2.12 and 2.14).
      */
     public function testJetStreamKeyValueCreateAcceptsAMirrorBucketAReleaseBefore394MadeAndKeepsItsConfig(): void
     {
@@ -2973,11 +2976,11 @@ final class JetStreamIntegrationTest extends TestCase
         $js->keyValue($origin)->create()->await();
 
         try {
-            $js->createStream(
+            self::rawStreamCreate(
+                $client,
                 'KV_' . $bucket,
-                [],
-                array_merge(self::earlierReleasesKeyValueConfig($bucket), self::earlierReleasesMirrorKeyValueConfig($origin)),
-            )->await();
+                array_merge(self::earlierReleasesKeyValueConfig($bucket), self::earlierReleasesMirrorKeyValueConfig($origin), ['subjects' => []]),
+            );
             $before = self::streamConfigOf($js, 'KV_' . $bucket);
             self::assertSame('KV bucket ' . $bucket, $before['description'] ?? null);
             self::assertSame(0, $before['duplicate_window'] ?? 0);
@@ -2989,6 +2992,98 @@ final class JetStreamIntegrationTest extends TestCase
             self::deleteStreamsIfTheyExist($js, ['KV_' . $bucket, 'KV_' . $origin]);
             $client->disconnect()->await();
         }
+    }
+
+    /**
+     * create() of a mirror bucket that 2.51.3 made (#401): its config with nats.go's duplicate window and
+     * `"subjects":[]` (sent raw). On a server that has not restarted since, the server holds the empty list, so the
+     * create without the key is refused with 10058, and the same create with `"subjects":[]` succeeds; the config is
+     * unchanged. The only live test of that second request. Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueCreateAcceptsAMirrorBucketMadeWithAnEmptySubjectsList(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $origin = 'kvm3o' . $suffix;
+        $bucket = 'kvm3' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->keyValue($origin)->create()->await();
+
+        try {
+            self::rawStreamCreate(
+                $client,
+                'KV_' . $bucket,
+                self::earlierReleasesMirrorKeyValueConfig($origin) + ['duplicate_window' => 120_000_000_000, 'subjects' => []],
+            );
+            $before = self::streamConfigOf($js, 'KV_' . $bucket);
+            self::assertSame(120_000_000_000, $before['duplicate_window'] ?? null);
+
+            $js->keyValue($bucket)->create(['mirror' => $origin])->await();
+
+            self::assertSame($before, self::streamConfigOf($js, 'KV_' . $bucket));
+        } finally {
+            self::deleteStreamsIfTheyExist($js, ['KV_' . $bucket, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * createStream() and addStream() of a plain mirror stream, and createStream() of a stream that only sources, each
+     * made by a raw STREAM.CREATE without a `subjects` key, as nats.go and the `nats` CLI make them (#401): each create
+     * succeeds, and the configs are unchanged. Before #401 they sent `"subjects":[]` and were refused with 10058.
+     * Runs in both integration stages (2.12 and 2.14).
+     */
+    public function testJetStreamCreateOfAStreamWithoutSubjectsAcceptsOneMadeWithoutTheKey(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtoupper(bin2hex(random_bytes(3)));
+        $origin = 'NSORIG' . $suffix;
+        $mirror = 'NSMIR' . $suffix;
+        $aggregate = 'NSAGG' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $js->createStream($origin, ['nsorig.' . strtolower($suffix) . '.>'])->await();
+
+        try {
+            self::rawStreamCreate($client, $mirror, ['mirror' => ['name' => $origin]]);
+            self::rawStreamCreate($client, $aggregate, ['sources' => [['name' => $origin]]]);
+            $mirrorBefore = self::streamConfigOf($js, $mirror);
+            $aggregateBefore = self::streamConfigOf($js, $aggregate);
+
+            $js->createStream($mirror, [], ['mirror' => ['name' => $origin]])->await();
+            $js->addStream(StreamConfiguration::create($mirror)->set('mirror', ['name' => $origin]))->await();
+            $js->createStream($aggregate, [], ['sources' => [['name' => $origin]]])->await();
+
+            self::assertSame($mirrorBefore, self::streamConfigOf($js, $mirror));
+            self::assertSame($aggregateBefore, self::streamConfigOf($js, $aggregate));
+        } finally {
+            self::deleteStreamsIfTheyExist($js, [$mirror, $aggregate, $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
+     * Sends a raw STREAM.CREATE of `$stream` with `$config` exactly as given (#401), and fails the test on an error
+     * reply: createStream() leaves an empty `subjects` list out, so the form earlier releases sent needs a request of
+     * its own.
+     *
+     * @param array<string,mixed> $config
+     */
+    private static function rawStreamCreate(NatsClient $client, string $stream, array $config): void
+    {
+        $reply = $client->request(
+            '$JS.API.STREAM.CREATE.' . $stream,
+            json_encode(['name' => $stream] + $config, JSON_THROW_ON_ERROR),
+        )->await();
+        $answer = json_decode($reply->payload, true, 512, JSON_THROW_ON_ERROR);
+
+        self::assertIsArray($answer);
+        self::assertArrayNotHasKey('error', $answer, $reply->payload);
     }
 
     /**
