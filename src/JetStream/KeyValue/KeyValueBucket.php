@@ -135,9 +135,12 @@ final class KeyValueBucket
      * with sources, so without it such a bucket would differ from the one nats.go makes. It also matches a sourced
      * bucket that an earlier release made on nats-server 2.10 to 2.12, where the server filled in 2 minutes, after an
      * upgrade to 2.14 or later. A plain bucket gets no window from the client: the server stores the same 2 minutes,
-     * and a server whose `duplicate_window` limit is below 2 minutes still creates it. On such a server, a new mirror
-     * or sourced bucket is refused with err_code 10052, as nats.go's is; pass a `duplicate_window` within the limit
-     * (or 0 for a mirror).
+     * and a server whose `duplicate_window` limit is below 2 minutes still creates it. On such a server, create(),
+     * updateBucket() and createOrUpdateBucket() of a mirror or sourced bucket, existing ones included, are refused
+     * with err_code 10052 when `$options` gives no `duplicate_window` and no `ttl` within the limit, as nats.go's
+     * create is: the server checks the limit before it compares configs, so no fallback runs. Pass the bucket's own
+     * window: 0 sends what earlier releases sent (the server reads it as no window), except for a sourced bucket an
+     * earlier release made on 2.10 to 2.12 that 2.14 or later runs now, which needs the window in its stream config.
      *
      * The same fallback accepts a mirror or sourced bucket stored without a window, as an earlier release of this
      * client made them (a mirror on any server, a sourced bucket on 2.14 and later): when `$options` has no

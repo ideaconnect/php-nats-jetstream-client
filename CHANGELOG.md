@@ -50,11 +50,18 @@ of the next release that names the release and the entry it corrects.
   the side that stays on the earlier release: `create([..., 'duplicate_window' => 120_000_000_000])`, or the bucket's
   `ttl` when that is shorter than 2 minutes.
 - On a server whose JetStream limits cap the duplicate window below 2 minutes (a `duplicate_window` under
-  `jetstream { limits { ... } }`), `create()` of a new mirror or sourced bucket now fails with err_code 10052
-  ("duplicates window can not be larger then server limit of ..."), as nats.go's does. Pass `'duplicate_window' => 0`
-  (a mirror) or a window within the limit to create it as before. A plain bucket is not affected.
-- `updateBucket()` or `createOrUpdateBucket()` of a mirror or sourced bucket that an earlier release made without a
-  window gives it nats.go's window; `create()` leaves it as it is.
+  `jetstream { limits { ... } }`), `create()`, `updateBucket()` and `createOrUpdateBucket()` of a mirror or sourced
+  bucket now fail with err_code 10052 ("duplicates window can not be larger then server limit of ...") when the
+  options give no `duplicate_window` and no `ttl` within the limit, existing buckets included, as nats.go's create
+  does. The server checks the limit before it compares the config with the bucket's, so no fallback of `create()`
+  runs. Pass the bucket's own window. `'duplicate_window' => 0` sends what earlier releases sent (the server reads 0
+  as no window), so with it each call does what it did before, on a new mirror or sourced bucket and on one an earlier
+  release made. A sourced bucket that an earlier release made on nats-server 2.10 to 2.12 (where the server filled in
+  its default, capped at the limit) and that 2.14 or later runs now is refused with 10058 with `0`, as by the earlier
+  release: read its window (`$js->getStream('KV_<bucket>')->await()->raw['config']['duplicate_window']`) and pass
+  that. A plain bucket is not affected.
+- On a server without such a limit, `updateBucket()` or `createOrUpdateBucket()` of a mirror or sourced bucket that an
+  earlier release made without a window gives it nats.go's window; `create()` leaves it as it is.
 
 ### Documentation
 
