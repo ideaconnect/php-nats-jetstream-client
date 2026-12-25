@@ -1304,6 +1304,270 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertStringNotContainsString('"deleted":true', $writes);
     }
 
+    /** A link record as nats.go writes one: Go's zero `mtime`, and no `deleted` or `digest` key. */
+    private const STORED_LINK = '{"name":"shortcut","description":"The brand logo","bucket":"assets","nuid":"n9",'
+        . '"size":0,"chunks":0,"mtime":"0001-01-01T00:00:00Z","options":{"link":{"bucket":"assets","name":"real.bin"}}}';
+
+    private const STORED_BUCKET_LINK = '{"name":"shortcut","bucket":"assets","nuid":"n9","size":0,"chunks":0,'
+        . '"mtime":"0001-01-01T00:00:00Z","options":{"link":{"bucket":"other-bucket"}}}';
+
+    /** An object record with all that a rename or a re-tag has to keep, and a field this client does not know. */
+    private const STORED_OBJECT = '{"name":"logo.txt","description":"The company logo",'
+        . '"headers":{"Content-Type":["image/png"]},"metadata":{"team":"design"},"options":{"max_chunk_size":1024},'
+        . '"bucket":"assets","nuid":"n1","size":3,"chunks":1,"mtime":"0001-01-01T00:00:00Z","digest":"SHA-256=abc",'
+        . '"x_unknown":{"tier":1,"tags":["a"]}}';
+
+    /** @return iterable<string, array{bool}> */
+    public static function metaRecordReads(): iterable
+    {
+        yield 'Direct Get' => [false];
+        yield '503, then STREAM.MSG.GET' => [true];
+    }
+
+    /** @return iterable<string, array{string, array<string,string>, bool}> */
+    public static function linkRecords(): iterable
+    {
+        foreach (self::metaRecordReads() as $read => [$leaderRead]) {
+            yield 'object link, ' . $read => [self::STORED_LINK, ['bucket' => 'assets', 'name' => 'real.bin'], $leaderRead];
+            yield 'bucket link, ' . $read => [self::STORED_BUCKET_LINK, ['bucket' => 'other-bucket'], $leaderRead];
+        }
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function recordsToRename(): iterable
+    {
+        yield 'link' => [self::STORED_LINK, 'shortcut'];
+        yield 'object' => [self::STORED_OBJECT, 'logo.txt'];
+    }
+
+    /**
+     * updateMeta() changes the stored record instead of building a new one (#404): a link that is re-tagged keeps
+     * options.link and every other field, and gets no chunk size.
+     */
+    #[DataProvider('metaRecordReads')]
+    public function testUpdateMetaOfALinkKeepsItsRecord(bool $leaderRead): void
+    {
+        $since = time();
+        [$info, $published] = $this->updateStoredMeta(self::STORED_LINK, 'shortcut', null, ['team' => 'brand'], $leaderRead);
+
+        self::assertSame(['shortcut'], array_keys($published));
+        self::assertPublishedRecord(self::STORED_LINK, ['metadata' => ['team' => 'brand']], $published['shortcut'], $since);
+        self::assertSame(['bucket' => 'assets', 'name' => 'real.bin'], $info->link);
+    }
+
+    /**
+     * A renamed link, to an object or to a bucket, is still that link (#404).
+     *
+     * @param array<string,string> $link
+     */
+    #[DataProvider('linkRecords')]
+    public function testUpdateMetaRenamesALinkAsALink(string $stored, array $link, bool $leaderRead): void
+    {
+        $since = time();
+        [$info, $published] = $this->updateStoredMeta($stored, 'shortcut', 'alias', null, $leaderRead);
+
+        self::assertSame(['alias', 'shortcut'], array_keys($published));
+        self::assertPublishedRecord($stored, ['name' => 'alias'], $published['alias'], $since);
+        self::assertSame($link, $info->link);
+    }
+
+    /**
+     * A rename changes `name` and `mtime` only: the description, the headers, the record's own chunk size (the
+     * handle's is another one) and an unknown field go back as they were (#404).
+     */
+    #[DataProvider('metaRecordReads')]
+    public function testUpdateMetaRenameChangesOnlyTheNameAndTheTime(bool $leaderRead): void
+    {
+        $since = time();
+        [$info, $published] = $this->updateStoredMeta(self::STORED_OBJECT, 'logo.txt', 'brand.txt', null, $leaderRead);
+
+        self::assertPublishedRecord(self::STORED_OBJECT, ['name' => 'brand.txt'], $published['brand.txt'], $since);
+        self::assertSame('The company logo', $info->description);
+    }
+
+    /**
+     * New metadata replaces the whole bag, and nothing else of the record (#404).
+     */
+    #[DataProvider('metaRecordReads')]
+    public function testUpdateMetaReplacesTheMetadataBagAndNothingElse(bool $leaderRead): void
+    {
+        $since = time();
+        [, $published] = $this->updateStoredMeta(self::STORED_OBJECT, 'logo.txt', null, ['owner' => 'brand'], $leaderRead);
+
+        self::assertPublishedRecord(self::STORED_OBJECT, ['metadata' => ['owner' => 'brand']], $published['logo.txt'], $since);
+    }
+
+    /**
+     * An empty map of the stored record decodes to an empty PHP array, which must not go out as a JSON list (#404).
+     */
+    public function testUpdateMetaPublishesNoJsonListForAnEmptyMap(): void
+    {
+        [, $published] = $this->updateStoredMeta(
+            '{"name":"logo.txt","bucket":"assets","nuid":"n1","headers":{},"options":{},"metadata":{}}',
+            'logo.txt',
+        );
+
+        self::assertStringContainsString('"name":"logo.txt"', $published['logo.txt']);
+        self::assertStringNotContainsString('[]', $published['logo.txt']);
+    }
+
+    /**
+     * Maps keyed 0, 1, ... decode to PHP lists and still go out as maps (#404).
+     */
+    public function testUpdateMetaKeepsMapsWithNumberKeysAsMaps(): void
+    {
+        $stored = '{"name":"logo.txt","bucket":"assets","nuid":"n1","headers":{"0":["x"]},"metadata":{"0":"x","1":"y"}}';
+
+        $since = time();
+        [, $published] = $this->updateStoredMeta($stored, 'logo.txt');
+
+        self::assertPublishedRecord($stored, [], $published['logo.txt'], $since);
+    }
+
+    /**
+     * A header or metadata name that starts with a NUL byte is not lost (#299, #404).
+     */
+    public function testUpdateMetaKeepsNamesThatStartWithANulByte(): void
+    {
+        [, $published] = $this->updateStoredMeta(
+            '{"name":"logo.txt","bucket":"assets","nuid":"n1","headers":{"\u0000h":["v"]},"metadata":{"\u0000k":"v"}}',
+            'logo.txt',
+        );
+
+        // Decoded to arrays: json_decode() refuses to make an object property of such a name.
+        $record = json_decode($published['logo.txt'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($record);
+        self::assertSame(["\0h" => ['v']], $record['headers'] ?? null);
+        self::assertSame(["\0k" => 'v'], $record['metadata'] ?? null);
+    }
+
+    /**
+     * `[]` clears the metadata bag, which is not the same as leaving the argument out (#404).
+     */
+    public function testUpdateMetaClearsTheMetadataBagForAnEmptyArray(): void
+    {
+        [, $published] = $this->updateStoredMeta(self::STORED_OBJECT, 'logo.txt', null, []);
+
+        $record = json_decode($published['logo.txt'], false, 512, JSON_THROW_ON_ERROR);
+        self::assertInstanceOf(\stdClass::class, $record);
+        self::assertObjectNotHasProperty('metadata', $record);
+        self::assertSame('The company logo', $record->description ?? null);
+    }
+
+    /**
+     * The old name of a rename gets the plain tombstone, with nothing of the record: get() follows a link before it
+     * looks at `deleted`, so a tombstone that kept options.link would leave the old name readable (#404).
+     */
+    #[DataProvider('recordsToRename')]
+    public function testUpdateMetaRenameLeavesAPlainTombstoneUnderTheOldName(string $stored, string $name): void
+    {
+        $since = time();
+        [, $published] = $this->updateStoredMeta($stored, $name, 'alias');
+
+        self::assertPublishedRecord(
+            '{"name":"' . $name . '","bucket":"assets","nuid":"","size":0,"chunks":0,"digest":"","deleted":true,'
+                . '"options":{"max_chunk_size":4096}}',
+            [],
+            $published[$name],
+            $since,
+        );
+    }
+
+    /**
+     * Runs updateMeta() of $name, on a handle with a chunk size of 4096, against a store that holds the JSON text
+     * $stored as the record of $name: read with a Direct Get, or with $leaderRead with STREAM.MSG.GET after a 503. A
+     * new name has no record, and every publish is acked. The replies go out in request order, so a second read of
+     * the record would take the place of an ack.
+     *
+     * @param array<string,string>|null $metadata
+     * @return array{ObjectInfo, array<string,string>} the result, and the published meta bodies by object name
+     */
+    private function updateStoredMeta(
+        string $stored,
+        string $name,
+        ?string $newName = null,
+        ?array $metadata = null,
+        bool $leaderRead = false,
+    ): array {
+        $reply = static fn(string $body): string => sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($body), $body);
+        $envelope = json_encode(['message' => ['seq' => 2, 'data' => base64_encode($stored)]], JSON_THROW_ON_ERROR);
+        $unavailable = $this->directStatusReply(1, 503, 'No Responders');
+
+        $replies = $leaderRead ? [$unavailable, $reply($envelope)] : [$this->directReplyFromEnvelope($envelope, 1)];
+        if ($newName !== null && $newName !== $name) {
+            $free = $leaderRead
+                ? [$unavailable, $reply($this->notFound())]
+                : [$this->directStatusReply(1, 404, 'Message Not Found')];
+            $replies = [...$replies, ...$free];
+        }
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [...$replies, $reply($this->pubAck(8)), $reply($this->pubAck(9))]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4096);
+        $info = $store->updateMeta($name, $newName, $metadata)->await();
+
+        $published = [];
+        foreach ($transport->writes as $write) {
+            // HPUB <subject> <reply-to> <header bytes> <total bytes>, then the headers and the body.
+            if (preg_match('/\AHPUB \$O\.assets\.M\.(\S+) \S+ (\d+) (\d+)\r\n/', $write, $match) === 1) {
+                $published[(string) base64_decode(strtr($match[1], '-_', '+/'), true)]
+                    = substr($write, strlen($match[0]) + (int) $match[2], (int) $match[3] - (int) $match[2]);
+            }
+        }
+
+        return [$info, $published];
+    }
+
+    /**
+     * Asserts that the published body is the record $record with the fields of $changed and an `mtime` of this call.
+     *
+     * @param array<string,mixed> $changed
+     */
+    private static function assertPublishedRecord(string $record, array $changed, string $published, int $since): void
+    {
+        $body = json_decode($published, false, 512, JSON_THROW_ON_ERROR);
+        self::assertInstanceOf(\stdClass::class, $body);
+        $mtime = (string) ($body->mtime ?? '');
+        self::assertMatchesRegularExpression('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/', $mtime);
+        self::assertGreaterThanOrEqual($since, strtotime($mtime));
+        self::assertLessThanOrEqual(time(), strtotime($mtime));
+
+        $expected = json_decode($record, false, 512, JSON_THROW_ON_ERROR);
+        self::assertInstanceOf(\stdClass::class, $expected);
+        foreach ($changed + ['mtime' => $mtime] as $field => $value) {
+            $expected->{$field} = $value;
+        }
+
+        self::assertSame(self::canonicalJson(json_encode($expected, JSON_THROW_ON_ERROR)), self::canonicalJson($published));
+    }
+
+    /**
+     * $json with the keys of every object sorted, so that two records compare field by field and with their JSON
+     * types: `{}` stays apart from `[]`, and `1` from `"1"`.
+     */
+    private static function canonicalJson(string $json): string
+    {
+        $sorted = static function (mixed $value) use (&$sorted): mixed {
+            if ($value instanceof \stdClass) {
+                $properties = get_object_vars($value);
+                ksort($properties, SORT_STRING);
+
+                return (object) array_map($sorted, $properties);
+            }
+
+            return is_array($value) ? array_map($sorted, $value) : $value;
+        };
+
+        return json_encode($sorted(json_decode($json, false, 512, JSON_THROW_ON_ERROR)), JSON_THROW_ON_ERROR);
+    }
+
     /**
      * Verifies list enumerates meta subjects and reads the latest record per object.
      */
