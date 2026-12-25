@@ -429,7 +429,7 @@ final class ObjectStoreBucket
     /**
      * Builds a deleted-object tombstone meta record (empty content, deleted=true) - published by both
      * delete() and rename()'s old-name tombstone, which were byte-identical hand-built copies.
-     * It never carries options.link, also for a link: releases up to 2.51.6 follow a link before they
+     * It never carries options.link, also for a link: releases up to 2.51.7 follow a link before they
      * look at `deleted`, so they would go on reading the target (#406).
      *
      * @return array<string,mixed>

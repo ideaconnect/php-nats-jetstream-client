@@ -56,7 +56,7 @@ of the next release that names the release and the entry it corrects.
 
   `addLink()` refuses a target that is deleted, missing or itself a link, so the loop stops with that error at such a
   link. `delete()` it, or point it at a live object, and run the loop again.
-- Releases up to 2.51.6 still read a link that nats.go or the CLI deleted, so upgrade the readers before links are
+- Releases up to 2.51.7 still read a link that nats.go or the CLI deleted, so upgrade the readers before links are
   deleted that way.
 - Code that relied on the refusal for a deleted name has to ask `info()` first.
 

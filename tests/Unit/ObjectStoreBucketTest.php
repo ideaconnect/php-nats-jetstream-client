@@ -1158,7 +1158,7 @@ final class ObjectStoreBucketTest extends TestCase
     /**
      * A link has a NUID of its own (#406): nats.go refuses to read or delete a record without one. It is never the
      * target's, since delete() of the link and put() over it purge the chunks of the NUID in the record. The second
-     * call writes over a link without a NUID, as releases up to 2.51.6 stored it.
+     * call writes over a link without a NUID, as releases up to 2.51.7 stored it.
      */
     #[DataProvider('linkMethods')]
     public function testEveryLinkGetsANuidOfItsOwn(string $method): void
@@ -1227,7 +1227,7 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
-     * delete() of a link writes the plain tombstone, without options.link: releases up to 2.51.6 follow a link before
+     * delete() of a link writes the plain tombstone, without options.link: releases up to 2.51.7 follow a link before
      * they look at `deleted`, and would go on reading the target (#406).
      */
     #[DataProvider('storedLinks')]
@@ -1652,7 +1652,7 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
-     * The old name of a rename gets the plain tombstone, with nothing of the record: releases up to 2.51.6 follow a
+     * The old name of a rename gets the plain tombstone, with nothing of the record: releases up to 2.51.7 follow a
      * link before they look at `deleted`, so a tombstone that kept options.link would leave the old name readable
      * to them (#404).
      */
