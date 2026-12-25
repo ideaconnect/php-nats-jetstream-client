@@ -1280,6 +1280,38 @@ final class ClientParityIntegrationTest extends TestCase
     }
 
     /**
+     * #406 - the name of a deleted object, and of a deleted link, is free for a link, and neither delete() takes
+     * anything from the target.
+     */
+    public function testObjectStoreLinkTakesTheNameOfADeletedRecord(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'dl' . strtolower(bin2hex(random_bytes(4)));
+        $client = $this->client();
+        $store = $client->jetStream()->objectStore($bucket);
+        $store->create()->await();
+
+        $store->put('real.bin', 'the real content')->await();
+        $store->put('own.bin', 'its own content')->await();
+
+        // The first round deletes an object, the second the link that the first one made under its name.
+        foreach (['object', 'link'] as $deleted) {
+            $store->delete('own.bin')->await();
+            $gone = $store->get('own.bin')->await();
+            self::assertNull($gone, $deleted);
+            self::assertSame('the real content', $store->get('real.bin')->await()?->data, $deleted);
+
+            $store->addLink('own.bin', 'real.bin')->await();
+            $linked = $store->get('own.bin')->await();
+            self::assertSame('the real content', $linked?->data, $deleted);
+        }
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * #38 - a sealed bucket rejects further writes.
      */
     public function testObjectStoreSealRejectsWrites(): void

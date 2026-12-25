@@ -18,6 +18,48 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.0] - 2026-12-25
+
+### Fixed
+
+- `[bugfix]` nats.go and the `nats` CLI refused to read or delete a link that `addLink()` or `addBucketLink()` had
+  made ("object-store meta information invalid"): the link record had an empty `nuid`. Each link now gets a NUID of
+  its own (#406).
+- `[bugfix]` `get()` and `getToCallback()` still delivered the target of a link that nats.go or the `nats` CLI had
+  deleted: its delete marker keeps the link, and these reads followed it before they looked at `deleted`. A deleted
+  record now reads as `null`, also the one of a bucket link, where they threw (#406).
+
+### Changed
+
+- `[feature]` `addLink()` and `addBucketLink()` accept the name of a deleted object or link, as ADR-20 allows and
+  nats.java and nats.js do. Before, they refused the name of every record that was not a link, also a deleted one. The
+  name of a live object is still refused (#406).
+
+### Upgrade notes
+
+- Links that earlier releases made keep their empty `nuid`, and nats.go keeps refusing them. `addLink()` (or
+  `addBucketLink()`) again with the same name and target repairs one; metadata that `updateMeta()` had put on the link
+  is lost by that. This loop does it for a link in the bucket, a link into another bucket and a bucket link:
+
+  ```php
+  foreach ($store->list()->await() as $info) {
+      if (!$info->isLink() || $info->nuid !== '') {
+          continue;
+      }
+
+      $target = $info->link['name'] ?? null;
+      $target === null
+          ? $store->addBucketLink($info->name, $info->link['bucket'])->await()
+          : $store->addLink($info->name, $target, $info->link['bucket'])->await();
+  }
+  ```
+
+  `addLink()` refuses a target that is deleted, missing or itself a link, so the loop stops with that error at such a
+  link. `delete()` it, or point it at a live object, and run the loop again.
+- Releases up to 2.51.7 still read a link that nats.go or the CLI deleted, so upgrade the readers before links are
+  deleted that way.
+- Code that relied on the refusal for a deleted name has to ask `info()` first.
+
 ## [2.51.7] - 2026-12-25
 
 ### Fixed

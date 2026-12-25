@@ -1107,43 +1107,218 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertSame(['bucket' => 'assets', 'name' => 'v2.bin'], $link->link);
     }
 
-    /**
-     * A DELETED object's tombstone blocks addLink() exactly like a live object (nats.go parity:
-     * AddLink reads the info with ShowDeleted and returns ErrObjectAlreadyExists for any non-link
-     * record) - put -> delete -> addLink on the same name must throw, not create the link.
-     * Pre-fix the tombstone passed the guard, silently diverging from nats.go on shared buckets.
-     */
-    public function testAddLinkRejectsDeletedTombstoneName(): void
-    {
-        $tombstone = $this->metaGetResponse('shortcut', ['nuid' => '', 'size' => 0, 'chunks' => 0, 'deleted' => true]);
+    /** The NUID of "real.bin", the target of the links of the tests below: 22 hex digits, as nuid() makes them. */
+    private const TARGET_NUID = '0123456789abcdef012345';
 
+    /** @return iterable<string, array{string}> */
+    public static function linkMethods(): iterable
+    {
+        yield 'addLink()' => ['addLink'];
+        yield 'addBucketLink()' => ['addBucketLink'];
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function deletedRecordsToLinkOver(): iterable
+    {
+        $record = '{"name":"shortcut","bucket":"assets","deleted":true,"size":0,"chunks":0,';
+
+        foreach (self::linkMethods() as $call => [$method]) {
+            yield $call . ' over our own tombstone' => [$method, $record . '"nuid":"","options":{"max_chunk_size":131072}}'];
+            yield $call . ' over the marker nats.go leaves of an object' => [
+                $method,
+                $record . '"nuid":"kRVvOD7xFB9SMSIR0SP3FT","options":{"max_chunk_size":131072}}',
+            ];
+            yield $call . ' over the marker nats.go leaves of a link' => [
+                $method,
+                $record . '"nuid":"kRVvOD7xFB9SMSIR0SP3FT","options":{"link":{"bucket":"assets","name":"old.bin"}}}',
+            ];
+        }
+    }
+
+    /**
+     * The name of a deleted record is free for a link, whether the record was an object or a link (ADR-20, #406).
+     */
+    #[DataProvider('deletedRecordsToLinkOver')]
+    public function testALinkTakesTheNameOfADeletedRecord(string $method, string $stored): void
+    {
+        [$transport, $store] = $this->storeReplying($this->linkReplies($method, $stored));
+
+        $link = $this->makeLink($store, $method);
+
+        $published = $this->publishedMeta($transport);
+        self::assertSame(['shortcut'], array_column($published, 0));
+        $record = json_decode($published[0][1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($record);
+        $target = $method === 'addLink' ? ['bucket' => 'assets', 'name' => 'real.bin'] : ['bucket' => 'other-bucket'];
+        self::assertSame(['link' => $target], $record['options'] ?? null);
+        self::assertFalse($record['deleted'] ?? null);
+        self::assertSame($target, $link->link);
+    }
+
+    /**
+     * A link has a NUID of its own (#406): nats.go refuses to read or delete a record without one. It is never the
+     * target's, since delete() of the link and put() over it purge the chunks of the NUID in the record. The second
+     * call writes over a link without a NUID, as releases up to 2.51.7 stored it.
+     */
+    #[DataProvider('linkMethods')]
+    public function testEveryLinkGetsANuidOfItsOwn(string $method): void
+    {
+        $old = '{"name":"shortcut","bucket":"assets","nuid":"","options":{"link":{"bucket":"assets","name":"real.bin"}}}';
+        [$transport, $store] = $this->storeReplying([...$this->linkReplies($method), ...$this->linkReplies($method, $old)]);
+
+        $links = [$this->makeLink($store, $method), $this->makeLink($store, $method)];
+
+        $published = $this->publishedMeta($transport);
+        self::assertCount(2, $published);
+        foreach ($links as $call => $link) {
+            self::assertMatchesRegularExpression('/^[0-9a-f]{22}$/D', $link->nuid);
+            self::assertNotSame(self::TARGET_NUID, $link->nuid);
+            self::assertStringContainsString('"nuid":"' . $link->nuid . '"', $published[$call][1]);
+        }
+        self::assertNotSame($links[0]->nuid, $links[1]->nuid);
+    }
+
+    /** @return iterable<string, array{array<string,string>, bool}> */
+    public static function deletedLinkReads(): iterable
+    {
+        $links = [
+            'object link' => ['bucket' => 'assets', 'name' => 'real.bin'],
+            'bucket link' => ['bucket' => 'other-bucket'],
+        ];
+
+        foreach ($links as $kind => $link) {
+            yield $kind . ', get()' => [$link, false];
+            yield $kind . ', getToCallback()' => [$link, true];
+        }
+    }
+
+    /**
+     * nats.go deletes a link by marking its record, which keeps options.link: such a record reads as deleted, not as
+     * a link (#406). The target's replies are scripted too, so that a read that followed the link returns content.
+     *
+     * @param array<string,string> $link
+     */
+    #[DataProvider('deletedLinkReads')]
+    public function testADeletedLinkReadsAsNull(array $link, bool $toCallback): void
+    {
+        [$transport, $store] = $this->storeReplying([
+            $this->directMetaReply('shortcut', ['nuid' => 'kRVvOD7xFB9SMSIR0SP3FT', 'deleted' => true, 'options' => ['link' => $link]], 1),
+            $this->directMetaReply('real.bin', ['nuid' => self::TARGET_NUID, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')], 1),
+            $this->directChunkReply(self::TARGET_NUID, 'abc', 1),
+        ]);
+
+        $chunks = [];
+        $read = $toCallback
+            ? $store->getToCallback('shortcut', static function (string $chunk) use (&$chunks): void {
+                $chunks[] = $chunk;
+            })->await()
+            : $store->get('shortcut')->await();
+
+        self::assertNull($read);
+        self::assertSame([], $chunks);
+        self::assertSame(1, substr_count(implode('', $transport->writes), 'PUB $JS.API.DIRECT.GET.'));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function storedLinks(): iterable
+    {
+        yield 'object link' => [self::STORED_LINK];
+        yield 'bucket link' => [self::STORED_BUCKET_LINK];
+    }
+
+    /**
+     * delete() of a link writes the plain tombstone, without options.link: releases up to 2.51.7 follow a link before
+     * they look at `deleted`, and would go on reading the target (#406).
+     */
+    #[DataProvider('storedLinks')]
+    public function testDeleteOfALinkPublishesThePlainTombstone(string $stored): void
+    {
+        $since = time();
+        $record = json_encode(['message' => ['seq' => 2, 'data' => base64_encode($stored)]], JSON_THROW_ON_ERROR);
+        [$transport, $store] = $this->storeReplying([
+            $this->jsonReply($record),
+            $this->jsonReply($this->pubAck(8)),
+            $this->jsonReply('{"success":true,"purged":0}'),
+        ]);
+
+        $store->delete('shortcut')->await();
+
+        $published = $this->publishedMeta($transport);
+        self::assertSame(['shortcut'], array_column($published, 0));
+        self::assertPublishedRecord(
+            '{"name":"shortcut","bucket":"assets","nuid":"","size":0,"chunks":0,"digest":"","deleted":true,'
+                . '"options":{"max_chunk_size":131072}}',
+            [],
+            $published[0][1],
+            $since,
+        );
+    }
+
+    private function jsonReply(string $body): string
+    {
+        return sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($body), $body);
+    }
+
+    /**
+     * A handle of the bucket `assets` on a connected client whose requests are answered by $frames in order.
+     *
+     * @param list<string> $frames
+     * @return array{FakeTransport, ObjectStoreBucket}
+     */
+    private function storeReplying(array $frames): array
+    {
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
-        $this->muxReplies($transport, [
-            // Name check: "shortcut" holds a DELETED tombstone (STREAM.MSG.GET envelope).
-            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($tombstone), $tombstone),
-            // Only consumed by the PRE-FIX path (tombstone passes the guard): a live target and a
-            // publish ack would let the link complete, turning the missing rejection into a fail().
-            $this->directMetaReply('real.bin', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')], 2),
-            sprintf("MSG _INBOX.b 3 %d\r\n%s\r\n", strlen($this->pubAck(4)), $this->pubAck(4)),
-        ]);
+        $this->muxReplies($transport, $frames);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
 
-        try {
-            $client->jetStream()->objectStore('assets')->addLink('shortcut', 'real.bin')->await();
-            self::fail('a link over a deleted tombstone must be rejected (nats.go ErrObjectAlreadyExists)');
-        } catch (JetStreamException $e) {
-            // Pin the contract (the NAME is blocked with the already-exists error), not the exact
-            // phrasing - a message reword must not break this test (3rd-round review).
-            self::assertStringContainsString('shortcut', $e->getMessage());
-            self::assertStringContainsString('already exists', $e->getMessage());
+        return [$transport, $client->jetStream()->objectStore('assets')];
+    }
+
+    /**
+     * What one link call of "shortcut" reads, in request order: the record under the name ($stored, or none), for
+     * addLink() the target "real.bin", and the ack of the publish.
+     *
+     * @return list<string>
+     */
+    private function linkReplies(string $method, ?string $stored = null): array
+    {
+        $lookup = $stored === null
+            ? $this->notFound()
+            : json_encode(['message' => ['seq' => 2, 'data' => base64_encode($stored)]], JSON_THROW_ON_ERROR);
+        $target = $this->directMetaReply('real.bin', ['nuid' => self::TARGET_NUID, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')], 1);
+
+        return [$this->jsonReply($lookup), ...($method === 'addLink' ? [$target] : []), $this->jsonReply($this->pubAck(3))];
+    }
+
+    private function makeLink(ObjectStoreBucket $store, string $method): ObjectInfo
+    {
+        return $method === 'addLink'
+            ? $store->addLink('shortcut', 'real.bin')->await()
+            : $store->addBucketLink('shortcut', 'other-bucket')->await();
+    }
+
+    /**
+     * @return list<array{string, string}> the object name and the body of each meta record published, in write order
+     */
+    private function publishedMeta(FakeTransport $transport): array
+    {
+        $published = [];
+        foreach ($transport->writes as $write) {
+            // HPUB <subject> <reply-to> <header bytes> <total bytes>, then the headers and the body.
+            if (preg_match('/\AHPUB \$O\.assets\.M\.(\S+) \S+ (\d+) (\d+)\r\n/', $write, $match) === 1) {
+                $published[] = [
+                    (string) base64_decode(strtr($match[1], '-_', '+/'), true),
+                    substr($write, strlen($match[0]) + (int) $match[2], (int) $match[3] - (int) $match[2]),
+                ];
+            }
         }
 
-        self::assertStringNotContainsString('HPUB $O.assets.M.', implode('', $transport->writes), 'no link meta record may be written');
+        return $published;
     }
 
     /**
@@ -1238,6 +1413,24 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertTrue($link->isLink());
         self::assertSame(['bucket' => 'other-bucket'], $link->link);
         self::assertStringContainsString('"link":{"bucket":"other-bucket"}', $transport->writes[4]);
+    }
+
+    /**
+     * addBucketLink() refuses the name of a live object, as addLink() does.
+     */
+    public function testAddBucketLinkRejectsExistingLiveObject(): void
+    {
+        $stored = '{"name":"shortcut","bucket":"assets","nuid":"nLive","size":3,"chunks":1}';
+        [$transport, $store] = $this->storeReplying($this->linkReplies('addBucketLink', $stored));
+
+        try {
+            $this->makeLink($store, 'addBucketLink');
+            self::fail('a bucket link must not silently replace a live object');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('already exists', $e->getMessage());
+        }
+
+        self::assertSame([], $this->publishedMeta($transport));
     }
 
     /**
@@ -1459,8 +1652,9 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
-     * The old name of a rename gets the plain tombstone, with nothing of the record: get() follows a link before it
-     * looks at `deleted`, so a tombstone that kept options.link would leave the old name readable (#404).
+     * The old name of a rename gets the plain tombstone, with nothing of the record: releases up to 2.51.7 follow a
+     * link before they look at `deleted`, so a tombstone that kept options.link would leave the old name readable
+     * to them (#404).
      */
     #[DataProvider('recordsToRename')]
     public function testUpdateMetaRenameLeavesAPlainTombstoneUnderTheOldName(string $stored, string $name): void
@@ -1517,16 +1711,7 @@ final class ObjectStoreBucketTest extends TestCase
         $store = new ObjectStoreBucket($client, $client->jetStream(), 'assets', 4096);
         $info = $store->updateMeta($name, $newName, $metadata)->await();
 
-        $published = [];
-        foreach ($transport->writes as $write) {
-            // HPUB <subject> <reply-to> <header bytes> <total bytes>, then the headers and the body.
-            if (preg_match('/\AHPUB \$O\.assets\.M\.(\S+) \S+ (\d+) (\d+)\r\n/', $write, $match) === 1) {
-                $published[(string) base64_decode(strtr($match[1], '-_', '+/'), true)]
-                    = substr($write, strlen($match[0]) + (int) $match[2], (int) $match[3] - (int) $match[2]);
-            }
-        }
-
-        return [$info, $published];
+        return [$info, array_column($this->publishedMeta($transport), 1, 0)];
     }
 
     /**

@@ -295,8 +295,9 @@ final class ObjectStoreBucket
 
     /**
      * Creates a link object pointing at another object (by name) in this or another bucket. Mirrors
-     * nats.go / nats.java `ObjectStore.AddLink` (#48). The link stores no content; resolving it on
-     * read is tracked separately.
+     * nats.go / nats.java `ObjectStore.AddLink` (#48). The link stores no content; get() and
+     * getToCallback() follow it to the target (#59). It has a NUID of its own, without which nats.go
+     * refuses to read or delete it (#406).
      *
      * @return Future<ObjectInfo>
      */
@@ -335,16 +336,14 @@ final class ObjectStoreBucket
     }
 
     /**
-     * Rejects creating a link under a name currently held by any NON-LINK object record, exactly as
-     * nats.go's AddLink guard does (GetInfo with ShowDeleted + ErrObjectAlreadyExists): a LIVE
-     * stored object blocks because the rollup meta publish would silently replace its metadata,
-     * stranding its chunks forever, and a DELETED tombstone blocks too - nats.go's Delete keeps the
-     * meta record (only marks it deleted), so put -> delete -> addLink fails there as well, and
-     * diverging would fork cross-client behavior on shared buckets. Only an existing LINK is
-     * allowed - nats.go permits re-pointing an alias (a link stores no chunks, nothing is
-     * orphaned) - or no record at all. The lookup does NOT swallow errors: a transient lookup
-     * failure read as "name free" would let the publish overwrite a live object anyway - the exact
-     * loss this guard exists to prevent - so only a 404 for the record (not for the stream) means free.
+     * Rejects creating a link under the name of a LIVE object: the rollup meta publish would silently
+     * replace its metadata, stranding its chunks forever. The name is free with no record at all, with
+     * an existing link (re-pointing an alias: a link stores no chunks, nothing is orphaned) and with a
+     * deleted record (#406): ADR-20 allows that, and nats.java and nats.js do it. nats.go's AddLink
+     * still refuses the name of a deleted object. The lookup does NOT swallow errors: a transient
+     * lookup failure read as "name free" would let the publish overwrite a live object anyway - the
+     * exact loss this guard exists to prevent - so only a 404 for the record (not for the stream)
+     * means free.
      */
     private function assertNameFreeForLink(string $name): void
     {
@@ -352,7 +351,7 @@ final class ObjectStoreBucket
         // else (a transient 503 must fail the addLink, not read as "name free").
         $existing = $this->fetchInfo($name, false);
 
-        if ($existing !== null && !$existing->isLink()) {
+        if ($existing !== null && !$existing->deleted && !$existing->isLink()) {
             throw new JetStreamException(sprintf(
                 'Cannot create link "%s": an object record with that name already exists',
                 $name,
@@ -390,7 +389,8 @@ final class ObjectStoreBucket
         return [
             'name' => $name,
             'bucket' => $this->bucket,
-            'nuid' => '',
+            // Its own, never the target's: delete() and put() purge the chunks of the NUID in the record.
+            'nuid' => $this->nuid(),
             'size' => 0,
             'chunks' => 0,
             'digest' => '',
@@ -429,6 +429,8 @@ final class ObjectStoreBucket
     /**
      * Builds a deleted-object tombstone meta record (empty content, deleted=true) - published by both
      * delete() and rename()'s old-name tombstone, which were byte-identical hand-built copies.
+     * It never carries options.link, also for a link: releases up to 2.51.7 follow a link before they
+     * look at `deleted`, so they would go on reading the target (#406).
      *
      * @return array<string,mixed>
      */
@@ -879,7 +881,11 @@ final class ObjectStoreBucket
             }
 
             $info = $this->info($name)->await();
-            if ($info === null) {
+            if ($info === null || $info->deleted) {
+                // A deleted (tombstoned) object has no content; reading it returns null, consistent
+                // with a missing object and with the official client's not-found semantics. The
+                // tombstone metadata remains observable via info(). Asked before isLink(): nats.go's
+                // marker of a deleted link keeps options.link (#406).
                 return null;
             }
 
@@ -887,13 +893,6 @@ final class ObjectStoreBucket
                 $target = $this->linkTargetBucket($info, $name);
 
                 return $target->getInternal((string) ($info->link['name'] ?? ''), $depth + 1)->await();
-            }
-
-            if ($info->deleted) {
-                // A deleted (tombstoned) object has no content; reading it returns null, consistent
-                // with a missing object and with the official client's not-found semantics. The
-                // tombstone metadata remains observable via info().
-                return null;
             }
 
             $assembled = '';
@@ -956,7 +955,10 @@ final class ObjectStoreBucket
             }
 
             $info = $this->info($name)->await();
-            if ($info === null) {
+            if ($info === null || $info->deleted) {
+                // A deleted (tombstoned) object has no content to stream; return null (the callback is
+                // not invoked), consistent with get() and a missing object. info() still reveals the
+                // tombstone. Asked before isLink(), as in getInternal().
                 return null;
             }
 
@@ -964,13 +966,6 @@ final class ObjectStoreBucket
                 $target = $this->linkTargetBucket($info, $name);
 
                 return $target->getToCallbackInternal((string) ($info->link['name'] ?? ''), $chunkHandler, $depth + 1)->await();
-            }
-
-            if ($info->deleted) {
-                // A deleted (tombstoned) object has no content to stream; return null (the callback is
-                // not invoked), consistent with get() and a missing object. info() still reveals the
-                // tombstone.
-                return null;
             }
 
             $actualDigest = $this->streamChunks($info, $chunkHandler);
