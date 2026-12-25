@@ -20,7 +20,7 @@ final class BasicJsonSchemaValidatorTest extends TestCase
     {
         $validator = new BasicJsonSchemaValidator();
         $schema = ['type' => 'object', 'properties' => ['id' => ['type' => 'integer']]];
-        $message = static fn (string $payload): NatsMessage => new NatsMessage('svc.echo', 1, '_INBOX.1', $payload, null);
+        $message = static fn(string $payload): NatsMessage => new NatsMessage('svc.echo', 1, '_INBOX.1', $payload, null);
 
         self::assertNotNull($validator->validate($message('[1,2,3]'), $schema), 'a non-empty list is not an object');
         self::assertNull($validator->validate($message('{"id":5}'), $schema), 'a map still validates');

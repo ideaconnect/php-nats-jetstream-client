@@ -107,8 +107,8 @@ final class ProtocolParserFuzzTest extends TestCase
     public function testByteAtATimeReassemblyMatchesSinglePush(): void
     {
         $headerBlock = "NATS/1.0\r\nX-Trace: abc\r\n\r\n";
-        $stream =
-            "PING\r\n"
+        $stream
+            = "PING\r\n"
             . "MSG foo 1 5\r\nhello\r\n"
             . "PONG\r\n"
             . sprintf("HMSG bar 2 _INBOX.r %d %d\r\n%sworld\r\n", strlen($headerBlock), strlen($headerBlock) + 5, $headerBlock)
