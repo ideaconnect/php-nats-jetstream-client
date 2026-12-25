@@ -42,6 +42,24 @@ of the next release that names the release and the entry it corrects.
 
   Descriptions and headers that were lost cannot be read back.
 
+## [2.51.5] - 2026-12-25
+
+### Fixed
+
+- `[bugfix]` `ObjectInfo::$modified` was `0001-01-01T00:00:00Z` for every object that nats.go or the `nats` CLI had
+  stored (#405): `info()`, `get()`, `getToCallback()`, `list()` and `watch()` read it from the `mtime` field of the meta
+  record, where those clients write Go's zero time. ADR-20 takes the modification time from the server, so these reads
+  now report the server's time of the stored meta record, in UTC and whole seconds as before. The record's `mtime` is
+  used only when the message has no time. `mtime` is still written, and `put()`, `putStream()`, `putFast()`,
+  `putStreamFast()`, `addLink()`, `addBucketLink()`, `updateMeta()` and `delete()` still return this client's clock.
+
+### Upgrade notes
+
+- `modified` of objects this client stored is now the server's time too when they are read back, so it can differ from
+  what `put()` returned, by a second or by the difference between the two clocks. Code that compared the two to tell
+  whether the object was uploaded again should compare `nuid`. `updateMeta()` keeps the `nuid`: to see a change of the
+  metadata, compare the `revision` of two reads (what `put()` returns has none).
+
 ## [2.51.4] - 2026-12-21
 
 ### Fixed

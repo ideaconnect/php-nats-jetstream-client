@@ -157,6 +157,39 @@ final class NatsCliInteropIntegrationTest extends TestCase
     }
 
     /**
+     * The modification time of an object the CLI stored (#405): nats.go writes Go's zero time into the record and
+     * takes the time from the server's message (ADR-20), and so does this client.
+     */
+    public function testModificationTimeOfAnObjectNatsCliStoredIsReadByThisClient(): void
+    {
+        $bucket = 'iotobj' . bin2hex(random_bytes(3));
+
+        $add = $this->runNats(['object', 'add', $bucket]);
+        self::assertSame(0, $add['code'], 'nats object add failed: ' . $add['err']);
+
+        $client = $this->connect();
+
+        try {
+            $put = $this->runNats(['object', 'put', $bucket, '--name', 'doc.txt'], 'object-from-cli');
+            self::assertSame(0, $put['code'], 'nats object put failed: ' . $put['err']);
+
+            $store = $client->jetStream()->objectStore($bucket);
+            $info = $store->info('doc.txt')->await();
+            self::assertNotNull($info);
+            $listed = $store->list()->await();
+            self::assertCount(1, $listed);
+
+            foreach (['info()' => $info->modified, 'list()' => $listed[0]->modified] as $read => $modified) {
+                self::assertMatchesRegularExpression('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/', $modified, $read);
+                self::assertEqualsWithDelta(time(), strtotime($modified), 60, $read);
+            }
+        } finally {
+            $this->runNats(['object', 'rm', '--force', $bucket]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
      * create() of a mirror bucket that `nats kv add --mirror` made (#401): natscli sends no `subjects` key for a
      * mirror, and create() now sends none either, so the bucket is accepted as it is. Before #401 create() sent
      * `"subjects":[]` and was refused with err_code 10058 on every server release.

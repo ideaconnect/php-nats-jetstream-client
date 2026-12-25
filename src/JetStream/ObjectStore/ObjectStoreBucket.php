@@ -21,6 +21,7 @@ use IDCT\NATS\JetStream\FastPublisher;
 use IDCT\NATS\JetStream\JetStreamApi;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\JetStreamRequest;
+use IDCT\NATS\JetStream\Models\JsMessageMetadata;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 
 use function Amp\async;
@@ -1234,8 +1235,9 @@ final class ObjectStoreBucket
         $record = $metadata;
 
         $revision = isset($message['seq']) ? (int) $message['seq'] : null;
+        $serverTime = is_string($message['time'] ?? null) ? $message['time'] : null;
 
-        return ObjectInfo::fromArray($this->bucket, $metadata, $revision);
+        return $this->storedObjectInfo($metadata, $revision, $serverTime);
     }
 
     /**
@@ -1401,8 +1403,14 @@ final class ObjectStoreBucket
                         return;
                     }
 
+                    // Null-tolerant parse, so a delivery without an ack subject cannot throw out of the dispatch loop.
+                    $delivery = JsMessageMetadata::fromMessage($message);
+                    $serverTime = $delivery !== null && $delivery->timestampNanos !== 0
+                        ? $delivery->timestamp()->format('Y-m-d\TH:i:s\Z')
+                        : null;
+
                     /** @var array<string,mixed> $metadata */
-                    $handler(ObjectInfo::fromArray($this->bucket, $metadata, $this->jetStream->streamSequenceOf($message)));
+                    $handler($this->storedObjectInfo($metadata, $this->jetStream->streamSequenceOf($message), $serverTime));
                 },
                 filterSubject: $filter,
                 idleHeartbeatNs: is_int($idleHeartbeat) ? $idleHeartbeat : null,
@@ -1931,9 +1939,29 @@ final class ObjectStoreBucket
         $record = $metadata;
 
         $revision = isset($headers['Nats-Sequence']) ? (int) $headers['Nats-Sequence'] : null;
-        $info = ObjectInfo::fromArray($this->bucket, $metadata, $revision);
+        $info = $this->storedObjectInfo($metadata, $revision, $headers['Nats-Time-Stamp'] ?? null);
 
         return $info->name === '' ? null : $info;
+    }
+
+    /**
+     * Builds the {@see ObjectInfo} of a meta record read back from the stream. ADR-20 takes the modification time from
+     * the server's time of the stored message, not from the record: nats.go writes Go's zero time into `mtime`. The
+     * record's `mtime` stands only when the message has no time.
+     *
+     * @param array<string,mixed> $record
+     * @param string|null $serverTime the message's time as the server writes it: RFC 3339 in UTC, the fraction left out
+     *        when it is zero
+     */
+    private function storedObjectInfo(array $record, ?int $revision, ?string $serverTime): ObjectInfo
+    {
+        // Matched as text: DateTimeImmutable reads '' and 'now' as the current time, and throws on text it cannot
+        // read, which would end a whole list(). The fraction is cut, not rounded.
+        if (preg_match('/\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z\z/', $serverTime ?? '', $time) === 1) {
+            $record['mtime'] = $time[1] . 'Z';
+        }
+
+        return ObjectInfo::fromArray($this->bucket, $record, $revision);
     }
 
     /**

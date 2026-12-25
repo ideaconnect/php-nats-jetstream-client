@@ -55,8 +55,11 @@ final class ObjectStoreBucketTest extends TestCase
         return 'SHA-256=' . strtr(base64_encode(hash('sha256', $data, true)), '+/', '-_');
     }
 
-    /** @param array<string,mixed> $extra */
-    private function metaGetResponse(string $name, array $extra): string
+    /**
+     * @param array<string,mixed> $extra
+     * @param array<string,mixed> $messageFields further fields of the reply's `message`, such as `time`
+     */
+    private function metaGetResponse(string $name, array $extra, array $messageFields = []): string
     {
         $meta = array_merge([
             'name' => $name,
@@ -70,7 +73,7 @@ final class ObjectStoreBucketTest extends TestCase
                 'subject' => '$O.assets.M.' . $this->encodeName($name),
                 'seq' => 2,
                 'data' => base64_encode((string) json_encode($meta, JSON_THROW_ON_ERROR)),
-            ],
+            ] + $messageFields,
         ], JSON_THROW_ON_ERROR);
     }
 
@@ -83,8 +86,9 @@ final class ObjectStoreBucketTest extends TestCase
      * Builds a Direct Get reply (HMSG) whose body is the raw meta JSON, as list() now reads it.
      *
      * @param array<string,mixed> $extra
+     * @param string $moreHeaders further header lines, each with its CRLF
      */
-    private function directMetaReply(string $name, array $extra, int $sid): string
+    private function directMetaReply(string $name, array $extra, int $sid, string $moreHeaders = ''): string
     {
         $meta = array_merge([
             'name' => $name,
@@ -93,7 +97,7 @@ final class ObjectStoreBucketTest extends TestCase
             'deleted' => false,
         ], $extra);
         $body = (string) json_encode($meta, JSON_THROW_ON_ERROR);
-        $hdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $this->encodeName($name) . "\r\nNats-Sequence: 2\r\n\r\n";
+        $hdrs = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Subject: \$O.assets.M." . $this->encodeName($name) . "\r\nNats-Sequence: 2\r\n{$moreHeaders}\r\n";
         $h = strlen($hdrs);
 
         return sprintf("HMSG _INBOX.x %d %d %d\r\n%s%s\r\n", $sid, $h, $h + strlen($body), $hdrs, $body);
@@ -2330,6 +2334,213 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertSame('OBJ_assets', $bucket->streamName());
         self::assertSame('$O.assets.C.', $bucket->chunkPrefix());
         self::assertSame('$O.assets.M.', $bucket->metaPrefix());
+    }
+
+    /** A server time with a fraction above .5, so that rounding it would give the next second. */
+    private const SERVER_TIME = '2026-12-25T07:12:38.951037251Z';
+
+    /** The server leaves the fraction out when it is zero. */
+    private const SERVER_TIME_WITHOUT_FRACTION = '2026-12-25T07:12:38Z';
+
+    /**
+     * Every way a stored meta record is read back.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function storedRecordReads(): iterable
+    {
+        yield 'info() over Direct Get' => ['info-direct'];
+        yield 'info() over STREAM.MSG.GET' => ['info-fallback'];
+        yield 'list() batched' => ['list-batched'];
+        yield 'list() per object over Direct Get' => ['list-direct'];
+        yield 'list() per object over STREAM.MSG.GET' => ['list-fallback'];
+        yield 'watch()' => ['watch'];
+    }
+
+    /**
+     * The reads above, and a watch delivery that has no ack subject to carry a time.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function storedRecordReadsWithoutATime(): iterable
+    {
+        yield from self::storedRecordReads();
+        yield 'watch(), a delivery without an ack subject' => ['watch-no-ack'];
+    }
+
+    /**
+     * Text the server does not send as a message time. watch() is left out: its time is a number in the ack subject.
+     *
+     * @return iterable<string, array{string, string|int}>
+     */
+    public static function unreadableServerTimes(): iterable
+    {
+        foreach (self::storedRecordReads() as $label => [$read]) {
+            if ($read === 'watch') {
+                continue;
+            }
+
+            yield "{$label}: now" => [$read, 'now'];
+            yield "{$label}: text before the time" => [$read, 'at 2026-12-25T07:12:38Z'];
+            yield "{$label}: text after the time" => [$read, '2026-12-25T07:12:38Z or so'];
+            yield "{$label}: an offset" => [$read, '2026-12-25T07:12:38+01:00'];
+        }
+
+        yield 'info() over STREAM.MSG.GET: a number' => ['info-fallback', 1798182758];
+    }
+
+    /** ADR-20 does not store the time: nats.go and the nats CLI write Go's zero time into `mtime` (#405). */
+    #[DataProvider('storedRecordReads')]
+    public function testModifiedIsTheServersTimeWhereTheRecordHasGosZeroTime(string $read): void
+    {
+        $info = $this->readStoredRecord($read, '0001-01-01T00:00:00Z', self::SERVER_TIME);
+
+        self::assertSame('2026-12-25T07:12:38Z', $info->modified);
+    }
+
+    #[DataProvider('storedRecordReads')]
+    public function testModifiedIsTheServersTimeAlsoWhereTheRecordHasALaterMtime(string $read): void
+    {
+        $info = $this->readStoredRecord($read, '2030-01-01T00:00:00Z', self::SERVER_TIME);
+
+        self::assertSame('2026-12-25T07:12:38Z', $info->modified);
+    }
+
+    #[DataProvider('storedRecordReadsWithoutATime')]
+    public function testModifiedIsTheRecordsMtimeWhenTheMessageHasNoTime(string $read): void
+    {
+        $info = $this->readStoredRecord($read, '2030-01-01T00:00:00Z', null);
+
+        self::assertSame('2030-01-01T00:00:00Z', $info->modified);
+    }
+
+    #[DataProvider('unreadableServerTimes')]
+    public function testModifiedIsTheRecordsMtimeWhenTheMessagesTimeIsNotATime(string $read, string|int $serverTime): void
+    {
+        $info = $this->readStoredRecord($read, '2030-01-01T00:00:00Z', $serverTime);
+
+        self::assertSame('2030-01-01T00:00:00Z', $info->modified);
+    }
+
+    #[DataProvider('storedRecordReads')]
+    public function testModifiedReadsAServerTimeWithoutAFraction(string $read): void
+    {
+        $info = $this->readStoredRecord($read, '2030-01-01T00:00:00Z', self::SERVER_TIME_WITHOUT_FRACTION);
+
+        self::assertSame('2026-12-25T07:12:38Z', $info->modified);
+    }
+
+    /** Earlier releases of this client read `mtime`, so put() goes on writing it. */
+    public function testPutStillWritesMtimeWithThisClientsClock(): void
+    {
+        $transport = $this->scriptedServer();
+        $this->muxReplies($transport, [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($this->pubAck(1)), $this->pubAck(1)),
+            sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($this->pubAck(2)), $this->pubAck(2)),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $before = time();
+        $stored = $client->jetStream()->objectStore('assets')->put('logo.txt', 'hello')->await();
+        $after = time();
+
+        $published = array_values(array_filter(
+            $transport->writes,
+            static fn(string $write): bool => str_starts_with($write, 'HPUB $O.assets.M.'),
+        ));
+        self::assertCount(1, $published);
+        if (preg_match('/"mtime":"([^"]*)"/', $published[0], $mtime) !== 1) {
+            self::fail('the published record has no mtime');
+        }
+        self::assertSame($stored->modified, $mtime[1]);
+        self::assertGreaterThanOrEqual($before, strtotime($mtime[1]));
+        self::assertLessThanOrEqual($after, strtotime($mtime[1]));
+    }
+
+    /**
+     * Reads logo.txt through $read and returns what it reports. The stored record carries $mtime, and the server gives
+     * $serverTime as the time of the stored message: the Nats-Time-Stamp header, message.time, or the ack subject of a
+     * watch delivery. Null leaves the time out (0 in the ack subject).
+     */
+    private function readStoredRecord(string $read, string $mtime, string|int|null $serverTime): ObjectInfo
+    {
+        $meta = ['mtime' => $mtime, 'nuid' => 'n1', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')];
+        $timeHeader = $serverTime === null ? '' : "Nats-Time-Stamp: {$serverTime}\r\n";
+        $envelope = $this->metaGetResponse('logo.txt', $meta, $serverTime === null ? [] : ['time' => $serverTime]);
+
+        $subjects = sprintf('{"state":{"subjects":{"$O.assets.M.%s":1}}}', $this->encodeName('logo.txt'));
+        $lastPage = '{"state":{"subjects":{}}}';
+        $subjectPages = [
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($subjects), $subjects),
+            sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($lastPage), $lastPage),
+        ];
+        $direct = $this->directMetaReply('logo.txt', $meta, 1, $timeHeader);
+        $fallback = [
+            $this->directStatusReply(1, 503, 'No Responders'),
+            sprintf("MSG _INBOX.y 1 %d\r\n%s\r\n", strlen($envelope), $envelope),
+        ];
+        $created = '{"stream_name":"OBJ_assets","name":"OBJWATCH","config":{"deliver_subject":"_INBOX.JS.PUSH.x","ack_policy":"none"}}';
+
+        $transport = $this->scriptedServer();
+        $this->muxReplies($transport, match ($read) {
+            'info-direct' => [$direct],
+            'info-fallback' => $fallback,
+            'list-batched' => $subjectPages,
+            'list-direct' => [...$subjectPages, $direct],
+            'list-fallback' => [...$subjectPages, ...$fallback],
+            'watch', 'watch-no-ack' => [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($created), $created)],
+            default => self::fail("unknown read {$read}"),
+        });
+
+        if ($read === 'list-batched') {
+            $transport->enqueueOnWriteContaining = [
+                '_INBOX.JS.DGET' => [$this->directMetaReply('logo.txt', $meta, 2, "Nats-Num-Pending: 0\r\n" . $timeHeader)],
+            ];
+        } elseif ($read === 'list-direct' || $read === 'list-fallback') {
+            ServerWithoutBatchedDirectGet::install($transport);
+        } elseif ($read === 'watch' || $read === 'watch-no-ack') {
+            $body = (string) json_encode(['name' => 'logo.txt', 'bucket' => 'assets', 'deleted' => false] + $meta, JSON_THROW_ON_ERROR);
+            $nanos = match ($serverTime) {
+                null => '0',
+                self::SERVER_TIME => '1798182758951037251',
+                self::SERVER_TIME_WITHOUT_FRACTION => '1798182758000000000',
+                default => self::fail("no ack subject timestamp for {$serverTime}"),
+            };
+            $ack = $read === 'watch' ? " \$JS.ACK.OBJ_assets.OBJWATCH.1.7.1.{$nanos}.0" : '';
+            $transport->enqueueOnWriteContaining = [
+                'SUB _INBOX.JS.ORD' => [
+                    sprintf("MSG \$O.assets.M.%s 2%s %d\r\n%s\r\n", $this->encodeName('logo.txt'), $ack, strlen($body), $body),
+                ],
+            ];
+        }
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+        $store = $client->jetStream()->objectStore('assets');
+
+        $seen = [];
+        if ($read === 'watch' || $read === 'watch-no-ack') {
+            $store->watch(static function (ObjectInfo $info) use (&$seen): void {
+                $seen[] = $info;
+            })->await();
+            $client->processIncoming()->await();
+        } elseif (str_starts_with($read, 'list-')) {
+            $seen = $store->list()->await();
+        } else {
+            $seen = array_filter([$store->info('logo.txt')->await()]);
+        }
+
+        // The read went the way its name says.
+        self::assertSame(
+            str_ends_with($read, '-fallback'),
+            str_contains(implode('', $transport->writes), '$JS.API.STREAM.MSG.GET.OBJ_assets'),
+        );
+        self::assertCount(1, $seen);
+
+        return $seen[0];
     }
 
     public function testPutRejectsEmptyName(): void
