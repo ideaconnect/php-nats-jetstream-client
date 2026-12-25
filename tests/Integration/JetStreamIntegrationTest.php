@@ -3668,6 +3668,84 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * A callback that needs longer than the server's default inactive_threshold of 5 s for one batch still gets the
+     * whole object: the download consumer is kept between two pulls (#403).
+     */
+    public function testJetStreamObjectStoreDownloadSurvivesACallbackSlowerThanFiveSeconds(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'obj' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), $bucket, 64);
+        $store->create()->await();
+
+        // 100 chunks of 64 bytes: a second batch is pulled after the slow callback of the first.
+        $payload = random_bytes(100 * 64);
+        $stored = $store->put('slow.bin', $payload)->await();
+        self::assertSame(100, $stored->chunks);
+
+        $chunks = [];
+        $info = $store->getToCallback('slow.bin', static function (string $chunk) use (&$chunks): void {
+            // Once, in the first batch. The server adds up to 1 s to its default, so 7 s is past it for certain.
+            if ($chunks === []) {
+                delay(7.0);
+            }
+
+            $chunks[] = $chunk;
+        })->await();
+
+        self::assertSame(str_split($payload, 64), $chunks);
+        self::assertNotNull($info);
+        self::assertSame('slow.bin', $info->name);
+        self::assertSame(100, $info->chunks);
+        self::assertSame($stored->nuid, $info->nuid);
+        self::assertSame($stored->digest, $info->digest);
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
+     * A bucket whose stream caps a consumer's inactive_threshold below the 5 minutes a download asks for is still
+     * read by get() and getToCallback(), with the stream's limit on the consumer (#403).
+     */
+    public function testJetStreamObjectStoreDownloadFromABucketWithALowerConsumerLimit(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'obj' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $store = new ObjectStoreBucket($client, $client->jetStream(), $bucket, 64);
+        $created = $store->create(['consumer_limits' => ['inactive_threshold' => 60_000_000_000]])->await();
+        self::assertSame(['inactive_threshold' => 60_000_000_000], $created->raw['config']['consumer_limits'] ?? null);
+
+        $payload = random_bytes(3 * 64);
+        $stored = $store->put('limited.bin', $payload)->await();
+        self::assertSame(3, $stored->chunks);
+
+        $retrieved = $store->get('limited.bin')->await();
+        self::assertNotNull($retrieved);
+        self::assertSame($payload, $retrieved->data);
+
+        $received = '';
+        $info = $store->getToCallback('limited.bin', static function (string $chunk) use (&$received): void {
+            $received .= $chunk;
+        })->await();
+
+        self::assertSame($payload, $received);
+        self::assertNotNull($info);
+        self::assertSame($stored->digest, $info->digest);
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies object retrieval fails with digest mismatch when metadata digest is corrupted.
      */
     public function testJetStreamObjectStoreDigestMismatch(): void
