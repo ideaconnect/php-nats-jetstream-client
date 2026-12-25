@@ -3746,6 +3746,101 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * A KV bucket whose stream caps a consumer's inactive_threshold below the 5 minutes the client asks for by default
+     * still serves keys(), history() and watch() (#411).
+     */
+    public function testJetStreamKeyValueReadsOfABucketWithALowerConsumerLimit(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'lim' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $kv = $js->keyValue($bucket);
+        $created = $kv->create(['history' => 5, 'consumer_limits' => ['inactive_threshold' => 60_000_000_000]])->await();
+        self::assertSame(['inactive_threshold' => 60_000_000_000], $created->raw['config']['consumer_limits'] ?? null);
+
+        $kv->put('a', 'one')->await();
+        $kv->put('a', 'two')->await();
+
+        self::assertSame(['a'], $kv->keys()->await());
+        self::assertSame(
+            ['one', 'two'],
+            array_map(static fn(KeyValueEntry $entry): ?string => $entry->value, $kv->history('a')->await()),
+        );
+
+        /** @var list<string> $seen */
+        $seen = [];
+        $sid = $kv->watch(static function (KeyValueEntry $entry) use (&$seen): void {
+            $seen[] = $entry->key . '=' . $entry->value;
+        })->await();
+
+        $kv->put('b', 'later')->await();
+
+        $cancellation = new TimeoutCancellation(5.0);
+        try {
+            while ($seen === []) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame(['b=later'], $seen);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
+     * An Object Store watch() on a bucket whose stream caps a consumer's inactive_threshold below 5 minutes delivers
+     * updates, and its consumer has the stream's limit (#411).
+     */
+    public function testJetStreamObjectStoreWatchOfABucketWithALowerConsumerLimit(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'obj' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $store = $js->objectStore($bucket);
+        $created = $store->create(['consumer_limits' => ['inactive_threshold' => 60_000_000_000]])->await();
+        self::assertSame(['inactive_threshold' => 60_000_000_000], $created->raw['config']['consumer_limits'] ?? null);
+
+        $seen = null;
+        $sid = $store->watch(static function (\IDCT\NATS\JetStream\ObjectStore\ObjectInfo $info) use (&$seen): void {
+            $seen = $info;
+        })->await();
+
+        $names = $js->consumerNames('OBJ_' . $bucket)->await();
+        self::assertCount(1, $names);
+        $config = $js->getConsumer('OBJ_' . $bucket, $names[0])->await()->raw['config'] ?? null;
+        self::assertIsArray($config);
+        self::assertSame(60_000_000_000, $config['inactive_threshold'] ?? null);
+
+        $store->put('logo.txt', 'hello-object')->await();
+
+        $cancellation = new TimeoutCancellation(5.0);
+        try {
+            while ($seen === null) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertNotNull($seen);
+        self::assertSame('logo.txt', $seen->name);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies object retrieval fails with digest mismatch when metadata digest is corrupted.
      */
     public function testJetStreamObjectStoreDigestMismatch(): void

@@ -18,6 +18,18 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` On a stream whose `consumer_limits.inactive_threshold` is below 5 minutes, the server refused every
+  ephemeral push consumer of this client with err_code 10153, because the client asked for 5 minutes although the
+  caller had named no threshold. So KV `keys()`, `listKeys()`, `history()`, `purgeDeletes()` and `watch()`, Object
+  Store `watch()`, `subscribeOrderedConsumer()`, `subscribeEphemeralPushConsumer()` and
+  `createEphemeralPushConsumer()` failed there. A create refused this way is now sent once more without the field, and
+  the consumer gets the stream's limit. An `inactive_threshold` that the caller gives is sent as it is, and its refusal
+  reaches the caller as before (#411).
+
 ## [2.52.0] - 2026-12-25
 
 ### Fixed

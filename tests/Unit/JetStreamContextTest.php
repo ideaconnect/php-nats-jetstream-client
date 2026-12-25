@@ -3731,6 +3731,114 @@ final class JetStreamContextTest extends TestCase
         self::assertStringNotContainsString('"durable_name"', $transport->writes[3]);
     }
 
+    private const PUSH_CONSUMER_CREATED = '{"stream_name":"ORDERS","name":"EP1","config":{"deliver_subject":"deliver.ep"}}';
+
+    /** The refusal of a consumer above the stream's `consumer_limits.inactive_threshold`. */
+    private const PUSH_THRESHOLD_ABOVE_THE_LIMIT = '{"error":{"code":400,"err_code":10153,'
+        . '"description":"consumer inactive threshold exceeds system limit of 1m0s"}}';
+
+    private const PUSH_CONSUMERS_LIMIT_REACHED = '{"error":{"code":400,"err_code":10026,'
+        . '"description":"maximum consumers limit reached"}}';
+
+    /**
+     * The subject and the decoded JSON body of each JetStream API request, in write order.
+     *
+     * @return list<array{string, array<string,mixed>}>
+     */
+    private static function jsApiRequests(FakeTransport $transport): array
+    {
+        return array_map(static function (string $write): array {
+            $lines = explode("\r\n", $write);
+
+            /** @var array<string,mixed> $body */
+            $body = json_decode($lines[1], true, flags: JSON_THROW_ON_ERROR);
+
+            return [explode(' ', $lines[0])[1], $body];
+        }, self::jsApiWrites($transport));
+    }
+
+    /**
+     * A stream that limits `consumer_limits.inactive_threshold` below 5 minutes refuses the create with err_code
+     * 10153 (#411): the same create is sent once more without the threshold, which the server then takes from the
+     * stream's limit.
+     */
+    public function testAnEphemeralPushConsumerAboveTheStreamsLimitIsCreatedWithoutAThreshold(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_THRESHOLD_ABOVE_THE_LIMIT, self::PUSH_CONSUMER_CREATED],
+        );
+
+        $consumer = $js->createEphemeralPushConsumer(
+            'ORDERS',
+            'deliver.ep',
+            'orders.*',
+            ['deliver_policy' => 'new', 'headers_only' => true],
+        )->await();
+
+        self::assertSame('EP1', $consumer->name);
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(2, $requests);
+        [$subject, $body] = $requests[0];
+        self::assertSame(300_000_000_000, $body['config']['inactive_threshold'] ?? null);
+        unset($body['config']['inactive_threshold']);
+        self::assertSame([$subject, $body], $requests[1]);
+    }
+
+    /** A threshold the caller named is not dropped, also when it equals the client's default (#411). */
+    public function testARefusedThresholdOfTheCallerSendsOneCreate(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_THRESHOLD_ABOVE_THE_LIMIT, self::PUSH_CONSUMER_CREATED],
+        );
+
+        try {
+            $js->createEphemeralPushConsumer('ORDERS', 'deliver.ep', null, ['inactive_threshold' => 300_000_000_000])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10153, $e->getErrCode());
+        }
+
+        self::assertCount(1, self::jsApiWrites($transport));
+    }
+
+    /** Only err_code 10153 is answered with a second create (#411), not every refusal of code 400. */
+    public function testAnEphemeralPushConsumerRefusedForAnotherReasonSendsOneCreate(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_CONSUMERS_LIMIT_REACHED, self::PUSH_CONSUMER_CREATED],
+        );
+
+        try {
+            $js->createEphemeralPushConsumer('ORDERS', 'deliver.ep')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10026, $e->getErrCode());
+        }
+
+        self::assertCount(1, self::jsApiWrites($transport));
+    }
+
+    /** The answer to the create without a threshold is the call's answer, also when it is a refusal (#411). */
+    public function testARefusedCreateWithoutAThresholdReachesTheCaller(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_THRESHOLD_ABOVE_THE_LIMIT, self::PUSH_CONSUMERS_LIMIT_REACHED, self::PUSH_CONSUMER_CREATED],
+        );
+
+        try {
+            $js->createEphemeralPushConsumer('ORDERS', 'deliver.ep')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10026, $e->getErrCode());
+        }
+
+        self::assertCount(2, self::jsApiWrites($transport));
+    }
+
     /**
      * Verifies push subscription auto-responds to flow-control and forwards payload deliveries.
      */
