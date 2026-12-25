@@ -2641,6 +2641,12 @@ The `UNSUB` a dropped shared reply inbox (mux) owes belongs to the connection it
 - `testWatchToleratesMalformedMetadataAndKeepsDispatching` - watch() silently skips a non-JSON meta delivery and still delivers a subsequent valid one (only the valid nuid is seen).
 - `testWatchSkipsDeleteMarker` - watch() skips a server delete-marker frame (Nats-Marker-Reason) even with a valid non-empty body, while still delivering a later valid update (issue #5).
 - `testInfoReturnsNullForDeleteMarker` - info() returns null when the latest meta record is a server delete-marker (Nats-Marker-Reason header) despite a non-empty body (issue #5).
+- `testModifiedIsTheServersTimeWhereTheRecordHasGosZeroTime` - With Go's zero time in the record's `mtime`, `modified` is the server's time of the message, cut to whole seconds, over each way a record is read: info() (Direct Get and STREAM.MSG.GET), list() (batched, per object over Direct Get and over STREAM.MSG.GET) and watch() (#405).
+- `testModifiedIsTheServersTimeAlsoWhereTheRecordHasALaterMtime` - The server's time also replaces a later `mtime`, over the same six reads (#405).
+- `testModifiedIsTheRecordsMtimeWhenTheMessageHasNoTime` - With no Nats-Time-Stamp header, no `message.time` or 0 in the ack subject, `modified` is the record's `mtime`; the same for a watch delivery without an ack subject (#405).
+- `testModifiedIsTheRecordsMtimeWhenTheMessagesTimeIsNotATime` - `now`, a time with text before or after it, a time with an offset and a number in `message.time` count as no time: `modified` is the record's `mtime` (#405).
+- `testModifiedReadsAServerTimeWithoutAFraction` - A server time without a fraction, which the server writes when the fraction is zero, is read, over the six reads (#405).
+- `testPutStillWritesMtimeWithThisClientsClock` - The record put() publishes still has `mtime`: this client's clock, equal to the returned `modified`, for earlier releases that read it (#405).
 - `testBucketSubjectHelpers` - streamName()/chunkPrefix()/metaPrefix() return OBJ_assets, $O.assets.C. and $O.assets.M. respectively.
 - `testPutRejectsEmptyName` - put() with an empty object name throws JetStreamException "Invalid object name".
 - `testPutSplitsIntoMultipleChunksWithSmallChunkSize` - put() of a 10-byte payload with chunkSize 4 splits into 3 chunks, emitting 3 chunk PUBs and recording "chunks":3.
@@ -4245,6 +4251,7 @@ The readers of `StreamInfo` and `ConsumerInfo` against a live server (#298), in 
 - `testCreateAcceptsAMirrorBucketNatsCliMade` - Creates an origin bucket, runs `nats kv add <mirror> --mirror <origin>` (exit 0), then keyValue(<mirror>)->create(['mirror' => <origin>]) succeeds: natscli sends no `subjects` key, nor does create() since #401. On `main` it failed with 10058 in both stages.
 - `testNatsCliAcceptsAMirrorBucketCreateMade` - The reverse: create(['mirror' => <origin>]) makes the mirror bucket, and `nats kv add <mirror> --mirror <origin>` of it exits 0 (#401). On `main` natscli refused it ("bucket name already in use") in both stages.
 - `testObjectStoreWrittenByNatsCliIsReadableByThisClient` - Adds an object bucket and puts 'doc.txt' (content 'object-from-cli') via the CLI over stdin, then reads it through this client; asserts the object is non-null and its data equals 'object-from-cli'.
+- `testModificationTimeOfAnObjectNatsCliStoredIsReadByThisClient` - Adds an object bucket and puts 'doc.txt' via the CLI; `modified` from info() and from list() is `Y-m-d\TH:i:s\Z` within 60 s of now. Before #405 both were `0001-01-01T00:00:00Z`.
 
 ### tests/Integration/NatsClientIntegrationTest.php
 - `testConnectAndDisconnect` - Connects to a live server, asserts `serverInfo()` is non-null, then disconnects cleanly.
