@@ -18,7 +18,11 @@ final class ObjectInfo
      * @param int $chunks Number of chunk messages used to store object bytes.
      * @param string $digest Content digest (`SHA-256=<base64url>`) recorded in the object metadata by the
      *                       writing client; verified on read by `get()` / `getToCallback()`.
-     * @param string $modified RFC3339 timestamp of last object modification.
+     * @param string $modified RFC3339 timestamp of last object modification. When the object was read (info(),
+     *                         get(), getToCallback(), list(), watch()), it is the server's time of the stored meta
+     *                         record, in UTC and whole seconds (ADR-20); the record's `mtime` is used only if the
+     *                         message has no time. What put(), putStream(), putFast(), putStreamFast(), addLink(),
+     *                         addBucketLink(), updateMeta() and delete() return has this client's clock.
      * @param bool $deleted Whether this metadata represents a deleted tombstone.
      * @param string $nuid Object NUID; chunks are stored under `$O.<bucket>.C.<nuid>` (official layout).
      * @param array<string,string> $metadata
