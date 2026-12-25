@@ -8,6 +8,8 @@ use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Protocol\Enum\ProtocolFrameType;
 use IDCT\NATS\Protocol\ProtocolParser;
 use PHPUnit\Framework\TestCase;
+use Random\Engine\Mt19937;
+use Random\Randomizer;
 
 /**
  * Robustness / fuzz coverage for the protocol parser - the kind of timing/byte-boundary and
@@ -26,16 +28,16 @@ final class ProtocolParserFuzzTest extends TestCase
 {
     public function testArbitraryBytesOnlyRaiseProtocolException(): void
     {
-        mt_srand(20260613);
+        $random = new Randomizer(new Mt19937(20260613));
 
         $iterations = 3000;
         $completed = 0;
         for ($i = 0; $i < $iterations; $i++) {
             $parser = new ProtocolParser();
-            $length = mt_rand(0, 80);
+            $length = $random->getInt(0, 80);
             $chunk = '';
             for ($j = 0; $j < $length; $j++) {
-                $chunk .= chr(mt_rand(0, 255));
+                $chunk .= chr($random->getInt(0, 255));
             }
 
             try {
@@ -69,16 +71,16 @@ final class ProtocolParserFuzzTest extends TestCase
         ];
         $tokenCount = count($tokens);
 
-        mt_srand(424242);
+        $random = new Randomizer(new Mt19937(424242));
 
         $iterations = 3000;
         $completed = 0;
         for ($i = 0; $i < $iterations; $i++) {
             $parser = new ProtocolParser();
-            $parts = mt_rand(1, 10);
+            $parts = $random->getInt(1, 10);
             $chunk = '';
             for ($p = 0; $p < $parts; $p++) {
-                $chunk .= $tokens[mt_rand(0, $tokenCount - 1)];
+                $chunk .= $tokens[$random->getInt(0, $tokenCount - 1)];
             }
 
             try {
@@ -105,8 +107,8 @@ final class ProtocolParserFuzzTest extends TestCase
     public function testByteAtATimeReassemblyMatchesSinglePush(): void
     {
         $headerBlock = "NATS/1.0\r\nX-Trace: abc\r\n\r\n";
-        $stream =
-            "PING\r\n"
+        $stream
+            = "PING\r\n"
             . "MSG foo 1 5\r\nhello\r\n"
             . "PONG\r\n"
             . sprintf("HMSG bar 2 _INBOX.r %d %d\r\n%sworld\r\n", strlen($headerBlock), strlen($headerBlock) + 5, $headerBlock)

@@ -1406,7 +1406,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeRejectsMissingUpgradeHeaders(): void
     {
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n\r\n");
 
         self::assertInstanceOf(ConnectionException::class, $error);
@@ -1426,7 +1426,7 @@ final class WebSocketTransportTest extends TestCase
     public function testHandshakeRejectsWhenEitherUpgradeOrConnectionHeaderIsMissingAlone(): void
     {
         // Upgrade header missing, Connection present: $upgradeOk must default to (and stay) false.
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Connection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n\r\n");
 
@@ -1434,7 +1434,7 @@ final class WebSocketTransportTest extends TestCase
         self::assertStringContainsString('RFC 6455 4.1', $error->getMessage());
 
         // Connection header missing, Upgrade present: $connectionOk must default to (and stay) false.
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n\r\n");
 
@@ -1449,7 +1449,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeRejectsUnsolicitedCompression(): void
     {
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n", compression: false);
@@ -1470,7 +1470,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeValidatesCompressionParameters(): void
     {
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: permessage-deflate; mystery_param=1\r\n\r\n", compression: true);
@@ -1486,7 +1486,7 @@ final class WebSocketTransportTest extends TestCase
         // RFC 7692 7.1.1.1: server_no_context_takeover was offered, so the server must ECHO it or
         // decline - accepting without it means the server may retain deflate context across
         // messages, which this per-message-inflate codec cannot decode.
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n", compression: true);
@@ -1499,7 +1499,7 @@ final class WebSocketTransportTest extends TestCase
             $error->getMessage(),
         );
 
-        [$error, $transport] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error, $transport] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n\r\n", compression: true);
@@ -1534,7 +1534,7 @@ final class WebSocketTransportTest extends TestCase
             'server_max_window_bits="15"',
             'SERVER_MAX_WINDOW_BITS=12',
         ] as $param) {
-            [$error, $transport] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+            [$error, $transport] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
                 . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                 . "Sec-WebSocket-Accept: {$accept}\r\n"
                 . "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover; {$param}\r\n\r\n", compression: true);
@@ -1556,7 +1556,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeAcceptsWindowBitsListedBeforeContextTakeoverEcho(): void
     {
-        [$error, $transport] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error, $transport] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=12; server_no_context_takeover\r\n\r\n", compression: true);
@@ -1591,7 +1591,7 @@ final class WebSocketTransportTest extends TestCase
             'xserver_max_window_bits=12',
             'server_max_window_bits=12x',
         ] as $param) {
-            [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+            [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
                 . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                 . "Sec-WebSocket-Accept: {$accept}\r\n"
                 . "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; {$param}\r\n\r\n", compression: true);
@@ -1609,7 +1609,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeRejectsNon101StatusLine(): void
     {
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 403 Forbidden\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 403 Forbidden\r\n"
             . "Content-Length: 0\r\n\r\n");
 
         self::assertInstanceOf(ConnectionException::class, $error);
@@ -1624,7 +1624,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeRejectsStatusLineWithLeadingGarbage(): void
     {
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "banner HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "banner HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n\r\n");
 
@@ -1643,7 +1643,7 @@ final class WebSocketTransportTest extends TestCase
     public function testHandshakeRejectsOversizedResponseHeaders(): void
     {
         // 20 000 header-ish bytes with no "\r\n\r\n" terminator anywhere.
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => str_repeat('X', 20000));
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => str_repeat('X', 20000));
 
         self::assertInstanceOf(ConnectionException::class, $error);
         self::assertStringContainsString('exceeded the maximum header size', $error->getMessage());
@@ -1656,7 +1656,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeHeaderSizeBoundIsExclusiveAtExactly16384Bytes(): void
     {
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => str_repeat('X', 16384));
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => str_repeat('X', 16384));
 
         self::assertInstanceOf(ConnectionException::class, $error);
         self::assertSame(
@@ -1674,7 +1674,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeParsesPaddedHeaderNamesAndUnpaddedValues(): void
     {
-        [$error, $transport] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error, $transport] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade : websocket\r\n"
             . "Connection:Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n\r\n");
@@ -1765,7 +1765,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeSkipsMalformedHeaderLineWithoutColon(): void
     {
-        [$error, $transport] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error, $transport] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "ThisLineHasNoColonAndMustBeSkipped\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n\r\n");
@@ -1781,7 +1781,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeRejectsInvalidAcceptKey(): void
     {
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}CORRUPT\r\n\r\n");
 
@@ -1797,7 +1797,7 @@ final class WebSocketTransportTest extends TestCase
     public function testHandshakeRejectsUnsupportedExtensionResponses(): void
     {
         // A different extension than the one offered.
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: x-webkit-deflate-frame\r\n\r\n", compression: true);
@@ -1810,7 +1810,7 @@ final class WebSocketTransportTest extends TestCase
         );
 
         // A comma-separated list (a second extension) is equally unsupported.
-        [$error] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover, x-foo\r\n\r\n", compression: true);
@@ -1829,7 +1829,7 @@ final class WebSocketTransportTest extends TestCase
      */
     public function testHandshakeToleratesEmptyCompressionParameter(): void
     {
-        [$error, $transport] = $this->handshakeAgainst(static fn (string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
+        [$error, $transport] = $this->handshakeAgainst(static fn(string $accept): string => "HTTP/1.1 101 Switching Protocols\r\n"
             . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             . "Sec-WebSocket-Accept: {$accept}\r\n"
             . "Sec-WebSocket-Extensions: permessage-deflate; ; client_no_context_takeover; server_no_context_takeover\r\n\r\n", compression: true);
@@ -1939,7 +1939,7 @@ final class WebSocketTransportTest extends TestCase
         $server = listen('tcp://127.0.0.1:0');
         $address = (string) $server->getAddress();
 
-        $accept = async(static fn (): ?Socket => $server->accept());
+        $accept = async(static fn(): ?Socket => $server->accept());
         $clientSocket = connect('tcp://' . $address);
         $serverSocket = $accept->await();
         self::assertInstanceOf(Socket::class, $serverSocket);

@@ -234,7 +234,7 @@ final class JetStreamContext_9MutationTest extends TestCase
         $transport = new FakeTransport($this->infoAndPong());
         // One packed chunk holds both pulls' batches: FIFO gives 'a' to the head (pull#0) and 'b' to
         // the tail (pull#1), so both are ready together when the retire pass runs.
-        $this->packedGenerationResponder($transport, 'S', 'C', static fn (string $head, string $tail, int $sid): array => [
+        $this->packedGenerationResponder($transport, 'S', 'C', static fn(string $head, string $tail, int $sid): array => [
             self::msgFrame($head, $sid, 'a') . self::msgFrame($tail, $sid, 'b'),
         ]);
         $js = $this->context($transport);
