@@ -60,6 +60,18 @@ of the next release that names the release and the entry it corrects.
   deleted that way.
 - Code that relied on the refusal for a deleted name has to ask `info()` first.
 
+## [2.51.7] - 2026-12-25
+
+### Fixed
+
+- `[bugfix]` A download of an object of more than 64 chunks failed with `JetStream pull request ended with status 503`
+  (#403) when one batch of 64 chunks took longer than 5 seconds: a slow `getToCallback()` callback, or `get()` and
+  `getToCallback()` over a slow link, where the batch is still on the wire. The download consumer named no
+  `inactive_threshold`, so the server deleted it after its default of 5 seconds. It now asks for 5 minutes, counted
+  from the request for each batch. A bucket whose stream has a lower `consumer_limits.inactive_threshold` refuses that
+  (err_code 10153); the consumer is then created without it and gets the stream's limit. The consumer of a process that
+  dies during a download now stays for 5 minutes (or the stream's limit) instead of 5 seconds.
+
 ## [2.51.6] - 2026-12-25
 
 ### Fixed
