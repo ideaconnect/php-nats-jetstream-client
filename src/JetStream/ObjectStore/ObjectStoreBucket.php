@@ -1231,9 +1231,9 @@ final class ObjectStoreBucket
         if ($metadata === null) {
             return null;
         }
+        $record = $metadata;
 
         $revision = isset($message['seq']) ? (int) $message['seq'] : null;
-        $record = $metadata;
 
         return ObjectInfo::fromArray($this->bucket, $metadata, $revision);
     }
@@ -1928,10 +1928,10 @@ final class ObjectStoreBucket
         if (!is_array($metadata)) {
             return null;
         }
+        $record = $metadata;
 
         $revision = isset($headers['Nats-Sequence']) ? (int) $headers['Nats-Sequence'] : null;
         $info = ObjectInfo::fromArray($this->bucket, $metadata, $revision);
-        $record = $metadata;
 
         return $info->name === '' ? null : $info;
     }
