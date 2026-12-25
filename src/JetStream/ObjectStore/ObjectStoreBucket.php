@@ -49,6 +49,21 @@ final class ObjectStoreBucket
     private const DOWNLOAD_BATCH_EXPIRES_MS = 10000;
 
     /**
+     * The download consumer's `inactive_threshold` in nanoseconds (5 minutes): how long the server keeps it between
+     * two pulls, while a batch is on the wire and the chunk callback handles it. The server's default, 5 s, ends a
+     * download to a slow receiver with a 503 (#403).
+     */
+    private const DOWNLOAD_INACTIVE_THRESHOLD_NS = 300_000_000_000;
+
+    /**
+     * The server's err_code (JSConsumerInactiveThresholdExcess) for a consumer whose `inactive_threshold` is above the
+     * stream's `consumer_limits.inactive_threshold`.
+     *
+     * @see https://github.com/nats-io/nats-server/blob/v2.15.4/server/errors.json#L1512-L1521
+     */
+    private const ERR_CODE_INACTIVE_THRESHOLD_EXCESS = 10153;
+
+    /**
      * Default upload window: the number of chunk publishes put() and putStream() keep in flight at
      * once. Bounds outstanding PubAcks/memory while letting their round-trips overlap instead of
      * running strictly serially. Set per handle with the constructor's `$uploadWindow`.
@@ -913,6 +928,10 @@ final class ObjectStoreBucket
      * have to be held in memory. The content digest is computed incrementally and verified after
      * the final chunk.
      *
+     * The chunks are pulled 64 at a time, and the callback has 5 minutes for each 64, counted from the request for
+     * that batch, so the transfer counts too. A lower `consumer_limits.inactive_threshold` on the bucket's stream is
+     * the limit instead. After that the download fails with code 503.
+     *
      * @param callable(string):void $chunkHandler
      * @return Future<ObjectInfo|null>
      */
@@ -1018,11 +1037,24 @@ final class ObjectStoreBucket
         try {
             // A read-only download uses ack_policy=none: there is nothing to ack, and an explicit
             // policy risks ack_wait redelivery on a slow link re-hashing a chunk into a digest mismatch.
-            $consumer = $this->jetStream->createEphemeralConsumer(
-                $this->streamName(),
-                $this->chunkSubjectForNuid($info->nuid),
-                ['deliver_policy' => 'all', 'ack_policy' => 'none'],
-            )->await();
+            $subject = $this->chunkSubjectForNuid($info->nuid);
+            $options = ['deliver_policy' => 'all', 'ack_policy' => 'none'];
+
+            try {
+                $consumer = $this->jetStream->createEphemeralConsumer(
+                    $this->streamName(),
+                    $subject,
+                    $options + ['inactive_threshold' => self::DOWNLOAD_INACTIVE_THRESHOLD_NS],
+                )->await();
+            } catch (JetStreamException $refused) {
+                if ($refused->getErrCode() !== self::ERR_CODE_INACTIVE_THRESHOLD_EXCESS) {
+                    throw $refused;
+                }
+
+                // The stream's limit is lower than ours: a consumer that names no threshold gets the limit.
+                $consumer = $this->jetStream->createEphemeralConsumer($this->streamName(), $subject, $options)->await();
+            }
+
             $consumerName = $consumer->name;
 
             while ($remaining > 0) {

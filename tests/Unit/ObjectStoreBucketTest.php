@@ -2593,6 +2593,184 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertStringContainsString('"batch":3', $writes);
     }
 
+    private const DOWNLOAD_CONSUMER_CREATED = '{"stream_name":"OBJ_assets","name":"EPHDL","config":{"ack_policy":"none"}}';
+
+    /** The refusal of a consumer above the stream's `consumer_limits.inactive_threshold`. */
+    private const THRESHOLD_ABOVE_THE_LIMIT = '{"error":{"code":400,"err_code":10153,'
+        . '"description":"consumer inactive threshold exceeds system limit of 1m0s"}}';
+
+    /**
+     * A connected handle of the bucket `assets` holding `multi.bin` in the chunks "abc", "def" and "ghi", whose
+     * CONSUMER.CREATE requests are answered by $createReplies in order, ahead of the reply to CONSUMER.DELETE (#403).
+     *
+     * @param list<string> $createReplies
+     * @return array{transport: FakeTransport, store: ObjectStoreBucket}
+     */
+    private function storeHoldingThreeChunks(array $createReplies): array
+    {
+        $meta = $this->metaGetResponse('multi.bin', [
+            'nuid' => 'nuiddl',
+            'size' => 9,
+            'chunks' => 3,
+            'digest' => $this->digestOf('abcdefghi'),
+        ]);
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $transport->enqueueOnWriteContaining = [
+            '_INBOX.JS.FETCH' => [
+                "MSG _INBOX.JS.FETCH.c 2 3\r\nabc\r\n",
+                "MSG _INBOX.JS.FETCH.c 2 3\r\ndef\r\n",
+                "MSG _INBOX.JS.FETCH.c 2 3\r\nghi\r\n",
+            ],
+        ];
+        $this->muxReplies($transport, [
+            $this->directReplyFromEnvelope($meta, 1), // info()
+            ...array_map(
+                static fn(string $reply): string => sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($reply), $reply),
+                [...$createReplies, '{"success":true}'],
+            ),
+        ]);
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        return ['transport' => $transport, 'store' => $client->jetStream()->objectStore('assets')];
+    }
+
+    /**
+     * The configs of the CONSUMER.CREATE requests written, in write order (#403).
+     *
+     * @return list<array<string,mixed>>
+     */
+    private static function consumerCreateConfigs(FakeTransport $transport): array
+    {
+        $written = implode('', $transport->writes);
+        preg_match_all('/PUB \$JS\.API\.CONSUMER\.CREATE\.OBJ_assets \S+ (\d+)\r\n/', $written, $heads, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
+
+        $configs = [];
+        foreach ($heads as $head) {
+            $payload = substr($written, $head[0][1] + strlen($head[0][0]), (int) $head[1][0]);
+            $request = json_decode($payload, true, 16, JSON_THROW_ON_ERROR);
+            self::assertIsArray($request);
+            self::assertIsArray($request['config'] ?? null);
+            /** @var array<string,mixed> $config */
+            $config = $request['config'];
+            $configs[] = $config;
+        }
+
+        return $configs;
+    }
+
+    /**
+     * Downloads `multi.bin` with get() or getToCallback() and returns the bytes it handed over.
+     */
+    private static function downloadWith(string $method, ObjectStoreBucket $store): string
+    {
+        if ($method === 'get') {
+            return (string) $store->get('multi.bin')->await()?->data;
+        }
+
+        $received = '';
+        $store->getToCallback('multi.bin', static function (string $chunk) use (&$received): void {
+            $received .= $chunk;
+        })->await();
+
+        return $received;
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function downloadMethods(): iterable
+    {
+        yield 'get()' => ['get'];
+        yield 'getToCallback()' => ['getToCallback'];
+    }
+
+    /**
+     * The download consumer asks to be kept for 5 minutes between two pulls (#403): without an inactive_threshold the
+     * server deletes it after 5 s, while the callback still handles a batch or the batch is still on the wire.
+     */
+    #[DataProvider('downloadMethods')]
+    public function testADownloadCreatesItsConsumerWithAnInactiveThresholdOfFiveMinutes(string $method): void
+    {
+        $download = $this->storeHoldingThreeChunks([self::DOWNLOAD_CONSUMER_CREATED]);
+
+        self::assertSame('abcdefghi', self::downloadWith($method, $download['store']));
+
+        $configs = self::consumerCreateConfigs($download['transport']);
+        self::assertCount(1, $configs);
+        self::assertSame(
+            [
+                'ack_policy' => 'none',
+                'deliver_policy' => 'all',
+                'filter_subject' => '$O.assets.C.nuiddl',
+                'inactive_threshold' => 300_000_000_000,
+            ],
+            self::sortedByKey($configs[0]),
+        );
+    }
+
+    /**
+     * A bucket whose stream limits `consumer_limits.inactive_threshold` below 5 minutes refuses that create with
+     * err_code 10153 (#403): the same create is sent once more without the threshold, which the server then takes
+     * from the stream's limit.
+     */
+    public function testADownloadWhoseThresholdIsAboveTheStreamsLimitCreatesItsConsumerWithoutOne(): void
+    {
+        $download = $this->storeHoldingThreeChunks([self::THRESHOLD_ABOVE_THE_LIMIT, self::DOWNLOAD_CONSUMER_CREATED]);
+
+        self::assertSame('abcdefghi', self::downloadWith('get', $download['store']));
+
+        $configs = self::consumerCreateConfigs($download['transport']);
+        self::assertCount(2, $configs);
+        $expected = $configs[0];
+        self::assertArrayHasKey('inactive_threshold', $expected);
+        unset($expected['inactive_threshold']);
+        self::assertSame(self::sortedByKey($expected), self::sortedByKey($configs[1]));
+        self::assertStringContainsString(
+            'PUB $JS.API.CONSUMER.DELETE.OBJ_assets.EPHDL ',
+            implode('', $download['transport']->writes),
+        );
+    }
+
+    /**
+     * Only err_code 10153 is answered with a second create (#403): another refusal of the same code 400 reaches the
+     * caller after one request, although a second create would have been accepted.
+     */
+    public function testADownloadWhoseConsumerIsRefusedForAnotherReasonSendsOneCreate(): void
+    {
+        $refused = '{"error":{"code":400,"err_code":10026,"description":"maximum consumers limit reached"}}';
+        $download = $this->storeHoldingThreeChunks([$refused, self::DOWNLOAD_CONSUMER_CREATED]);
+
+        try {
+            self::downloadWith('get', $download['store']);
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10026, $e->getErrCode());
+        }
+
+        self::assertCount(1, self::consumerCreateConfigs($download['transport']));
+    }
+
+    /** A second refusal reaches the caller: the create without a threshold is not repeated (#403). */
+    public function testADownloadWhoseSecondCreateIsRefusedTooSendsNoThird(): void
+    {
+        $download = $this->storeHoldingThreeChunks(
+            [self::THRESHOLD_ABOVE_THE_LIMIT, self::THRESHOLD_ABOVE_THE_LIMIT, self::DOWNLOAD_CONSUMER_CREATED],
+        );
+
+        try {
+            self::downloadWith('get', $download['store']);
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10153, $e->getErrCode());
+        }
+
+        self::assertCount(2, self::consumerCreateConfigs($download['transport']));
+    }
+
     /**
      * Verifies list() rethrows a non-404 error raised while reading a meta record.
      */
