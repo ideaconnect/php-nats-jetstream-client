@@ -403,8 +403,9 @@ final class ObjectStoreBucket
 
     /**
      * Builds a live (non-deleted) object meta record with this bucket's chunk-size option and a fresh
-     * mtime. The caller supplies the fields that vary per operation; put()/putStream()/rename() differ
-     * only in where those come from. Add 'description' to the returned record afterwards when present.
+     * mtime, for an upload. The caller supplies the fields that vary per operation; put(), putFast() and the two
+     * streaming uploads differ only in where those come from. Add 'description' to the returned record afterwards
+     * when present.
      *
      * @param array<string,mixed> $metadata
      * @return array<string,mixed>
@@ -1168,31 +1169,41 @@ final class ObjectStoreBucket
      */
     public function info(string $name): Future
     {
-        return async(function () use ($name): ?ObjectInfo {
-            $this->assertValidName($name);
+        return async(fn(): ?ObjectInfo => $this->readInfo($name));
+    }
 
-            // Read the latest meta record via the Direct Get API (served by any replica, not just the
-            // leader), consistent with list(). The Direct Get body is the raw meta JSON; 404 = absent.
-            try {
-                $message = $this->jetStream
-                    ->directGetLastMessageForSubject($this->streamName(), $this->metaSubject($name))
-                    ->await();
-            } catch (JetStreamException $e) {
-                if ($e->getCode() === 404) {
-                    return null;
-                }
+    /**
+     * The read behind {@see info()}. When it returns an {@see ObjectInfo}, $record holds the decoded meta record that
+     * object was made from, with the fields an ObjectInfo does not carry, for updateMeta() to publish back (#404).
+     *
+     * @param array<string,mixed>|null $record
+     * @param-out array<string,mixed>|null $record
+     */
+    private function readInfo(string $name, ?array &$record = null): ?ObjectInfo
+    {
+        $this->assertValidName($name);
 
-                if ($e->getCode() === 503) {
-                    // Direct Get unavailable (allow_direct disabled / legacy stream); fall back to the
-                    // leader STREAM.MSG.GET path so reads still work on interop buckets.
-                    return $this->fetchInfo($name, false);
-                }
-
-                throw $e;
+        // Read the latest meta record via the Direct Get API (served by any replica, not just the
+        // leader), consistent with list(). The Direct Get body is the raw meta JSON; 404 = absent.
+        try {
+            $message = $this->jetStream
+                ->directGetLastMessageForSubject($this->streamName(), $this->metaSubject($name))
+                ->await();
+        } catch (JetStreamException $e) {
+            if ($e->getCode() === 404) {
+                return null;
             }
 
-            return $this->decodeDirectGetMeta($message);
-        });
+            if ($e->getCode() === 503) {
+                // Direct Get unavailable (allow_direct disabled / legacy stream); fall back to the
+                // leader STREAM.MSG.GET path so reads still work on interop buckets.
+                return $this->fetchInfoBySubject($this->metaSubject($name), $record);
+            }
+
+            throw $e;
+        }
+
+        return $this->decodeDirectGetMeta($message, $record);
     }
 
     /**
@@ -1227,8 +1238,11 @@ final class ObjectStoreBucket
      * the padded re-encode rebuild the subject is lossy for non-canonical (unpadded base64url)
      * tokens written by other clients - the rebuilt subject 404s and the record silently vanishes
      * from the listing, while the Direct Get paths (which never rebuild the subject) return it.
+     *
+     * @param array<string,mixed>|null $record the decoded meta record, when an ObjectInfo is returned
+     * @param-out array<string,mixed>|null $record
      */
-    private function fetchInfoBySubject(string $subject): ?ObjectInfo
+    private function fetchInfoBySubject(string $subject, ?array &$record = null): ?ObjectInfo
     {
         try {
             $response = $this->requestStreamMessage($subject);
@@ -1250,6 +1264,7 @@ final class ObjectStoreBucket
         if ($metadata === null) {
             return null;
         }
+        $record = $metadata;
 
         $revision = isset($message['seq']) ? (int) $message['seq'] : null;
         $serverTime = is_string($message['time'] ?? null) ? $message['time'] : null;
@@ -1291,6 +1306,10 @@ final class ObjectStoreBucket
      * bytes - the stored chunks are referenced by NUID, which is preserved. Mirrors nats.go
      * `ObjectStore.UpdateMeta` / nats.java `ObjectStore.updateMeta` (#28).
      *
+     * Works on objects, links and bucket links. The stored meta record is published back with a new `name`,
+     * `mtime` and, when given, `metadata`; everything else in it is kept, such as a link, the description, the
+     * headers and the chunk size (#404).
+     *
      * On rename the new meta is written under the new name and the old name is tombstoned (its chunks
      * are NOT purged - they now belong to the renamed object). Renaming onto an existing live object is
      * rejected.
@@ -1304,7 +1323,7 @@ final class ObjectStoreBucket
         return async(function () use ($name, $newName, $metadata): ObjectInfo {
             $this->assertValidName($name);
 
-            $existing = $this->info($name)->await();
+            $existing = $this->readInfo($name, $record);
             if ($existing === null || $existing->deleted) {
                 throw new JetStreamException('Object not found: ' . $name, 404);
             }
@@ -1318,10 +1337,15 @@ final class ObjectStoreBucket
                 }
             }
 
+            // Changed, not rebuilt: a new record would lose what this method does not set, such as a link (#404).
             $targetName = $newName ?? $name;
-            $info = $this->objectMeta($targetName, $existing->nuid, $existing->size, $existing->chunks, $existing->digest, $metadata ?? $existing->metadata);
+            $record['name'] = $targetName;
+            $record['mtime'] = gmdate('Y-m-d\TH:i:s\Z');
+            if ($metadata !== null) {
+                $record['metadata'] = $metadata;
+            }
 
-            $this->publishMeta($targetName, $info);
+            $this->publishMeta($targetName, $record);
 
             if ($isRename) {
                 // Tombstone the old name so it no longer resolves; the chunks stay (same NUID, now
@@ -1329,7 +1353,7 @@ final class ObjectStoreBucket
                 $this->publishMeta($name, $this->tombstoneMeta($name));
             }
 
-            return ObjectInfo::fromArray($this->bucket, $info);
+            return ObjectInfo::fromArray($this->bucket, $record);
         });
     }
 
@@ -1625,19 +1649,21 @@ final class ObjectStoreBucket
      */
     private function publishMeta(string $name, array $info): void
     {
-        // The official Object Store meta schema declares `metadata` as a map with `omitempty`. PHP's
-        // json_encode() of a list array - even a non-empty one keyed 0, 1, 2, ... - always emits a JSON
-        // list (`"metadata":[]`, `"metadata":["x"]`), which the Go client cannot unmarshal into
-        // map[string]string ("object-store meta information invalid"). Omit an empty map so the record
-        // stays interoperable with the `nats` CLI / nats.go (#109), and cast any other list metadata to a
-        // JSON object so keys 0, 1, ... survive the round trip too (#299). A non-list array (any other
-        // key, including one starting with a NUL byte) already serializes as a JSON object and is left
-        // alone: casting it to a stdClass would silently drop a NUL-leading name instead, since
-        // json_encode() skips such object properties as private or protected.
-        if (($info['metadata'] ?? null) === []) {
-            unset($info['metadata']);
-        } elseif (is_array($info['metadata'] ?? null) && array_is_list($info['metadata'])) {
-            $info['metadata'] = (object) $info['metadata'];
+        // The official Object Store meta schema declares `metadata`, `headers` and `options` as maps or objects
+        // with `omitempty`. PHP's json_encode() of a list array - even a non-empty one keyed 0, 1, 2, ... - always
+        // emits a JSON list (`"metadata":[]`, `"metadata":["x"]`), which the Go client cannot unmarshal into
+        // them ("object-store meta information invalid"). Omit an empty one so the record stays interoperable
+        // with the `nats` CLI / nats.go (#109), and cast any other list to a JSON object so keys 0, 1, ...
+        // survive the round trip too (#299, and #404 for a record read back). A non-list array (any other key,
+        // including one starting with a NUL byte) already serializes as a JSON object and is left alone: casting
+        // it to a stdClass would silently drop a NUL-leading name instead, since json_encode() skips such object
+        // properties as private or protected.
+        foreach (['metadata', 'headers', 'options'] as $field) {
+            if (($info[$field] ?? null) === []) {
+                unset($info[$field]);
+            } elseif (is_array($info[$field] ?? null) && array_is_list($info[$field])) {
+                $info[$field] = (object) $info[$field];
+            }
         }
 
         // Normalize a no-responders failure to JetStreamException(503) like jsRequest(), so a
@@ -1924,8 +1950,11 @@ final class ObjectStoreBucket
      * {@see ObjectInfo}, or null when the record is absent/unusable. Unifies the guards that had drifted
      * between info() and list(): a server-written ADR-43 subject delete-marker (Nats-Marker-Reason set),
      * a non-JSON body, and a nameless/malformed record all map to null.
+     *
+     * @param array<string,mixed>|null $record the decoded meta record, when an ObjectInfo is returned
+     * @param-out array<string,mixed>|null $record
      */
-    private function decodeDirectGetMeta(NatsMessage $message): ?ObjectInfo
+    private function decodeDirectGetMeta(NatsMessage $message, ?array &$record = null): ?ObjectInfo
     {
         $headers = NatsHeaders::fromWireBlock($message->rawHeaders);
 
@@ -1939,6 +1968,7 @@ final class ObjectStoreBucket
         if (!is_array($metadata)) {
             return null;
         }
+        $record = $metadata;
 
         $revision = isset($headers['Nats-Sequence']) ? (int) $headers['Nats-Sequence'] : null;
         $info = $this->storedObjectInfo($metadata, $revision, $headers['Nats-Time-Stamp'] ?? null);

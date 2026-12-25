@@ -1388,13 +1388,13 @@ A `TimeoutException` or a `ConnectionException` from `put()` or `putStream()` me
 
 _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testAnUploadWhoseMetaGetsNoAnswerPurgesNothing`, `testAnUploadWhoseMetaIsRefusedPurgesOnlyTheNewChunks`, `testAPutWhosePurgeOfThePreviousRevisionGetsNoAnswerReturnsTheObject`, `testAPutWhoseLookupGetsNoAnswerReturnsTheObjectAndPurgesNothing`, `testThePreviousRevisionIsReadBeforeTheNewMetaIsWritten`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreDeleteAndEmptyOverwritePurgeThePreviousChunks`)._
 
-Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID).
+Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID). It works on objects, links and bucket links, and keeps everything else in the stored record: the link, the description, the headers and the chunk size, also the ones that nats.go or the `nats` CLI wrote.
 
 `addLink()` refuses a name that any non-link record already holds, including the tombstone of a
 deleted object (nats.go `ErrObjectAlreadyExists` parity). Re-pointing an existing link is allowed;
 freeing a name that once held a real object is not, so pick a fresh name for the link.
 
-_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testSeal`, `testAddLink`, `testAddBucketLink`, `testUpdateMetaRenamesPreservingNuid`, `testUpdateMetaReplacesMetadataInPlace`)._
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testSeal`, `testAddLink`, `testAddBucketLink`, `testUpdateMetaRenamesPreservingNuid`, `testUpdateMetaReplacesMetadataInPlace`, `testUpdateMetaRenamesALinkAsALink`, `testUpdateMetaRenameChangesOnlyTheNameAndTheTime`); live: [ClientParityIntegrationTest](tests/Integration/ClientParityIntegrationTest.php) (`testObjectStoreUpdateMetaKeepsLinksAndDescriptions`), [NatsCliInteropIntegrationTest](tests/Integration/NatsCliInteropIntegrationTest.php) (`testObjectStoreRenameKeepsTheDescriptionAndHeadersNatsCliStored`)._
 
 ```php
 <?php
