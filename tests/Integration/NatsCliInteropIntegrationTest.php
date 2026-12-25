@@ -102,28 +102,6 @@ final class NatsCliInteropIntegrationTest extends TestCase
         }
     }
 
-    public function testObjectStoreWrittenByNatsCliIsReadableByThisClient(): void
-    {
-        $bucket = 'ioqobj' . bin2hex(random_bytes(3));
-
-        $add = $this->runNats(['object', 'add', $bucket]);
-        self::assertSame(0, $add['code'], 'nats object add failed: ' . $add['err']);
-
-        $put = $this->runNats(['object', 'put', $bucket, '--name', 'doc.txt'], 'object-from-cli');
-        self::assertSame(0, $put['code'], 'nats object put failed: ' . $put['err']);
-
-        $client = $this->connect();
-
-        try {
-            $object = $client->jetStream()->objectStore($bucket)->get('doc.txt')->await();
-            self::assertNotNull($object);
-            self::assertSame('object-from-cli', $object->data);
-        } finally {
-            $this->runNats(['object', 'rm', '--force', $bucket]);
-            $client->disconnect()->await();
-        }
-    }
-
     /**
      * A rename by this client keeps what the CLI stored (#404): the description and the headers. The header named
      * "0" is deliberate: its map decodes to a PHP list, and the CLI refuses a record that sends it back as one.
@@ -150,6 +128,28 @@ final class NatsCliInteropIntegrationTest extends TestCase
             self::assertSame(0, $info['code'], 'nats object info failed: ' . $info['err']);
             self::assertStringContainsString('From the CLI', $info['out']);
             self::assertStringContainsString('0: zero', $info['out']);
+        } finally {
+            $this->runNats(['object', 'rm', '--force', $bucket]);
+            $client->disconnect()->await();
+        }
+    }
+
+    public function testObjectStoreWrittenByNatsCliIsReadableByThisClient(): void
+    {
+        $bucket = 'ioqobj' . bin2hex(random_bytes(3));
+
+        $add = $this->runNats(['object', 'add', $bucket]);
+        self::assertSame(0, $add['code'], 'nats object add failed: ' . $add['err']);
+
+        $put = $this->runNats(['object', 'put', $bucket, '--name', 'doc.txt'], 'object-from-cli');
+        self::assertSame(0, $put['code'], 'nats object put failed: ' . $put['err']);
+
+        $client = $this->connect();
+
+        try {
+            $object = $client->jetStream()->objectStore($bucket)->get('doc.txt')->await();
+            self::assertNotNull($object);
+            self::assertSame('object-from-cli', $object->data);
         } finally {
             $this->runNats(['object', 'rm', '--force', $bucket]);
             $client->disconnect()->await();
