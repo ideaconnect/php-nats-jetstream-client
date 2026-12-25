@@ -1497,7 +1497,9 @@ $sid = $store->watch($handler, 'report>2024', exactName: true)->await();
 
 > 📄 **Runnable example:** [`examples/object-store-streaming-to-callback.php`](examples/object-store-streaming-to-callback.php)
 
-_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testGetToCallbackInvokesCallbackOncePerChunk`, `testGetToCallbackInvokesCallbackOnceForSingleChunkObject`); [features/jetstream-data/object_store.feature](features/jetstream-data/object_store.feature)._
+The chunks are pulled 64 at a time, and the callback has 5 minutes for each 64, counted from the request for that batch, so the transfer counts too. A lower `consumer_limits.inactive_threshold` on the bucket's stream is the limit instead. After that the download fails with a `JetStreamException` with code 503.
+
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testGetToCallbackInvokesCallbackOncePerChunk`, `testGetToCallbackInvokesCallbackOnceForSingleChunkObject`, `testADownloadCreatesItsConsumerWithAnInactiveThresholdOfFiveMinutes`, `testADownloadWhoseThresholdIsAboveTheStreamsLimitCreatesItsConsumerWithoutOne`, `testADownloadWhoseConsumerIsRefusedForAnotherReasonSendsOneCreate`, `testADownloadWhoseSecondCreateIsRefusedTooSendsNoThird`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamObjectStoreDownloadSurvivesACallbackSlowerThanFiveSeconds`, `testJetStreamObjectStoreDownloadFromABucketWithALowerConsumerLimit`); [features/jetstream-data/object_store.feature](features/jetstream-data/object_store.feature)._
 
 ```php
 <?php
