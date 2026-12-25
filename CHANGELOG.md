@@ -33,7 +33,8 @@ of the next release that names the release and the entry it corrects.
 
 - `modified` of objects this client stored is now the server's time too when they are read back, so it can differ from
   what `put()` returned, by a second or by the difference between the two clocks. Code that compared the two to tell
-  whether it is the same revision should compare `nuid`.
+  whether the object was uploaded again should compare `nuid`. `updateMeta()` keeps the `nuid`: to see a change of the
+  metadata, compare the `revision` of two reads (what `put()` returns has none).
 
 ## [2.51.4] - 2026-12-21
 
