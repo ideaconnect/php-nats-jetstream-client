@@ -18,6 +18,30 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `ObjectStoreBucket::updateMeta()` built a new meta record from a few fields and published it over the old
+  one (#404). A link (`addLink()`, `addBucketLink()`, or one nats.go made) that was renamed or re-tagged became an
+  empty object: `get()` returned `""` instead of the target's content. An object lost its description, also on a plain
+  rename; one that nats.go or the `nats` CLI had stored lost its headers too, and its chunk size was replaced with the
+  chunk size of the handle that ran the call. `updateMeta()` now publishes the stored record back with a new `name`,
+  `mtime` and, when given, `metadata`, and keeps the rest, also fields this client does not know.
+
+### Upgrade notes
+
+- A link that an earlier release's `updateMeta()` broke stays broken. `info()` shows it as not a link and not deleted,
+  with an empty `digest` (an empty object has a digest, also one the `nats` CLI stored). To repair it, purge its meta
+  record and link again, with `addBucketLink()` for a bucket link:
+
+  ```php
+  $js->purgeStream($store->streamName(), ['filter' => $store->metaPrefix() . strtr(base64_encode($name), '+/', '-_')])->await();
+  $store->addLink($name, $target)->await();
+  ```
+
+  Descriptions and headers that were lost cannot be read back.
+
 ## [2.51.4] - 2026-12-21
 
 ### Fixed
