@@ -1110,6 +1110,36 @@ final class ClientParityIntegrationTest extends TestCase
     }
 
     /**
+     * #404 - updateMeta() keeps what it does not change: a link that is re-tagged and then renamed still leads to
+     * its target, and a renamed object keeps its description.
+     */
+    public function testObjectStoreUpdateMetaKeepsLinksAndDescriptions(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ob' . strtolower(bin2hex(random_bytes(4)));
+        $client = $this->client();
+        $store = $client->jetStream()->objectStore($bucket);
+        $store->create()->await();
+
+        $store->put('real.bin', 'the real content', [], 'The real one')->await();
+        $store->addLink('shortcut', 'real.bin')->await();
+
+        $store->updateMeta('shortcut', null, ['team' => 'brand'])->await();
+        self::assertSame('the real content', $store->get('shortcut')->await()?->data);
+
+        $store->updateMeta('shortcut', 'alias')->await();
+        self::assertSame('the real content', $store->get('alias')->await()?->data);
+        self::assertNull($store->get('shortcut')->await());
+
+        $store->updateMeta('real.bin', 'renamed.bin')->await();
+        self::assertSame('The real one', $store->info('renamed.bin')->await()?->description);
+
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * #27 - a service endpoint handler replies with a custom ServiceError (code/description/body).
      */
     public function testServiceHandlerRepliesWithCustomError(): void

@@ -392,8 +392,7 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
 
     /**
      * updateMeta() in-place metadata replace writes the new meta carrying the EXISTING bucket, chunks,
-     * digest and the options.max_chunk_size entry. Pins the array-construction mutants on lines
-     * 812-819.
+     * digest and the record's own options.max_chunk_size entry, not the handle's (#404).
      */
     public function testUpdateMetaInPlaceMetaFieldsArePinned(): void
     {
@@ -402,6 +401,7 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
             'size' => 3,
             'chunks' => 1,
             'digest' => $this->digestOf('old'),
+            'options' => ['max_chunk_size' => 1024],
             'metadata' => ['team' => 'design'],
         ]);
 
@@ -423,8 +423,8 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
         self::assertStringContainsString('"chunks":1', $published);
         // kills ArrayItem @ 816 ('digest' => $existing->digest -> 'digest' > ...)
         self::assertStringContainsString('"digest":"' . $this->digestOf('old') . '"', $published);
-        // kills ArrayItem/ArrayItemRemoval @ 819 (options.max_chunk_size dropped/broken)
-        self::assertStringContainsString('"options":{"max_chunk_size":4096}', $published);
+        // the record's own chunk size, not the handle's 4096
+        self::assertStringContainsString('"options":{"max_chunk_size":1024}', $published);
     }
 
     /**

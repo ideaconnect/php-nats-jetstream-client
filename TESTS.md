@@ -1809,7 +1809,7 @@ The event-loop registration count of the no-spin tests (#184): `tests/Support/Lo
 - `testUpdateMetaRejectsEmptyName` - Asserts updateMeta('') throws JetStreamException "Invalid object name".
 - `testUpdateMetaMissingObjectThrowsWith404Code` - Asserts updateMeta() on a missing object throws JetStreamException "Object not found" with code exactly 404.
 - `testUpdateMetaRenameToEmptyNameIsRejected` - Asserts a rename to an empty new name is rejected with "Invalid object name" once the existing object has been found.
-- `testUpdateMetaInPlaceMetaFieldsArePinned` - Asserts an in-place metadata update republishes the meta record with the existing bucket, chunks, digest and the options.max_chunk_size entry preserved.
+- `testUpdateMetaInPlaceMetaFieldsArePinned` - Asserts an in-place metadata update republishes the meta record with the existing bucket, chunks, digest and the record's own options.max_chunk_size (1024 on a handle with 4096) preserved (#404).
 - `testUpdateMetaRenameTombstoneFieldsArePinned` - Asserts a rename tombstones the old name with a record carrying that name, the bucket, size 0, chunks 0, the options.max_chunk_size entry and deleted:true.
 - `testWatchFilterIsMetaPrefixThenPattern` - Asserts watch() builds its consumer filter as the meta prefix followed by the pattern, giving exactly "$O.assets.M.>" for the default pattern.
 
@@ -2623,6 +2623,15 @@ The `UNSUB` a dropped shared reply inbox (mux) owes belongs to the connection it
 - `testAddBucketLink` - addBucketLink() returns a bucket-link ObjectInfo (link={bucket:'other-bucket'}) and serializes "link":{"bucket":"other-bucket"} (#48).
 - `testUpdateMetaRenamesPreservingNuid` - updateMeta() rename preserves the NUID/size, writes new meta under the new encoded subject, tombstones the old name (deleted:true), and does NOT purge chunks (#28).
 - `testUpdateMetaReplacesMetadataInPlace` - updateMeta() with no rename replaces the metadata bag in place (new map returned) writing only one meta HPUB and no tombstone (#28).
+- `testUpdateMetaOfALinkKeepsItsRecord` - A link re-tagged in place is published as it was stored, with the new `metadata` and `mtime` only, and is still returned as a link; over Direct Get and over STREAM.MSG.GET after a 503 (#404).
+- `testUpdateMetaRenamesALinkAsALink` - A renamed object link or bucket link is published as it was stored, under the new `name`, over both read paths (#404).
+- `testUpdateMetaRenameChangesOnlyTheNameAndTheTime` - A rename keeps the description, the headers, the record's own chunk size and a field this client does not know, over both read paths (#404).
+- `testUpdateMetaReplacesTheMetadataBagAndNothingElse` - New metadata replaces the whole bag, without its old keys, and nothing else of the record changes, over both read paths (#404).
+- `testUpdateMetaPublishesNoJsonListForAnEmptyMap` - Stored empty `headers`, `options` and `metadata` objects do not go out as `[]` (#404).
+- `testUpdateMetaKeepsMapsWithNumberKeysAsMaps` - `headers` and `metadata` keyed 0, 1 go back as objects, not lists (#404).
+- `testUpdateMetaKeepsNamesThatStartWithANulByte` - A header name and a metadata name that start with a NUL byte survive (#299, #404).
+- `testUpdateMetaClearsTheMetadataBagForAnEmptyArray` - updateMeta() with `[]` publishes no `metadata` and keeps the description (#404).
+- `testUpdateMetaRenameLeavesAPlainTombstoneUnderTheOldName` - After a rename of a link, or of an object, the old name holds the plain tombstone, without the record's link, description or headers (#404).
 - `testListEnumeratesMetaSubjects` - list() on a server without batched Direct Get (408 Empty Request to its multi_last) paginates meta subjects via subjects_filter then Direct Gets each record with the per-subject fan-out fallback, excluding deleted by default (1 active) and including them with includeDeleted:true (2 total) (#110 gate routes 2.10 here).
 - `testListPaginatesAcrossSubjectPages` - list() (fan-out, on a server without batched Direct Get) collects objects across multiple STREAM.INFO subject pages (offsets 0,1,2) returning both a.txt and b.txt rather than truncating to the first page.
 - `testListUsesSingleBatchedDirectGetOnModernServer` - list() on a 2.11+ server issues exactly ONE batched multi_last Direct Get for all objects (asserted count 1), returns BOTH active objects with the correct revisions (list not truncated to one); the single-request assertion fails on the pre-#110 per-subject fan-out (#110).
@@ -4039,6 +4048,7 @@ Operations issued while a reconnect is in flight wait for it within one budget (
 - `testKeyValueKeysListsLiveKeys` - `keys()` returns live key names excluding a deleted key (`['alpha','gamma']`) and `listKeys()` returns the same result.
 - `testKeyValueWatchOptionsReplayHistoryAndSignalCaughtUp` - `watch` with `ignoreDeletes` and an `onCaughtUp` callback replays last-per-subject history (delivers live `one='A'`, suppresses the deleted `two`) and fires onCaughtUp after the initial replay.
 - `testObjectStoreUpdateMetaRenames` - `updateMeta` renames an object (`logo.bin`->`brand.bin`) with new metadata without re-uploading; the new name resolves with original bytes and the old name is tombstoned (`deleted` true).
+- `testObjectStoreUpdateMetaKeepsLinksAndDescriptions` - A link that is re-tagged and then renamed still returns its target from get(), the old name returns null, and a renamed object keeps its description (#404).
 - `testServiceHandlerRepliesWithCustomError` - A service endpoint that throws `ServiceError(429, 'Rate limited', body)` replies with `Nats-Service-Error`/`Nats-Service-Error-Code` headers and the error body as payload (retried until the SUB registers).
 - `testObjectStoreTypedConfigApplied` - `ObjectStoreConfig(maxBytes, storage)` maps to the backing `OBJ_` stream whose config `max_bytes` equals the requested 2,000,000.
 - `testObjectStoreDescriptionStored` - An object description passed to `put` is surfaced on the returned `ObjectInfo` and on a later `info()` lookup (`Project readme`).
@@ -4248,6 +4258,7 @@ The readers of `StreamInfo` and `ConsumerInfo` against a live server (#298), in 
 - `testKeyValueWrittenByThisClientIsReadableByNatsCli` - Creates a KV bucket and puts 'greeting' via this client, then runs `nats kv get --raw`; asserts the CLI exits 0 and reads back the exact value 'hello-from-php'.
 - `testKeyValueWrittenByNatsCliIsReadableByThisClient` - Adds a KV bucket (`nats kv add --history=5`) and puts 'fromcli' via the CLI, then reads the key through this client; asserts the entry is non-null and its value equals 'hello-from-cli'.
 - `testObjectStoreMetaWrittenByThisClientIsReadableByNatsCli` - Regression for #109: puts an object with default (empty) metadata via this client, then runs `nats object info`; asserts the CLI exits 0, output contains the object name 'doc.txt', and stderr does not contain "invalid" (empty meta no longer serializes as a rejected JSON array).
+- `testObjectStoreRenameKeepsTheDescriptionAndHeadersNatsCliStored` - Puts an object with a description and the header `0:zero` via the CLI, renames it with updateMeta(), and `nats object info` exits 0 and shows both (#404). On `main` the CLI showed neither.
 - `testCreateAcceptsAMirrorBucketNatsCliMade` - Creates an origin bucket, runs `nats kv add <mirror> --mirror <origin>` (exit 0), then keyValue(<mirror>)->create(['mirror' => <origin>]) succeeds: natscli sends no `subjects` key, nor does create() since #401. On `main` it failed with 10058 in both stages.
 - `testNatsCliAcceptsAMirrorBucketCreateMade` - The reverse: create(['mirror' => <origin>]) makes the mirror bucket, and `nats kv add <mirror> --mirror <origin>` of it exits 0 (#401). On `main` natscli refused it ("bucket name already in use") in both stages.
 - `testObjectStoreWrittenByNatsCliIsReadableByThisClient` - Adds an object bucket and puts 'doc.txt' (content 'object-from-cli') via the CLI over stdin, then reads it through this client; asserts the object is non-null and its data equals 'object-from-cli'.
