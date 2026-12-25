@@ -134,6 +134,49 @@ final class NatsCliInteropIntegrationTest extends TestCase
         }
     }
 
+    /**
+     * The CLI reads and deletes links this client made (#406): nats.go refuses a record without a NUID. What it
+     * deleted reads as null here, also a bucket link. `get` and `del` only: natscli 0.5.2 panics on `object info`
+     * of any link.
+     */
+    public function testNatsCliReadsAndDeletesLinksThisClientMade(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $bucket = 'iolobj' . $suffix;
+        $other = 'ioloth' . $suffix;
+        $client = $this->connect();
+
+        try {
+            $store = $client->jetStream()->objectStore($bucket);
+            $store->create()->await();
+            $client->jetStream()->objectStore($other)->create()->await();
+            $store->put('real.bin', 'linked-from-php')->await();
+            $store->addLink('shortcut', 'real.bin')->await();
+            $store->addBucketLink('mirror', $other)->await();
+
+            $get = $this->runNats(['object', 'get', $bucket, 'shortcut', '--output', '/dev/stdout', '--force', '--no-progress']);
+            self::assertSame(0, $get['code'], 'nats object get of the link failed: ' . $get['err'] . $get['out']);
+            self::assertStringContainsString('linked-from-php', $get['out']);
+
+            foreach (['shortcut', 'mirror'] as $link) {
+                $del = $this->runNats(['object', 'del', $bucket, $link, '--force']);
+                self::assertSame(0, $del['code'], 'nats object del ' . $link . ' failed: ' . $del['err'] . $del['out']);
+
+                self::assertNull($store->get($link)->await(), $link);
+                $chunks = [];
+                $info = $store->getToCallback($link, static function (string $chunk) use (&$chunks): void {
+                    $chunks[] = $chunk;
+                })->await();
+                self::assertNull($info, $link);
+                self::assertSame([], $chunks, $link);
+                self::assertSame('linked-from-php', $store->get('real.bin')->await()?->data, 'after del ' . $link);
+            }
+        } finally {
+            $this->deleteStreams($client, ['OBJ_' . $bucket, 'OBJ_' . $other]);
+            $client->disconnect()->await();
+        }
+    }
+
     public function testObjectStoreWrittenByNatsCliIsReadableByThisClient(): void
     {
         $bucket = 'ioqobj' . bin2hex(random_bytes(3));

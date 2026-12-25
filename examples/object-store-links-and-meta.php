@@ -5,8 +5,8 @@
  *
  * Demonstrates updateMeta() (rename and metadata replacement that keep the stored
  * chunks, referenced by NUID), addLink() / addBucketLink() (link objects that store no
- * content), the addLink guard that refuses a name already held by a stored object or by
- * its deleted tombstone, and seal() on a throwaway bucket (sealing is irreversible).
+ * content), the addLink guard that refuses a name held by a stored object and accepts the
+ * name of a deleted one, and seal() on a throwaway bucket (sealing is irreversible).
  *
  * Mirrors the README "Object Store" links/metadata snippet. Run: php examples/object-store-links-and-meta.php
  */
@@ -33,7 +33,6 @@ $store = $js->objectStore($bucket);
 $sealedStore = $js->objectStore($sealedBucket);
 
 $payload = "quarterly numbers\n";
-$rejectedLinkNames = [];
 
 try {
     $store->create()->await();
@@ -58,7 +57,7 @@ try {
     }
 
     // The old name is left as a deleted tombstone: it no longer resolves to content, but the record
-    // stays visible through info(). That matters for the addLink guard demonstrated below.
+    // stays visible through info(). addLink() links over this name further down.
     $oldName = $store->info('report.txt')->await();
     if ($oldName === null || !$oldName->deleted) {
         throw new RuntimeException('the old name should be a deleted tombstone after the rename');
@@ -90,11 +89,13 @@ try {
         throw new RuntimeException('addBucketLink did not create a bucket link to ' . $sealedBucket);
     }
 
-    // The addLink guard (nats.go parity): a name held by ANY non-link record is refused, because
-    // publishing the link meta would replace that record and strand its chunks. Two cases follow.
+    // The addLink guard: a name held by a LIVE object is refused, because publishing the link meta would
+    // replace that record and strand its chunks. The name of a deleted object is free (ADR-20). One case
+    // of each follows.
 
     // 1. A live stored object holds the name.
     $store->put('notes.txt', "draft notes\n")->await();
+    $liveNameRejected = false;
     try {
         $store->addLink('notes.txt', 'report-2026.txt')->await();
     } catch (JetStreamException $e) {
@@ -103,23 +104,19 @@ try {
             throw $e;
         }
 
-        $rejectedLinkNames[] = 'notes.txt';
+        $liveNameRejected = true;
     }
 
-    // 2. A deleted tombstone holds the name - here the one the rename left behind. The record still
-    // exists, so linking over it is refused as well.
-    try {
-        $store->addLink('report.txt', 'report-2026.txt')->await();
-    } catch (JetStreamException $e) {
-        if (!str_contains($e->getMessage(), 'already exists')) {
-            throw $e;
-        }
-
-        $rejectedLinkNames[] = 'report.txt';
+    if (!$liveNameRejected) {
+        throw new RuntimeException('addLink accepted a name held by a live object');
     }
 
-    if (count($rejectedLinkNames) !== 2) {
-        throw new RuntimeException('addLink accepted a name already held by an object record');
+    // 2. A deleted tombstone holds the name - here the one the rename left behind. The name is free: the
+    // link replaces the tombstone and leads to the target.
+    $store->addLink('report.txt', 'report-2026.txt')->await();
+    $throughOldName = $store->get('report.txt')->await();
+    if ($throughOldName === null || $throughOldName->data !== $payload) {
+        throw new RuntimeException('the link over the deleted name did not return the target object bytes');
     }
 
     // seal() makes a bucket permanently read-only. It cannot be undone, so it runs against the
@@ -153,7 +150,7 @@ try {
         . ' (' . $renamed->chunks . ' chunks, ' . $renamed->size . ' bytes), metadata now team='
         . ($retagged->metadata['team'] ?? '') . ', link latest-report->' . ($link->link['name'] ?? '')
         . ', bucket link archive->' . ($bucketLink->link['bucket'] ?? '')
-        . ', addLink rejected [' . implode(',', $rejectedLinkNames) . '], sealed ' . $sealedBucket . "\n";
+        . ', addLink refused the live notes.txt and linked over the deleted report.txt, sealed ' . $sealedBucket . "\n";
 } finally {
     foreach ([$store, $sealedStore] as $created) {
         try {

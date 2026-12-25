@@ -1390,11 +1390,12 @@ _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`te
 
 Buckets and objects support extra management operations. `seal()` makes a bucket permanently read-only (irreversible). `addLink()` / `addBucketLink()` create link objects pointing at another object or a whole bucket. `updateMeta()` renames an object and/or replaces its metadata WITHOUT re-uploading its bytes (the stored chunks are kept by NUID). It works on objects, links and bucket links, and keeps everything else in the stored record: the link, the description, the headers and the chunk size, also the ones that nats.go or the `nats` CLI wrote.
 
-`addLink()` refuses a name that any non-link record already holds, including the tombstone of a
-deleted object (nats.go `ErrObjectAlreadyExists` parity). Re-pointing an existing link is allowed;
-freeing a name that once held a real object is not, so pick a fresh name for the link.
+`addLink()` and `addBucketLink()` refuse the name of a live object. The name of a deleted object or
+link is free (ADR-20), and re-pointing an existing link is allowed. nats.go's own `AddLink` still
+refuses the name of a deleted object. Each link has a NUID of its own, so nats.go and the `nats` CLI
+read and delete the links this client makes.
 
-_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testSeal`, `testAddLink`, `testAddBucketLink`, `testUpdateMetaRenamesPreservingNuid`, `testUpdateMetaReplacesMetadataInPlace`, `testUpdateMetaRenamesALinkAsALink`, `testUpdateMetaRenameChangesOnlyTheNameAndTheTime`); live: [ClientParityIntegrationTest](tests/Integration/ClientParityIntegrationTest.php) (`testObjectStoreUpdateMetaKeepsLinksAndDescriptions`), [NatsCliInteropIntegrationTest](tests/Integration/NatsCliInteropIntegrationTest.php) (`testObjectStoreRenameKeepsTheDescriptionAndHeadersNatsCliStored`)._
+_Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`testSeal`, `testAddLink`, `testAddBucketLink`, `testAddLinkRejectsExistingLiveObject`, `testAddBucketLinkRejectsExistingLiveObject`, `testALinkTakesTheNameOfADeletedRecord`, `testEveryLinkGetsANuidOfItsOwn`, `testADeletedLinkReadsAsNull`, `testDeleteOfALinkPublishesThePlainTombstone`, `testUpdateMetaRenamesPreservingNuid`, `testUpdateMetaReplacesMetadataInPlace`, `testUpdateMetaRenamesALinkAsALink`, `testUpdateMetaRenameChangesOnlyTheNameAndTheTime`); live: [ClientParityIntegrationTest](tests/Integration/ClientParityIntegrationTest.php) (`testObjectStoreUpdateMetaKeepsLinksAndDescriptions`, `testObjectStoreLinkTakesTheNameOfADeletedRecord`), [NatsCliInteropIntegrationTest](tests/Integration/NatsCliInteropIntegrationTest.php) (`testObjectStoreRenameKeepsTheDescriptionAndHeadersNatsCliStored`, `testNatsCliReadsAndDeletesLinksThisClientMade`)._
 
 ```php
 <?php
