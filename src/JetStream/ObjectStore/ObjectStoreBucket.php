@@ -1382,7 +1382,7 @@ final class ObjectStoreBucket
                     // Null-tolerant parse, so a delivery without an ack subject cannot throw out of the dispatch loop.
                     $delivery = JsMessageMetadata::fromMessage($message);
                     $serverTime = $delivery !== null && $delivery->timestampNanos !== 0
-                        ? $delivery->timestamp()->format('Y-m-d\\TH:i:s\\Z')
+                        ? $delivery->timestamp()->format('Y-m-d\TH:i:s\Z')
                         : null;
 
                     /** @var array<string,mixed> $metadata */
