@@ -125,6 +125,38 @@ final class NatsCliInteropIntegrationTest extends TestCase
     }
 
     /**
+     * A rename by this client keeps what the CLI stored (#404): the description and the headers. The header named
+     * "0" is deliberate: its map decodes to a PHP list, and the CLI refuses a record that sends it back as one.
+     */
+    public function testObjectStoreRenameKeepsTheDescriptionAndHeadersNatsCliStored(): void
+    {
+        $bucket = 'iorobj' . bin2hex(random_bytes(3));
+
+        $add = $this->runNats(['object', 'add', $bucket]);
+        self::assertSame(0, $add['code'], 'nats object add failed: ' . $add['err']);
+
+        $client = $this->connect();
+
+        try {
+            $put = $this->runNats(
+                ['object', 'put', $bucket, '--name', 'doc.txt', '--description', 'From the CLI', '-H', '0:zero'],
+                'object-from-cli',
+            );
+            self::assertSame(0, $put['code'], 'nats object put failed: ' . $put['err']);
+
+            $client->jetStream()->objectStore($bucket)->updateMeta('doc.txt', 'renamed.txt')->await();
+
+            $info = $this->runNats(['object', 'info', $bucket, 'renamed.txt']);
+            self::assertSame(0, $info['code'], 'nats object info failed: ' . $info['err']);
+            self::assertStringContainsString('From the CLI', $info['out']);
+            self::assertStringContainsString('0: zero', $info['out']);
+        } finally {
+            $this->runNats(['object', 'rm', '--force', $bucket]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
      * create() of a mirror bucket that `nats kv add --mirror` made (#401): natscli sends no `subjects` key for a
      * mirror, and create() now sends none either, so the bucket is accepted as it is. Before #401 create() sent
      * `"subjects":[]` and was refused with err_code 10058 on every server release.
