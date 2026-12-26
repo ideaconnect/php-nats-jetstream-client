@@ -3338,11 +3338,14 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertLessThanOrEqual(6, $pulls[1]);
     }
 
-    /** Only the pull is timed: how long the chunk callback takes says nothing about the link (#410). */
+    /**
+     * Only the pull is timed: how long the chunk callback takes says nothing about the link. The object is long enough
+     * for a third pull of its full size: that one shows that each pull has a clock of its own (#410).
+     */
     public function testASlowChunkCallbackDoesNotShrinkTheNextPull(): void
     {
         $pulls = [];
-        $store = $this->storeHoldingChunks(20, 131_072, $pulls);
+        $store = $this->storeHoldingChunks(40, 131_072, $pulls);
 
         $received = '';
         $store->getToCallback('big.bin', static function (string $chunk) use (&$received): void {
@@ -3353,8 +3356,8 @@ final class ObjectStoreBucketTest extends TestCase
             $received .= $chunk;
         })->await();
 
-        self::assertSame(self::oneByteChunks(20), $received);
-        self::assertSame([4, 8, 8], $pulls);
+        self::assertSame(self::oneByteChunks(40), $received);
+        self::assertSame([4, 8, 16, 12], $pulls);
     }
 
     /**
