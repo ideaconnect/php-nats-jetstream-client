@@ -11,6 +11,7 @@ use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
+use IDCT\NATS\JetStream\ObjectStore\DownloadBatchSize;
 use IDCT\NATS\JetStream\ObjectStore\ObjectData;
 use IDCT\NATS\JetStream\ObjectStore\ObjectInfo;
 use IDCT\NATS\JetStream\ObjectStore\ObjectStoreBucket;
@@ -3218,6 +3219,175 @@ final class ObjectStoreBucketTest extends TestCase
         }
 
         self::assertCount(2, self::consumerCreateConfigs($download['transport']));
+    }
+
+    /**
+     * A connected handle of the bucket `assets` holding `big.bin` in $chunks chunks of one byte each, while its record
+     * claims $chunkBytes per chunk: the record's size is not checked against the payload. A pull is answered with the
+     * next chunks, as many as its `batch` asks for (#410).
+     *
+     * @param list<int> $pulls receives the `batch` of each pull, in order
+     * @param array<int,float> $delays the seconds that pull number N (from 1) waits for its answer
+     * @param array<int,int> $cutShort pull number N ends after this many chunks, with 409 Leadership Change
+     */
+    private function storeHoldingChunks(int $chunks, int $chunkBytes, array &$pulls, array $delays = [], array $cutShort = []): ObjectStoreBucket
+    {
+        $data = self::oneByteChunks($chunks);
+        $meta = $this->metaGetResponse('big.bin', [
+            'nuid' => 'nuidbig',
+            'size' => $chunks * $chunkBytes,
+            'chunks' => $chunks,
+            'digest' => $this->digestOf($data),
+        ]);
+
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $this->muxReplies($transport, [
+            $this->directReplyFromEnvelope($meta, 1), // info()
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen(self::DOWNLOAD_CONSUMER_CREATED), self::DOWNLOAD_CONSUMER_CREATED),
+            sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen('{"success":true}'), '{"success":true}'), // CONSUMER.DELETE
+        ]);
+
+        $requests = $transport->onWrite;
+        self::assertNotNull($requests);
+        $sid = 0;
+        $sent = 0;
+        $transport->onWrite = static function (string $bytes) use ($requests, $data, $delays, $cutShort, &$pulls, &$sid, &$sent): array {
+            if (preg_match('/^SUB _INBOX\.JS\.FETCH\.\S+ (\d+)\r\n/', $bytes, $subscribed) === 1) {
+                $sid = (int) $subscribed[1];
+
+                return [];
+            }
+
+            if (preg_match('/^PUB \$JS\.API\.CONSUMER\.MSG\.NEXT\.\S+ \S+ \d+\r\n(\{.*\})\r\n/', $bytes, $published) !== 1) {
+                return $requests($bytes);
+            }
+
+            /** @var array{batch: int} $pull */
+            $pull = json_decode($published[1], true, 16, JSON_THROW_ON_ERROR);
+            $pulls[] = $pull['batch'];
+            $number = count($pulls);
+
+            if (isset($delays[$number])) {
+                delay($delays[$number]);
+            }
+
+            $frames = [];
+            foreach (str_split(substr($data, $sent, min($pull['batch'], $cutShort[$number] ?? $pull['batch']))) as $chunk) {
+                $frames[] = "MSG _INBOX.JS.FETCH.c {$sid} 1\r\n{$chunk}\r\n";
+                ++$sent;
+            }
+
+            if (isset($cutShort[$number])) {
+                $status = "NATS/1.0 409 Leadership Change\r\nStatus: 409\r\nDescription: Leadership Change\r\n\r\n";
+                $frames[] = sprintf("HMSG _INBOX.JS.FETCH.c %d %d %d\r\n%s\r\n", $sid, strlen($status), strlen($status), $status);
+            }
+
+            return $frames;
+        };
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        return $client->jetStream()->objectStore('assets');
+    }
+
+    /** The content of an object of $chunks chunks of one byte each, so that a chunk out of place shows. */
+    private static function oneByteChunks(int $chunks): string
+    {
+        return substr(str_repeat('abcdefghijklmnopqrstuvwxyz', intdiv($chunks, 26) + 1), 0, $chunks);
+    }
+
+    /** @return iterable<string, array{int, int, list<int>}> */
+    public static function downloadPullSizes(): iterable
+    {
+        yield '200 chunks of 128 KiB' => [200, 131_072, [4, 8, 16, 32, 64, 64, 12]];
+        yield '10 chunks of 512 KiB' => [10, 524_288, [1, 2, 4, 3]];
+        yield '3 chunks of 1 MiB' => [3, 1_048_576, [1, 2]];
+        yield '100 chunks of 64 bytes' => [100, 64, [64, 36]];
+        yield '70 chunks of a record with size 0' => [70, 0, [64, 6]];
+    }
+
+    /**
+     * The first pull asks for about 512 KiB, and on a fast link each later one asks for twice as many chunks, up to 64
+     * (#410).
+     *
+     * @param list<int> $expected
+     */
+    #[DataProvider('downloadPullSizes')]
+    public function testADownloadStartsWithASmallPullAndDoublesItOnAFastLink(int $chunks, int $chunkBytes, array $expected): void
+    {
+        $pulls = [];
+        $store = $this->storeHoldingChunks($chunks, $chunkBytes, $pulls);
+
+        self::assertSame(self::oneByteChunks($chunks), $store->get('big.bin')->await()?->data);
+        self::assertSame($expected, $pulls);
+    }
+
+    /** 4 chunks that take 1.2 s to arrive bring 6 in the 2 s a pull aims at, not twice the 4 (#410). */
+    public function testADownloadAsksForLessWhenABatchArrivesSlowly(): void
+    {
+        $pulls = [];
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls, delays: [1 => 1.2]);
+
+        self::assertSame(self::oneByteChunks(20), $store->get('big.bin')->await()?->data);
+        self::assertSame(4, $pulls[0]);
+        // "At most": a loaded machine adds to the 1.2 s.
+        self::assertLessThanOrEqual(6, $pulls[1]);
+    }
+
+    /** Only the pull is timed: how long the chunk callback takes says nothing about the link (#410). */
+    public function testASlowChunkCallbackDoesNotShrinkTheNextPull(): void
+    {
+        $pulls = [];
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls);
+
+        $received = '';
+        $store->getToCallback('big.bin', static function (string $chunk) use (&$received): void {
+            if ($received === '') {
+                delay(1.2);
+            }
+
+            $received .= $chunk;
+        })->await();
+
+        self::assertSame(self::oneByteChunks(20), $received);
+        self::assertSame([4, 8, 8], $pulls);
+    }
+
+    /**
+     * The server can end a pull early and lose nothing: the next pull asks for the rest, sized from what the cut one
+     * asked for, not from what it delivered (#410).
+     */
+    public function testADownloadPullsTheRestAfterTheServerCutsAPullShort(): void
+    {
+        $pulls = [];
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls, cutShort: [2 => 3]);
+
+        self::assertSame(self::oneByteChunks(20), $store->get('big.bin')->await()?->data);
+        self::assertSame([4, 8, 13], $pulls);
+    }
+
+    /** @return iterable<string, array{int, int, int}> batch, nanoseconds, the next batch */
+    public static function nextDownloadBatchSizes(): iterable
+    {
+        yield 'twice the batch on a fast link' => [4, 1_000, 8];
+        yield 'no more than 64 after 40' => [40, 1_000, 64];
+        yield 'no more than 64 after 64' => [64, 1_000, 64];
+        yield '8 in 1 s' => [8, 1_000_000_000, 16];
+        yield '8 in 2 s' => [8, 2_000_000_000, 8];
+        yield '8 in 4 s' => [8, 4_000_000_000, 4];
+        yield 'at least one' => [1, 11_000_000_000, 1];
+        yield 'no time measured' => [4, 0, 8];
+    }
+
+    /** The next pull asks for what the last one's speed brings in 2 s: at most twice the batch and 64, at least 1 (#410). */
+    #[DataProvider('nextDownloadBatchSizes')]
+    public function testTheNextDownloadBatchFollowsTheSpeedOfTheLastOne(int $batch, int $elapsedNs, int $expected): void
+    {
+        self::assertSame($expected, DownloadBatchSize::next($batch, $elapsedNs));
     }
 
     /**
