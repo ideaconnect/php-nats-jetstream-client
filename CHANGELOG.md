@@ -30,6 +30,13 @@ of the next release that names the release and the entry it corrects.
   the consumer gets the stream's limit. An `inactive_threshold` that the caller gives is sent as it is, and its refusal
   reaches the caller as before (#411).
 
+### Testing & CI
+
+- `[docs]` The two seeded tests of `ProtocolParserFuzzTest` now draw from a local `Randomizer` over `Mt19937` instead
+  of `mt_srand()` and `mt_rand()` (#407). `composer fix` would have replaced those calls with `srand()` and
+  `random_int()`, which ignores every seed, so each run would have had new input while the tests stayed green. The
+  input is the same as before. The rest of the change is formatting: what `composer fix` then writes in six test files.
+
 ## [2.52.0] - 2026-12-25
 
 ### Fixed

@@ -43,7 +43,7 @@ final class WebSocketTransport_4MutationTest extends TestCase
 
         $server = listen('tcp://127.0.0.1:0');
         $address = (string) $server->getAddress();
-        $accept = async(static fn (): ?Socket => $server->accept());
+        $accept = async(static fn(): ?Socket => $server->accept());
         $client = connect('tcp://' . $address);
         $serverSocket = $accept->await();
 
