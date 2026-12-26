@@ -18,6 +18,22 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.2] - 2026-12-26
+
+### Fixed
+
+- `[bugfix]` `get()` and `getToCallback()` lost chunks on a slow link and failed with `Incomplete object download`.
+  They asked for 64 chunks at a time, which the server sends at once. What had not arrived after 11 s, the client's
+  window for a pull, was dropped. And nats-server closed the connection when one of its writes took 10 s
+  (`write_deadline`). A download now starts with about 512 KiB and sizes each later pull by the speed of the one
+  before it, up to 64 chunks (#410). The price on a fast link: an object of up to 64 chunks takes up to 5 pulls
+  instead of one at chunk sizes up to the default 128 KiB, and up to 7 with larger chunks.
+
+### Documentation
+
+- `[docs]` The README's table of account imports named the wrong error for `get()` of an object of several chunks
+  without `response: stream`: since 2.51.7 it is `Incomplete object download`, not a 503 (#410).
+
 ## [2.52.1] - 2026-12-26
 
 ### Fixed

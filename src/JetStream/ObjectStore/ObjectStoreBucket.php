@@ -38,13 +38,6 @@ final class ObjectStoreBucket
 
     private const DEFAULT_CHUNK_SIZE = 131072; // 128 KiB
 
-    /**
-     * Number of chunks pulled per download batch. Bounds peak memory to roughly
-     * DOWNLOAD_BATCH_CHUNKS * chunkSize while replacing the previous one-request-per-chunk pattern,
-     * so large objects download in O(chunks / DOWNLOAD_BATCH_CHUNKS) round-trips instead of O(chunks).
-     */
-    private const DOWNLOAD_BATCH_CHUNKS = 64;
-
     /** Per-batch pull expiry in milliseconds for chunk downloads. */
     private const DOWNLOAD_BATCH_EXPIRES_MS = 10000;
 
@@ -928,9 +921,9 @@ final class ObjectStoreBucket
      * have to be held in memory. The content digest is computed incrementally and verified after
      * the final chunk.
      *
-     * The chunks are pulled 64 at a time, and the callback has 5 minutes for each 64, counted from the request for
-     * that batch, so the transfer counts too. A lower `consumer_limits.inactive_threshold` on the bucket's stream is
-     * the limit instead. After that the download fails with code 503.
+     * The chunks are pulled in batches of at most 64, sized to the link, and the callback has 5 minutes for each
+     * batch, counted from the request for it, so the transfer counts too. A lower `consumer_limits.inactive_threshold`
+     * on the bucket's stream is the limit instead. After that the download fails with code 503.
      *
      * @param callable(string):void $chunkHandler
      * @return Future<ObjectInfo|null>
@@ -980,10 +973,10 @@ final class ObjectStoreBucket
      * callback and computing the SHA-256 content digest incrementally. Returns the computed digest
      * string ("SHA-256=...") so callers can verify integrity without re-buffering the payload.
      *
-     * Chunks are pulled in bounded batches (DOWNLOAD_BATCH_CHUNKS at a time) rather than one pull
-     * request per chunk, so large objects download in far fewer round-trips while peak memory stays
-     * bounded (the whole object is never held in memory). JetStream delivers chunks of a single
-     * filtered consumer in stream order, preserving in-order assembly.
+     * Chunks are pulled in batches rather than one pull request per chunk, so large objects download in far fewer
+     * round-trips. {@see DownloadBatchSize} sizes each batch by the speed of the one before it and caps it, so peak
+     * memory stays bounded (the whole object is never held in memory). JetStream delivers chunks of a single filtered
+     * consumer in stream order, preserving in-order assembly.
      *
      * @param callable(string):void $onChunk
      */
@@ -1052,9 +1045,11 @@ final class ObjectStoreBucket
             }
 
             $consumerName = $consumer->name;
+            $pullSize = DownloadBatchSize::first($info->size, $expected);
 
             while ($remaining > 0) {
-                $batch = min(self::DOWNLOAD_BATCH_CHUNKS, $remaining);
+                $batch = min($pullSize, $remaining);
+                $askedAt = hrtime(true);
 
                 try {
                     $messages = $this->jetStream->fetchBatch(
@@ -1072,16 +1067,20 @@ final class ObjectStoreBucket
                     throw $e;
                 }
 
+                // Taken before the chunks are handed over: how long the callback takes says nothing about the link.
+                $pullSize = DownloadBatchSize::next($batch, (int) (hrtime(true) - $askedAt));
+
                 foreach ($messages as $message) {
                     hash_update($hashContext, $message->payload);
                     $onChunk($message->payload);
                     ++$received;
                 }
 
-                // Decrement by what actually arrived and pull again for the rest. A short batch is
-                // not treated as "drained" here: fetchBatch() can return fewer than requested when
-                // its window expires mid-delivery on a slow link, so the next iteration keeps going.
-                // The empty case surfaces as a 408 above and breaks the loop.
+                // Pull again for what has not arrived. A short batch does not end the download: the server can end a
+                // pull early and lose nothing (409 Leadership Change), and the next pull brings the rest. Chunks still
+                // on the wire when the pull's window ends are lost, though: the consumer does not send them again, and
+                // the completeness check below reports them. The empty case surfaces as a 408 above and breaks the
+                // loop.
                 $remaining -= count($messages);
             }
         } finally {
