@@ -26,10 +26,17 @@ final class DownloadBatchSize
 
     /**
      * The first pull of an object of $size bytes stored in $chunks chunks: at least one chunk.
+     *
+     * @param int<1, max> $chunks
      */
     public static function first(int $size, int $chunks): int
     {
-        $chunkBytes = max(1, intdiv($size, max(1, $chunks)));
+        $chunkBytes = intdiv($size, $chunks);
+
+        // The record's size is not checked against its chunks: below a byte a chunk there is nothing to go by.
+        if ($chunkBytes === 0) {
+            return self::MAX_CHUNKS;
+        }
 
         return max(1, min(self::MAX_CHUNKS, intdiv(self::FIRST_PULL_BYTES, $chunkBytes)));
     }
