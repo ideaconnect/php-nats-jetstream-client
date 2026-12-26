@@ -18,6 +18,17 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `get()` and `getToCallback()` lost chunks on a slow link and failed with `Incomplete object download`.
+  They asked for 64 chunks at a time, which the server sends at once. What had not arrived after 11 s, the client's
+  window for a pull, was dropped. And nats-server closed the connection when one of its writes took 10 s
+  (`write_deadline`). A download now starts with about 512 KiB and sizes each later pull by the speed of the one
+  before it, up to 64 chunks (#410). The price on a fast link: an object of up to 64 chunks takes up to 5 pulls
+  instead of one at chunk sizes up to the default 128 KiB, and up to 7 with larger chunks.
+
 ## [2.52.1] - 2026-12-26
 
 ### Fixed
@@ -29,15 +40,6 @@ of the next release that names the release and the entry it corrects.
   `createEphemeralPushConsumer()` failed there. A create refused this way is now sent once more without the field, and
   the consumer gets the stream's limit. An `inactive_threshold` that the caller gives is sent as it is, and its refusal
   reaches the caller as before (#411).
-
-### Fixed
-
-- `[bugfix]` `get()` and `getToCallback()` lost chunks on a slow link and failed with `Incomplete object download`.
-  They asked for 64 chunks at a time, which the server sends at once. What had not arrived after 11 s, the client's
-  window for a pull, was dropped. And nats-server closed the connection when one of its writes took 10 s
-  (`write_deadline`). A download now starts with about 512 KiB and sizes each later pull by the speed of the one
-  before it, up to 64 chunks (#410). The price on a fast link: an object of up to 64 chunks takes up to 5 pulls
-  instead of one at chunk sizes up to the default 128 KiB, and up to 7 with larger chunks.
 
 ### Testing & CI
 
