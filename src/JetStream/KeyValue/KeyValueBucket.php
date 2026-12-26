@@ -1600,7 +1600,8 @@ final class KeyValueBucket
                 '',
             )->await();
         } catch (\Throwable) {
-            // Best-effort ephemeral consumer cleanup; inactive_threshold reaps it after 5 minutes.
+            // Best-effort ephemeral consumer cleanup; inactive_threshold reaps it after 5 minutes, or after the
+            // stream's consumer_limits.inactive_threshold when that is lower.
         }
     }
 

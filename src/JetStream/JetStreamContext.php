@@ -58,6 +58,14 @@ final class JetStreamContext
     /** Idle window (ns) after which the server reaps an ephemeral push consumer with no interest. */
     private const EPHEMERAL_INACTIVE_THRESHOLD_NS = 300_000_000_000; // 5 minutes
 
+    /**
+     * The server's err_code (JSConsumerInactiveThresholdExcess) for a consumer whose `inactive_threshold` is above the
+     * stream's `consumer_limits.inactive_threshold`.
+     *
+     * @see https://github.com/nats-io/nats-server/blob/v2.15.4/server/errors.json#L1512-L1521
+     */
+    private const ERR_CODE_INACTIVE_THRESHOLD_EXCESS = 10153;
+
     /** Create attempts when recreating an ordered consumer after a gap, before declaring it dead (#114). */
     private const ORDERED_RECREATE_ATTEMPTS = 3;
 
@@ -1377,6 +1385,9 @@ final class JetStreamContext
     /**
      * Creates an ephemeral push consumer.
      *
+     * Without an `inactive_threshold` in the options the consumer gets 5 minutes, or the stream's
+     * `consumer_limits.inactive_threshold` when that is lower. A threshold given in the options is sent as it is.
+     *
      * @param array<string,mixed> $options Additional consumer config fields.
      * @return Future<ConsumerInfo>
      */
@@ -1392,16 +1403,30 @@ final class JetStreamContext
             $config = $this->applyDefaultAckPolicy($options);
             $config['deliver_subject'] = $deliverSubject;
             $config = $this->applyFilterSubjects($config, $filterSubject);
+            $subject = $this->apiSubject(JetStreamApi::CONSUMER_CREATE_PREFIX) . $stream;
+
+            if (array_key_exists('inactive_threshold', $config)) {
+                return $this->requestConsumerChange($subject, $stream, $config);
+            }
 
             // Have the server reap this ephemeral consumer once it has no interest (e.g. after the
             // caller unsubscribes, or an ordered consumer is recreated/abandoned), so long-running
             // apps that re-subscribe do not leak server-side consumers. An active subscription keeps
-            // it alive. Callers can override by passing their own inactive_threshold.
-            if (!array_key_exists('inactive_threshold', $config)) {
-                $config['inactive_threshold'] = self::EPHEMERAL_INACTIVE_THRESHOLD_NS;
-            }
+            // it alive.
+            try {
+                return $this->requestConsumerChange(
+                    $subject,
+                    $stream,
+                    $config + ['inactive_threshold' => self::EPHEMERAL_INACTIVE_THRESHOLD_NS],
+                );
+            } catch (JetStreamException $refused) {
+                if ($refused->getErrCode() !== self::ERR_CODE_INACTIVE_THRESHOLD_EXCESS) {
+                    throw $refused;
+                }
 
-            return $this->requestConsumerChange($this->apiSubject(JetStreamApi::CONSUMER_CREATE_PREFIX) . $stream, $stream, $config);
+                // The stream's limit is lower than ours: a consumer that names no threshold gets the limit.
+                return $this->requestConsumerChange($subject, $stream, $config);
+            }
         });
     }
 
@@ -1549,6 +1574,9 @@ final class JetStreamContext
 
     /**
      * Creates an ephemeral push consumer and subscribes with JetStream control-frame handling.
+     *
+     * Without an `inactive_threshold` in the options the consumer gets 5 minutes, or the stream's
+     * `consumer_limits.inactive_threshold` when that is lower ({@see createEphemeralPushConsumer()}).
      *
      * @param callable(NatsMessage):void $handler
      * @param array<string,mixed> $consumerOptions Additional consumer config fields.
