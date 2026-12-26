@@ -299,10 +299,11 @@ final class ClientParityIntegrationTest extends TestCase
         $client = $this->client();
         $js = $client->jetStream();
         $js->createStream($stream, [$subject])->await();
-        $js->createConsumer($stream, $consumer, $subject)->await();
 
         $js->publish($subject, 'm1')->await();
         $js->publish($subject, 'm2')->await();
+        // Made last: a new consumer counts both from the store, an older one may still be behind the PubAcks (#413).
+        $js->createConsumer($stream, $consumer, $subject)->await();
 
         $messages = $js->fetchBatch($stream, $consumer, 1, 2000)->await();
         $message = $messages[0];
@@ -312,7 +313,7 @@ final class ClientParityIntegrationTest extends TestCase
         self::assertSame($consumer, $meta->consumer);
         self::assertSame(1, $meta->streamSequence);
         self::assertSame(1, $meta->numDelivered);
-        self::assertGreaterThanOrEqual(1, $meta->numPending);
+        self::assertSame(1, $meta->numPending);
         self::assertGreaterThan(0, $meta->timestampNanos);
 
         // Double-ack resolves only when the server confirms the ack was recorded.
