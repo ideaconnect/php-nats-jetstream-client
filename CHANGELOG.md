@@ -29,6 +29,11 @@ of the next release that names the release and the entry it corrects.
   before it, up to 64 chunks (#410). The price on a fast link: an object of up to 64 chunks takes up to 5 pulls
   instead of one at chunk sizes up to the default 128 KiB, and up to 7 with larger chunks.
 
+### Documentation
+
+- `[docs]` The README's table of account imports named the wrong error for `get()` of an object of several chunks
+  without `response: stream`: since 2.51.7 it is `Incomplete object download`, not a 503 (#410).
+
 ## [2.52.1] - 2026-12-26
 
 ### Fixed
