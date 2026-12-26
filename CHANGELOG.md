@@ -27,6 +27,10 @@ of the next release that names the release and the entry it corrects.
   now makes its consumer after the two publishes and expects `numPending` to be exactly 1.
   `testTheReadersAnswerWhatTheServerReports` reads its consumer again, for up to 5 s, until the 3 pending messages are
   counted.
+- `[docs]` The live test of a pull run ended by a terminal status (#211) sometimes handed over only `m-1` under load
+  (#416). The run could close its inbox before the server had answered the run's last pull, and `m-2` then stayed in
+  the stream. The test's transport now holds the `409 Consumer Deleted` back until `m-2` has arrived behind it. The
+  client is unchanged.
 
 ## [2.52.2] - 2026-12-26
 
