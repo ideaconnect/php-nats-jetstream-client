@@ -18,6 +18,16 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` Two integration tests could read a consumer's pending count before the server had counted the messages:
+  nats-server sends the PubAck first and counts afterwards (#413). `testAckSyncAndMessageMetadataOnPulledMessage`
+  now makes its consumer after the two publishes and expects `numPending` to be exactly 1.
+  `testTheReadersAnswerWhatTheServerReports` reads its consumer again, for up to 5 s, until the 3 pending messages are
+  counted.
+
 ## [2.52.2] - 2026-12-26
 
 ### Fixed

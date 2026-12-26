@@ -14,6 +14,8 @@ use IDCT\NATS\JetStream\Enum\ReplayPolicy;
 use IDCT\NATS\JetStream\Enum\RetentionPolicy;
 use PHPUnit\Framework\TestCase;
 
+use function Amp\delay;
+
 /**
  * The readers of `StreamInfo` and `ConsumerInfo` against what a live server answers. It runs in both
  * `composer test:e2e` integration stages: against the `nats` fixture (2.12) and against `nats-214` (2.14).
@@ -78,7 +80,13 @@ final class ModelReadersIntegrationTest extends TestCase
         self::assertNull($stream->clusterName());
         self::assertSame(3, $stream->messages());
 
+        // The server acknowledges a publish before it counts the message for the consumer (#413).
+        $deadline = $this->monotonic() + 5.0;
         $consumer = $js->getConsumer($this->stream, 'READER')->await();
+        while ($consumer->numPending() !== 3 && $this->monotonic() < $deadline) {
+            delay(0.01);
+            $consumer = $js->getConsumer($this->stream, 'READER')->await();
+        }
         self::assertSame(5, $consumer->maxDeliver());
         self::assertSame($filters, $consumer->filterSubjects());
         self::assertSame(AckPolicy::Explicit, $consumer->ackPolicy());
