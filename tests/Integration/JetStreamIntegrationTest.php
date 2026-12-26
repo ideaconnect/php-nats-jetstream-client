@@ -4468,7 +4468,8 @@ final class JetStreamIntegrationTest extends TestCase
      * new, the same ack settings) and m-2 published. When the handler returns the run refills, the recreated consumer
      * serves m-2 to the refill, and the engine reads the 409 in a read of its own. The handler gets m-1 and m-2, onError
      * the 409 once, and handle() returns 2. m-2 used to be read after the run's UNSUB and dropped: delivered, so lost
-     * under ack_policy none or max_deliver 1, and never handled.
+     * under ack_policy none or max_deliver 1, and never handled. The transport holds the 409 back until m-2 has arrived
+     * behind it, so that the run cannot close its inbox before the server has answered the refill (#416).
      *
      * @param array<string, mixed> $consumerConfig
      */
@@ -4487,7 +4488,7 @@ final class JetStreamIntegrationTest extends TestCase
         $js->publish($subject, 'm-1')->await();
 
         $options = new NatsOptions(servers: [$this->integrationServerUrl()]);
-        $worker = new NatsClient($options, new FrameAtATimeTransport(new AmpSocketTransport($options)));
+        $worker = new NatsClient($options, new FrameAtATimeTransport(new AmpSocketTransport($options), '409 Consumer Deleted'));
         $worker->connect()->await();
         /** @var \ArrayObject<int, string> $handled */
         $handled = new \ArrayObject();
