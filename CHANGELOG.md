@@ -18,6 +18,23 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `ObjectStoreBucket`: an upload (`put()`, `putStream()`, `putFast()`, `putStreamFast()`) or a `delete()`
+  wrote its meta record over whatever the name held by then, and purged the chunks of the record it had read at its
+  start. A rename of that name while the call ran left the renamed object without its bytes (`Incomplete object
+  download`), and writes of one name at once left chunks behind that no record named; `addLink()` and
+  `addBucketLink()` could replace an object stored after their check of the name (#424). Each of these calls now writes
+  over the revision it read and, when the server refuses that, reads again and writes over the newer one; only the
+  chunks of the record the accepted write replaced are purged. The last writer still wins, and an upload or a
+  `delete()` does not fail because others write the name: the tenth write expects no revision and purges nothing. A
+  link call can now be refused where it replaced an object that was stored while it ran ("Cannot create link"), and
+  throws the server's error after 10 refused writes. On a replicated bucket a call whose write is refused with err_code
+  10164 pauses before it tries again, longer after each refused write, so it can take up to 0.9 s longer when others
+  write the same name.
+
 ## [2.52.5] - 2026-12-27
 
 ### Fixed

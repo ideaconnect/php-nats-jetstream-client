@@ -7370,7 +7370,8 @@ final class ObjectStoreBucketTest extends TestCase
      * name its own records and sequences. The kinds are "direct" (Direct Get), "leader" (STREAM.MSG.GET) and "write"
      * (a meta publish). The last answer of a queue stands for every later request of it. A null answer, and a request
      * without a queue, get none. An answer is a JSON body, a whole HMSG or -ERR frame, or a closure that returns one of
-     * these when the request comes in. $log gets "<kind> <name>" for each request.
+     * these when the request comes in. $log gets "<kind> <name>" for each request. A STREAM.PURGE is answered with
+     * success and not logged: see purgedNuids().
      *
      * @param array<string, list<string|\Closure|null>> $answers by "<kind> <name>"
      * @param list<string> $log
@@ -7394,6 +7395,10 @@ final class ObjectStoreBucketTest extends TestCase
             $replyTo = $tokens[2] ?? '';
             if ($base === null || !str_starts_with($replyTo, $base)) {
                 return [];
+            }
+
+            if (str_starts_with($subject, '$JS.API.STREAM.PURGE.')) {
+                return [sprintf("MSG %s 1 16\r\n{\"success\":true}\r\n", $replyTo)];
             }
 
             $kind = match (true) {
@@ -7532,5 +7537,389 @@ final class ObjectStoreBucketTest extends TestCase
         }
 
         return $writes;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // #424: uploads, delete() and links write over the revision they read
+    // ---------------------------------------------------------------------------------------------
+
+    private const NO_MESSAGE = '{"error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+    private const LOOKUP_NOT_PERMITTED = "-ERR 'Permissions Violation for Publish to \"\$JS.API.STREAM.MSG.GET.OBJ_assets\"'\r\n";
+
+    /** @return iterable<string, array{string}> */
+    public static function writesOverTheRecordRead(): iterable
+    {
+        yield 'put()' => ['put'];
+        yield 'putStream()' => ['putStream'];
+        yield 'putFast()' => ['putFast'];
+        yield 'putStreamFast()' => ['putStreamFast'];
+        yield 'delete()' => ['delete'];
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string, list<string>}> the call, the answer to its lookup, the
+     *         revision its write expects and the NUIDs it purges
+     */
+    public static function lookupsBeforeAWrite(): iterable
+    {
+        $tombstone = self::metaOf('logo.txt', ['nuid' => '', 'deleted' => true]);
+        $states = [
+            'a record' => [self::leaderAt(4, self::metaOf('logo.txt')), '4', ['n1']],
+            'no record' => [self::NO_MESSAGE, '0', []],
+            'a tombstone' => [self::leaderAt(7, $tombstone), '7', []],
+            "the server's delete marker" => [self::leaderAt(7, ''), '7', []],
+            'a message that is no record' => [self::leaderAt(7, 'not a record'), '7', []],
+        ];
+
+        foreach (self::writesOverTheRecordRead() as $name => [$call]) {
+            foreach ($states as $state => [$lookup, $revision, $purged]) {
+                yield $name . ', ' . $state => [$call, $lookup, $revision, $purged];
+            }
+        }
+    }
+
+    /**
+     * Without a conflict there is one write, over the sequence of the last message of the name, 0 when there is none.
+     * Only the chunks of a record that was there are purged.
+     *
+     * @param list<string> $purged
+     */
+    #[DataProvider('lookupsBeforeAWrite')]
+    public function testAnUploadOrDeleteWritesOverTheRevisionItsLookupRead(string $call, string $lookup, string $revision, array $purged): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore(['leader logo.txt' => [$lookup], 'write logo.txt' => [$this->pubAck(8)]], $log);
+
+        $this->writeLogo($store, $call);
+
+        self::assertSame([$revision], $this->expectedRevisions($transport));
+        self::assertSame($purged, $this->purgedNuids($transport));
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string, string, list<string>}> the call, the refusal of its first
+     *         write, the answer to its second lookup, the revision its second write expects and the NUIDs it purges
+     */
+    public static function refusedUploadsAndDeletes(): iterable
+    {
+        $tombstone = self::metaOf('logo.txt', ['nuid' => '', 'deleted' => true]);
+        $states = [
+            'a tombstone by then' => [self::WRONG_LAST_SEQUENCE, self::leaderAt(9, $tombstone), '9', []],
+            'a newer object by then, 10164' => [self::WRONG_LAST_SEQUENCE_CONSTANT, self::leaderAt(9, self::metaOf('logo.txt', ['nuid' => 'n2'])), '9', ['n2']],
+            'no message by then' => [self::WRONG_LAST_SEQUENCE, self::NO_MESSAGE, '0', []],
+        ];
+
+        foreach (self::writesOverTheRecordRead() as $name => [$call]) {
+            foreach ($states as $state => [$refusal, $lookup, $revision, $purged]) {
+                yield $name . ', ' . $state => [$call, $refusal, $lookup, $revision, $purged];
+            }
+        }
+    }
+
+    /**
+     * A refused write is followed by a second lookup at the leader, while the Direct Get goes on answering with the old
+     * record, and the same meta is written over what that lookup read. Only the chunks of the record that the accepted
+     * write replaced are purged: not those of the first lookup's record, and never the upload's own.
+     *
+     * @param list<string> $purged
+     */
+    #[DataProvider('refusedUploadsAndDeletes')]
+    public function testARefusedUploadOrDeleteWritesOverTheRecordItReadsNext(string $call, string $refusal, string $lookup, string $revision, array $purged): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt')), $lookup],
+            'write logo.txt' => [$refusal, $this->pubAck(10)],
+        ], $log);
+
+        $this->writeLogo($store, $call);
+
+        self::assertSame(['leader logo.txt', 'write logo.txt', 'leader logo.txt', 'write logo.txt'], $log);
+        self::assertSame(['4', $revision], $this->expectedRevisions($transport));
+        $published = $this->publishedMeta($transport);
+        self::assertSame($published[0][1], $published[1][1]);
+        self::assertSame($purged, $this->purgedNuids($transport));
+    }
+
+    /**
+     * Ten writes at most: the tenth expects no revision, so the call does not fail because others write the same name,
+     * and it purges nothing, since what it replaced is not known. No pause after err_code 10071.
+     */
+    #[DataProvider('writesOverTheRecordRead')]
+    public function testTheTenthWriteOfAnUploadOrDeleteExpectsNoRevision(string $call): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt')), self::leaderAt(9, self::metaOf('logo.txt', ['nuid' => 'n2']))],
+            'write logo.txt' => [...array_fill(0, 9, self::WRONG_LAST_SEQUENCE), $this->pubAck(10)],
+        ], $log);
+
+        $started = hrtime(true);
+        $this->writeLogo($store, $call);
+
+        self::assertLessThan(0.45, (hrtime(true) - $started) / 1e9);
+        self::assertSame(['4', ...array_fill(0, 8, '9'), '-'], $this->expectedRevisions($transport));
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /** @return iterable<string, array{string, string|null}> the call and the answer to a lookup that fails */
+    public static function failedLookups(): iterable
+    {
+        foreach (self::writesOverTheRecordRead() as $name => [$call]) {
+            yield $name . ', no answer' => [$call, null];
+            yield $name . ', not permitted' => [$call, self::LOOKUP_NOT_PERMITTED];
+        }
+    }
+
+    /**
+     * A lookup that fails says nothing about the name: the one write expects no revision, not 0, and purges nothing.
+     */
+    #[DataProvider('failedLookups')]
+    public function testAnUploadOrDeleteWhoseLookupFailsExpectsNoRevision(string $call, ?string $failure): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore(['leader logo.txt' => [$failure], 'write logo.txt' => [$this->pubAck(8)]], $log);
+
+        $this->writeLogo($store, $call);
+
+        self::assertSame(['-'], $this->expectedRevisions($transport));
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /**
+     * The same for the second lookup, after a refused write: the next write expects no revision, not the one the first
+     * lookup read, and the record of the first lookup keeps its chunks.
+     */
+    #[DataProvider('failedLookups')]
+    public function testAnUploadOrDeleteWhoseSecondLookupFailsExpectsNoRevision(string $call, ?string $failure): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt')), $failure],
+            'write logo.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(10)],
+        ], $log);
+
+        $this->writeLogo($store, $call);
+
+        self::assertSame(['4', '-'], $this->expectedRevisions($transport));
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /**
+     * On a replicated bucket the server answers 10164 while another write of the name is not stored yet: the pauses
+     * grow, so that the attempts last until that write is there, here 250 ms after the first refusal. The write that is
+     * accepted expects its sequence, and its chunks are purged.
+     */
+    #[DataProvider('writesOverTheRecordRead')]
+    public function testAnUploadOrDeleteWaitsForAWriteThatIsNotStoredYet(string $call): void
+    {
+        $server = new class {
+            public ?int $firstRefusal = null;
+            public bool $readTheNewRecord = false;
+        };
+        $lookup = static function () use ($server): string {
+            $server->readTheNewRecord = $server->firstRefusal !== null && hrtime(true) - $server->firstRefusal >= 250_000_000;
+
+            return $server->readTheNewRecord
+                ? self::leaderAt(12, self::metaOf('logo.txt', ['nuid' => 'n2']))
+                : self::leaderAt(4, self::metaOf('logo.txt'));
+        };
+        $write = function () use ($server): string {
+            $server->firstRefusal ??= (int) hrtime(true);
+
+            return $server->readTheNewRecord ? $this->pubAck(13) : self::WRONG_LAST_SEQUENCE_CONSTANT;
+        };
+        $log = [];
+        [$store, $transport] = $this->metaStore(['leader logo.txt' => [$lookup], 'write logo.txt' => [$write]], $log);
+
+        $this->writeLogo($store, $call);
+
+        self::assertSame(['12'], array_slice($this->expectedRevisions($transport), -1));
+        self::assertSame(['n2'], $this->purgedNuids($transport));
+    }
+
+    /**
+     * Only a wrong last sequence is tried again: any other refusal is thrown at once, and the chunks of the record that
+     * is there stay. An upload purges its own, since no meta names them.
+     */
+    #[DataProvider('writesOverTheRecordRead')]
+    public function testAnUploadOrDeleteThrowsAnyOtherRefusalOfTheWriteAtOnce(string $call): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'write logo.txt' => [self::MAXIMUM_BYTES, $this->pubAck(10)],
+        ], $log);
+
+        try {
+            $this->writeLogo($store, $call);
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10077, $e->getErrCode());
+        }
+
+        self::assertSame(['leader logo.txt', 'write logo.txt'], $log);
+        $record = json_decode($this->publishedMeta($transport)[0][1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($record);
+        self::assertSame($call === 'delete' ? [] : [$record['nuid']], $this->purgedNuids($transport));
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string}> the call, the answer to its check of the name and the
+     *         revision its write expects
+     */
+    public static function freeNamesForALink(): iterable
+    {
+        $states = [
+            'no record' => [self::NO_MESSAGE, '0'],
+            'a tombstone' => [self::leaderAt(7, self::metaOf('shortcut', ['nuid' => '', 'deleted' => true])), '7'],
+            "the server's delete marker" => [self::leaderAt(7, ''), '7'],
+            'an existing link' => [self::leaderAt(7, self::linkTo('real.bin')), '7'],
+        ];
+
+        foreach (self::linkMethods() as $name => [$method]) {
+            foreach ($states as $state => [$check, $revision]) {
+                yield $name . ', ' . $state => [$method, $check, $revision];
+            }
+        }
+    }
+
+    #[DataProvider('freeNamesForALink')]
+    public function testALinkWritesOverTheRevisionItsCheckRead(string $method, string $check, string $revision): void
+    {
+        $log = [];
+        [$store, $transport] = $this->linkStore([$check], [$this->pubAck(8)], $log);
+
+        $this->makeLink($store, $method);
+
+        self::assertSame([$revision], $this->expectedRevisions($transport));
+    }
+
+    /**
+     * An object stored under the name between the check and the write: the check runs again and refuses the link.
+     */
+    #[DataProvider('linkMethods')]
+    public function testALinkIsRefusedWhenTheNameWasTakenMeanwhile(string $method): void
+    {
+        $log = [];
+        [$store, $transport] = $this->linkStore(
+            [self::NO_MESSAGE, self::leaderAt(12, self::metaOf('shortcut', ['nuid' => 'n2']))],
+            [self::WRONG_LAST_SEQUENCE, $this->pubAck(13)],
+            $log,
+        );
+
+        try {
+            $this->makeLink($store, $method);
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Cannot create link "shortcut": an object record with that name already exists', $e->getMessage());
+        }
+
+        self::assertSame(['0'], $this->expectedRevisions($transport));
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function refusedLinks(): iterable
+    {
+        foreach (self::linkMethods() as $name => [$method]) {
+            foreach (self::wrongLastSequence() as $error => [$refusal]) {
+                yield $name . ', ' . $error => [$method, $refusal];
+            }
+        }
+    }
+
+    /**
+     * A name that is still free after a refused write, such as a link that someone else re-pointed, gets another write,
+     * over the newer sequence.
+     */
+    #[DataProvider('refusedLinks')]
+    public function testARefusedLinkOfAFreeNameIsWrittenOverTheNewerRecord(string $method, string $refusal): void
+    {
+        $log = [];
+        [$store, $transport] = $this->linkStore(
+            [self::leaderAt(4, self::linkTo('real.bin')), self::leaderAt(9, self::linkTo('other.bin'))],
+            [$refusal, $this->pubAck(10)],
+            $log,
+        );
+
+        $this->makeLink($store, $method);
+
+        self::assertSame(['4', '9'], $this->expectedRevisions($transport));
+    }
+
+    /**
+     * Ten refused writes end a link call with the server's error: it never writes without an expected revision, which
+     * could write over an object.
+     */
+    #[DataProvider('linkMethods')]
+    public function testALinkRefusedTenTimesThrowsTheServersError(string $method): void
+    {
+        $log = [];
+        [$store, $transport] = $this->linkStore(
+            [self::leaderAt(4, self::linkTo('real.bin'))],
+            [self::WRONG_LAST_SEQUENCE],
+            $log,
+        );
+
+        $started = hrtime(true);
+        try {
+            $this->makeLink($store, $method);
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10071, $e->getErrCode());
+        }
+
+        self::assertLessThan(0.45, (hrtime(true) - $started) / 1e9);
+        self::assertSame(array_fill(0, 10, '4'), $this->expectedRevisions($transport));
+    }
+
+    /**
+     * put(), putStream(), putFast() or putStreamFast() of an empty logo.txt, which sends no chunk, or delete() of it.
+     */
+    private function writeLogo(ObjectStoreBucket $store, string $call): ObjectInfo
+    {
+        $noBlocks = static fn(): ?string => null;
+
+        return match ($call) {
+            'put' => $store->put('logo.txt', '')->await(),
+            'putStream' => $store->putStream('logo.txt', $noBlocks)->await(),
+            'putFast' => $store->putFast('logo.txt', '')->await(),
+            'putStreamFast' => $store->putStreamFast('logo.txt', $noBlocks)->await(),
+            default => $store->delete('logo.txt')->await(),
+        };
+    }
+
+    /**
+     * A metaStore() for makeLink(): "real.bin" is there, and "shortcut" gets the answers of $checks and $writes.
+     *
+     * @param list<string> $checks
+     * @param list<string> $writes
+     * @param list<string> $log
+     * @return array{ObjectStoreBucket, FakeTransport}
+     */
+    private function linkStore(array $checks, array $writes, array &$log): array
+    {
+        return $this->metaStore([
+            'direct real.bin' => [self::directAt(2, self::metaOf('real.bin'))],
+            'leader shortcut' => $checks,
+            'write shortcut' => $writes,
+        ], $log);
+    }
+
+    /** @return array<string,mixed> the record of the link "shortcut" to the object $target */
+    private static function linkTo(string $target): array
+    {
+        return self::metaOf('shortcut', ['size' => 0, 'chunks' => 0, 'digest' => '', 'options' => ['link' => ['bucket' => 'assets', 'name' => $target]]]);
+    }
+
+    /** @return list<string> the revision each meta record written expects, in write order; "-" for none */
+    private function expectedRevisions(FakeTransport $transport): array
+    {
+        return array_map(
+            static fn(string $write): string => (string) preg_replace('/\A.* over (\S+): .*\z/', '$1', $write),
+            $this->metaWrites($transport),
+        );
     }
 }

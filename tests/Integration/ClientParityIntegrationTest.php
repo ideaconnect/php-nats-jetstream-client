@@ -1210,6 +1210,127 @@ final class ClientParityIntegrationTest extends TestCase
     }
 
     /**
+     * #424 - a rename right before the meta write of a putStream() of the old name: the upload wins the old name and
+     * the renamed object keeps its content.
+     */
+    public function testObjectStoreRenameDuringAnUploadOfTheOldNameKeepsTheRenamedObject(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ob' . strtolower(bin2hex(random_bytes(4)));
+        $other = $this->client();
+        $otherStore = $other->jetStream()->objectStore($bucket);
+        $otherStore->create()->await();
+        $otherStore->put('logo', 'first content')->await();
+
+        $client = $this->clientWritingFirst($bucket, 'logo', static function () use ($otherStore): void {
+            $otherStore->updateMeta('logo', 'brand')->await();
+        });
+
+        $blocks = ['second content', null];
+        $client->jetStream()->objectStore($bucket)->putStream('logo', static function () use (&$blocks): ?string {
+            return array_shift($blocks);
+        })->await();
+
+        self::assertSame('second content', $otherStore->get('logo')->await()?->data);
+        self::assertSame('first content', $otherStore->get('brand')->await()?->data);
+
+        $otherStore->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
+     * #424 - a rename right before the tombstone of a delete() of the old name: the old name is deleted and the renamed
+     * object keeps its content.
+     */
+    public function testObjectStoreRenameDuringADeleteOfTheOldNameKeepsTheRenamedObject(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ob' . strtolower(bin2hex(random_bytes(4)));
+        $other = $this->client();
+        $otherStore = $other->jetStream()->objectStore($bucket);
+        $otherStore->create()->await();
+        $otherStore->put('logo', 'first content')->await();
+
+        $client = $this->clientWritingFirst($bucket, 'logo', static function () use ($otherStore): void {
+            $otherStore->updateMeta('logo', 'brand')->await();
+        });
+
+        $client->jetStream()->objectStore($bucket)->delete('logo')->await();
+
+        self::assertNull($otherStore->get('logo')->await());
+        self::assertSame('first content', $otherStore->get('brand')->await()?->data);
+
+        $otherStore->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
+     * #424 - a put() right before the meta write of a put() of the same name: the last writer wins, and the chunks of
+     * the upload it replaced are purged, so that one chunk and one meta record are left.
+     */
+    public function testObjectStorePutDuringAPutOfTheSameNameLeavesNoChunksBehind(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ob' . strtolower(bin2hex(random_bytes(4)));
+        $other = $this->client();
+        $otherStore = $other->jetStream()->objectStore($bucket);
+        $otherStore->create()->await();
+        $otherStore->put('report', 'first content')->await();
+
+        $uploaded = false;
+        $client = $this->clientWritingFirst($bucket, 'report', static function () use ($otherStore, &$uploaded): void {
+            $otherStore->put('report', 'second content')->await();
+            $uploaded = true;
+        });
+
+        $client->jetStream()->objectStore($bucket)->put('report', 'third content')->await();
+
+        self::assertTrue($uploaded);
+        self::assertSame('third content', $otherStore->get('report')->await()?->data);
+        self::assertSame(2, $otherStore->getStatus()->await()['messages']);
+
+        $otherStore->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
+     * #424 - a put() right before the write of an addLink() of the same name: the link is refused and the object stays.
+     */
+    public function testObjectStoreLinkIsRefusedWhenItsNameIsUploadedBeforeItsWrite(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ob' . strtolower(bin2hex(random_bytes(4)));
+        $other = $this->client();
+        $otherStore = $other->jetStream()->objectStore($bucket);
+        $otherStore->create()->await();
+        $otherStore->put('real.bin', 'the real content')->await();
+
+        $client = $this->clientWritingFirst($bucket, 'shortcut', static function () use ($otherStore): void {
+            $otherStore->put('shortcut', 'uploaded content')->await();
+        });
+
+        try {
+            $client->jetStream()->objectStore($bucket)->addLink('shortcut', 'real.bin')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Cannot create link "shortcut": an object record with that name already exists', $e->getMessage());
+        }
+
+        self::assertSame('uploaded content', $otherStore->get('shortcut')->await()?->data);
+
+        $otherStore->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
      * A connected client that runs $first before its first write of the meta record of $name goes out (#422).
      *
      * @param \Closure():void $first
