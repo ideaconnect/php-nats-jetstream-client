@@ -20,6 +20,17 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` `ObjectStoreBucket::updateMeta()` wrote the record it had read over whatever the name held by then. A
+  `put()` of the same name in between lost its content and a `delete()` was undone, both calls reported success, and
+  `get()` then failed with `Incomplete object download` (#422). Each write of `updateMeta()` now expects the revision
+  it read. A re-tag is applied to the newer record (404 when the object was deleted), a rename onto a name taken in
+  between is refused, and after 10 refused writes the server's error is thrown. A rename can now fail where it used
+  to report success: when the old name changes while it runs it throws err_code 10071 (10164 on a replicated
+  bucket), the old name keeps its newer record, the new name is left deleted, and the call can be repeated. A rename
+  while an upload or a `delete()` of the old name is running can still lose the renamed object (#424).
+
 ### Testing & CI
 
 - `[docs]` Two integration tests could read a consumer's pending count before the server had counted the messages:
