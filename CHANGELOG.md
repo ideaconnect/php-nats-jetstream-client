@@ -30,8 +30,9 @@ of the next release that names the release and the entry it corrects.
   refused with err_code 10164 is tried again after a pause that grows with each attempt, up to 0.9 s in one call. A
   rename can now fail where it used to report success: when the old name changes while it runs it throws err_code
   10071 (10164 on a replicated bucket), the old name keeps its newer record, the new name is left deleted, and the
-  call can be repeated. A rename while an upload or a `delete()` of the old name is running can still lose the
-  renamed object (#424).
+  call can be repeated. A rename whose tombstone the user may not publish now takes the new name back too: it used to
+  leave both names live on the same chunks. A rename while an upload or a `delete()` of the old name is running can
+  still lose the renamed object (#424).
 
 ### Testing & CI
 

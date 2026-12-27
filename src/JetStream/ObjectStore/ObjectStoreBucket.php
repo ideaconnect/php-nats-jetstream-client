@@ -12,6 +12,7 @@ use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\NatsException;
+use IDCT\NATS\Exception\PermissionViolationException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
@@ -1343,9 +1344,11 @@ final class ObjectStoreBucket
      *
      * A rename writes the new name first and then the tombstone of the old name. When the server refuses the
      * tombstone, with err_code 10071 or 10164 because the old name changed while the call ran, the new record is taken
-     * back, the old name keeps its newer record, the server's error is thrown and the call can be repeated. A tombstone
-     * without an answer (a TimeoutException or a ConnectionException) may have been stored, so the new record stays. A
-     * rename while an upload or a delete() of the old name is running can still lose the renamed object (#424).
+     * back, the old name keeps its newer record, the server's error is thrown and the call can be repeated. The new
+     * record is taken back in the same way when the user may not publish the tombstone, and the
+     * PermissionViolationException is thrown. A tombstone without an answer (a TimeoutException or a
+     * ConnectionException) may have been stored, so the new record stays. A rename while an upload or a delete() of the
+     * old name is running can still lose the renamed object (#424).
      *
      * @param string|null               $newName  New object name, or null to keep the current name.
      * @param array<string,string>|null $metadata Replacement metadata bag, or null to keep the current one.
@@ -1433,16 +1436,16 @@ final class ObjectStoreBucket
     /**
      * The second write of a rename: the tombstone of the old name, expecting the revision of the record that was
      * renamed. The chunks stay (same NUID, now owned by the renamed object), so this must NOT purge them like delete()
-     * does. A JetStreamException says that the tombstone was not stored (#422): the new record is then taken back with
-     * a tombstone that expects the sequence its own write got, so that a later write of the new name stays, and never
-     * with delete(), which purges the chunks. Any other failure leaves the outcome unknown: it goes through as it is,
-     * with the new record in place.
+     * does. A JetStreamException or a PermissionViolationException says that the tombstone was not stored (#422): the
+     * new record is then taken back with a tombstone that expects the sequence its own write got, so that a later write
+     * of the new name stays, and never with delete(), which purges the chunks. Any other failure leaves the outcome
+     * unknown: it goes through as it is, with the new record in place.
      */
     private function tombstoneRenamed(string $name, ?int $revision, string $newName, int $newRevision): void
     {
         try {
             $this->publishMeta($name, $this->tombstoneMeta($name), $revision);
-        } catch (JetStreamException $refused) {
+        } catch (JetStreamException|PermissionViolationException $refused) {
             try {
                 $this->publishMeta($newName, $this->tombstoneMeta($newName), $newRevision);
             } catch (\Throwable) {

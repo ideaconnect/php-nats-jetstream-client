@@ -9,6 +9,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\PermissionViolationException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ObjectStore\DownloadBatchSize;
@@ -7251,6 +7252,35 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertSame(['direct logo.txt', 'direct brand.txt', 'write brand.txt', 'write logo.txt', 'write brand.txt'], $log);
     }
 
+    /**
+     * A tombstone refused for lack of permission was not stored either: the new record is taken back, so that the two
+     * names are not both live on the same chunks, and the refusal is thrown.
+     */
+    public function testUpdateMetaRenameTakesTheNewRecordBackWhenTheTombstoneIsNotPermitted(): void
+    {
+        $subject = '$O.assets.M.' . $this->encodeName('logo.txt');
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'write brand.txt' => [$this->pubAck(20), $this->pubAck(22)],
+            'write logo.txt' => ["-ERR 'Permissions Violation for Publish to \"{$subject}\"'\r\n"],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', 'brand.txt')->await();
+            self::fail('Expected a PermissionViolationException');
+        } catch (PermissionViolationException $e) {
+            self::assertSame($subject, $e->getSubject());
+        }
+
+        self::assertSame(
+            ['brand.txt over 0: n1', 'logo.txt over 4: deleted', 'brand.txt over 20: deleted'],
+            $this->metaWrites($transport),
+        );
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
     /** @return iterable<string, array{string|null}> */
     public static function failedTakeBacks(): iterable
     {
@@ -7315,7 +7345,7 @@ final class ObjectStoreBucketTest extends TestCase
      * A handle whose server answers each request from the queue of its kind and object name, so that a test gives each
      * name its own records and sequences. The kinds are "direct" (Direct Get), "leader" (STREAM.MSG.GET) and "write"
      * (a meta publish). The last answer of a queue stands for every later request of it. A null answer, and a request
-     * without a queue, get none. An answer is a JSON body, a whole HMSG frame, or a closure that returns one of
+     * without a queue, get none. An answer is a JSON body, a whole HMSG or -ERR frame, or a closure that returns one of
      * these when the request comes in. $log gets "<kind> <name>" for each request.
      *
      * @param array<string, list<string|\Closure|null>> $answers by "<kind> <name>"
@@ -7368,9 +7398,11 @@ final class ObjectStoreBucketTest extends TestCase
                 return [];
             }
 
-            return [str_starts_with($answer, 'HMSG ')
-                ? self::rewriteReplyFrame($answer, $replyTo)
-                : sprintf("MSG %s 1 %d\r\n%s\r\n", $replyTo, strlen($answer), $answer)];
+            return [match (true) {
+                str_starts_with($answer, 'HMSG ') => self::rewriteReplyFrame($answer, $replyTo),
+                str_starts_with($answer, '-ERR') => $answer,
+                default => sprintf("MSG %s 1 %d\r\n%s\r\n", $replyTo, strlen($answer), $answer),
+            }];
         };
 
         $client = $this->quickClient($transport);
