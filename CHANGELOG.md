@@ -18,6 +18,16 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `KeyValueBucket::keys()`, `listKeys()`, `purgeDeletes()` and `history()` left the storage of their
+  short-lived replay consumer to the server, so on a bucket with file storage each call wrote it to disk. The
+  consumer now lives in the server's memory, and shows `mem_storage: true` in its stored config. A call can fail
+  with its "stalled" error when that server restarts in the middle of it, and can be repeated. Object Store
+  downloads are unchanged (#427).
+
 ## [2.52.5] - 2026-12-27
 
 ### Fixed

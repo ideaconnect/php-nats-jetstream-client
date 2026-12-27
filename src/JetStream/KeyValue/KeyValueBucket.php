@@ -1192,7 +1192,9 @@ final class KeyValueBucket
             $filterSubject,
             // last_per_subject replays the latest record per key; headers_only strips the value
             // body so only the KV-Operation/Nats-Sequence headers return (the metaOnly watch path).
-            ['deliver_policy' => 'last_per_subject', 'ack_policy' => 'none', 'headers_only' => true] + $filterOptions,
+            // The consumer lives for this replay only, so the server keeps it in memory, as nats.go
+            // does, also for a bucket with file storage (#427).
+            ['deliver_policy' => 'last_per_subject', 'ack_policy' => 'none', 'headers_only' => true, 'mem_storage' => true] + $filterOptions,
         )->await();
 
         try {
@@ -1317,7 +1319,8 @@ final class KeyValueBucket
                 $this->streamName(),
                 $deliver,
                 $this->subjectForKey($key),
-                ['deliver_policy' => 'all', 'ack_policy' => 'none'],
+                // In the server's memory, like the replay consumer of keys() (#427).
+                ['deliver_policy' => 'all', 'ack_policy' => 'none', 'mem_storage' => true],
             )->await();
 
             try {

@@ -3858,6 +3858,8 @@ final class JetStreamContextTest extends TestCase
         [$subject, $body] = $requests[0];
         self::assertSame(-1, $body['config']['max_ack_pending'] ?? null);
         self::assertSame(300_000_000_000, $body['config']['inactive_threshold'] ?? null);
+        // Where the server keeps a caller's consumer is the caller's choice: the client asks for neither (#427).
+        self::assertArrayNotHasKey('mem_storage', $body['config']);
         unset($body['config']['inactive_threshold']);
         self::assertSame([$subject, $body], $requests[1]);
     }
