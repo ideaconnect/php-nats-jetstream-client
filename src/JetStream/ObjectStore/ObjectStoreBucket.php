@@ -22,6 +22,7 @@ use IDCT\NATS\JetStream\JetStreamApi;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\JetStreamRequest;
 use IDCT\NATS\JetStream\Models\JsMessageMetadata;
+use IDCT\NATS\JetStream\Models\PubAck;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 
 use function Amp\async;
@@ -1768,7 +1769,7 @@ final class ObjectStoreBucket
 
         $this->throwIfApiError($data, 'JetStream publish error');
 
-        return (int) ($data['seq'] ?? 0);
+        return PubAck::fromArray($data)->seq;
     }
 
     /**
