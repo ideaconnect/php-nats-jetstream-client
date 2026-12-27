@@ -9,6 +9,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\FastBatchException;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\PermissionViolationException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ObjectStore\DownloadBatchSize;
@@ -6935,5 +6936,601 @@ final class ObjectStoreBucketTest extends TestCase
         }
 
         self::assertSame(['$JS.API.STREAM.UPDATE.OBJ_assets'], self::jetStreamApiRequestSubjects($store['transport']));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // #422: updateMeta() writes over the revision it read
+    // ---------------------------------------------------------------------------------------------
+
+    private const WRONG_LAST_SEQUENCE = '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 31"}}';
+
+    private const WRONG_LAST_SEQUENCE_CONSTANT = '{"error":{"code":400,"err_code":10164,"description":"wrong last sequence"}}';
+
+    private const MAXIMUM_BYTES = '{"error":{"code":503,"err_code":10077,"description":"maximum bytes exceeded"}}';
+
+    /**
+     * The meta write of updateMeta() expects the revision that was read, with either read, and keeps its rollup.
+     */
+    #[DataProvider('metaRecordReads')]
+    public function testUpdateMetaWritesOverTheRevisionItRead(bool $leaderRead): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore(
+            self::reads('logo.txt', $leaderRead, 4, self::metaOf('logo.txt')) + ['write logo.txt' => [$this->pubAck(8)]],
+            $log,
+        );
+
+        $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
+
+        self::assertSame(['logo.txt over 4: n1'], $this->metaWrites($transport));
+        self::assertStringContainsString("\r\nNats-Rollup:sub\r\n", implode('', $transport->writes));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function wrongLastSequence(): iterable
+    {
+        yield '10071' => [self::WRONG_LAST_SEQUENCE];
+        yield '10164, a replicated bucket' => [self::WRONG_LAST_SEQUENCE_CONSTANT];
+    }
+
+    /**
+     * A refused write is answered by a read from the leader, and the change goes onto the newer record: its NUID, size
+     * and digest, with the new metadata in place of its bag. The Direct Get goes on answering with the old record.
+     */
+    #[DataProvider('wrongLastSequence')]
+    public function testUpdateMetaAppliesTheChangeToTheNewerRecordAfterARefusedWrite(string $refusal): void
+    {
+        $newer = self::metaOf('logo.txt', ['nuid' => 'n2', 'size' => 6, 'digest' => 'SHA-256=new', 'metadata' => ['by' => 'put']]);
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt', ['metadata' => ['team' => 'design']]))],
+            'leader logo.txt' => [self::leaderAt(9, $newer)],
+            'write logo.txt' => [$refusal, $this->pubAck(10)],
+        ], $log);
+
+        $info = $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
+
+        self::assertSame(['direct logo.txt', 'write logo.txt', 'leader logo.txt', 'write logo.txt'], $log);
+        self::assertSame(['logo.txt over 4: n1', 'logo.txt over 9: n2'], $this->metaWrites($transport));
+        $written = json_decode($this->publishedMeta($transport)[1][1], true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($written);
+        self::assertSame(
+            ['n2', 6, 'SHA-256=new', ['tag' => 'x']],
+            [$written['nuid'] ?? null, $written['size'] ?? null, $written['digest'] ?? null, $written['metadata'] ?? null],
+        );
+        self::assertSame('n2', $info->nuid);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function goneMeanwhile(): iterable
+    {
+        yield 'a tombstone' => [self::leaderAt(9, self::metaOf('logo.txt', ['nuid' => '', 'deleted' => true]))];
+        yield 'no record' => ['{"error":{"code":404,"err_code":10037,"description":"no message found"}}'];
+    }
+
+    /**
+     * An object deleted between the read and the write is not brought back: 404, and nothing more is written.
+     */
+    #[DataProvider('goneMeanwhile')]
+    public function testUpdateMetaThrows404WhenTheObjectWasDeletedMeanwhile(string $leader): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'leader logo.txt' => [$leader],
+            'write logo.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(10)],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode());
+            self::assertSame('Object not found: logo.txt', $e->getMessage());
+        }
+
+        self::assertSame(['logo.txt over 4: n1'], $this->metaWrites($transport));
+    }
+
+    /**
+     * Ten writes in all, then the server's error as it came. No pause after err_code 10071: the newer record can be
+     * read at once. Pauses would add up to 0.9 s.
+     */
+    public function testUpdateMetaThrowsTheServersErrorAfterTenRefusedWrites(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'leader logo.txt' => [self::leaderAt(9, self::metaOf('logo.txt'))],
+            'write logo.txt' => [self::WRONG_LAST_SEQUENCE],
+        ], $log);
+
+        $started = hrtime(true);
+        try {
+            $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10071, $e->getErrCode());
+            self::assertSame('wrong last sequence: 31', $e->getMessage());
+        }
+
+        self::assertLessThan(0.45, (hrtime(true) - $started) / 1e9);
+        self::assertCount(10, $this->metaWrites($transport));
+    }
+
+    /**
+     * On a replicated bucket the server answers 10164 while another write of the name is not stored yet. The call
+     * pauses longer after each such refusal, so that its attempts last until that write is there: here 250 ms after
+     * the first refusal.
+     */
+    public function testUpdateMetaWaitsForAWriteThatIsNotStoredYet(): void
+    {
+        $firstRefusal = null;
+        $write = function () use (&$firstRefusal): string {
+            $firstRefusal ??= hrtime(true);
+
+            return hrtime(true) - $firstRefusal < 250_000_000 ? self::WRONG_LAST_SEQUENCE_CONSTANT : $this->pubAck(10);
+        };
+        $log = [];
+        [$store] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'write logo.txt' => [$write],
+        ], $log);
+
+        self::assertSame(['tag' => 'x'], $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await()->metadata);
+    }
+
+    /**
+     * Only a wrong last sequence is tried again.
+     */
+    public function testUpdateMetaThrowsAnyOtherRefusalOfTheWriteAtOnce(): void
+    {
+        $log = [];
+        [$store] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'write logo.txt' => [self::MAXIMUM_BYTES, $this->pubAck(10)],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10077, $e->getErrCode());
+        }
+
+        self::assertSame(['direct logo.txt', 'write logo.txt'], $log);
+    }
+
+    /**
+     * A rename onto a name without a message expects 0 there, which has to be sent, and its tombstone expects the
+     * revision of the record that was renamed.
+     */
+    #[DataProvider('metaRecordReads')]
+    public function testUpdateMetaRenameExpectsNoMessageUnderAFreeName(bool $leaderRead): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore(
+            self::reads('logo.txt', $leaderRead, 4, self::metaOf('logo.txt'))
+            + self::reads('brand.txt', $leaderRead)
+            + ['write brand.txt' => [$this->pubAck(20)], 'write logo.txt' => [$this->pubAck(21)]],
+            $log,
+        );
+
+        $store->updateMeta('logo.txt', 'brand.txt')->await();
+
+        self::assertSame(['brand.txt over 0: n1', 'logo.txt over 4: deleted'], $this->metaWrites($transport));
+    }
+
+    /**
+     * @return iterable<string, array{bool, array<string,mixed>|string, string}> the read path, the body of the last
+     *         message under the new name, and the further headers of its Direct Get answer
+     */
+    public static function lastMessagesOfAFreeName(): iterable
+    {
+        foreach (self::metaRecordReads() as $read => [$leaderRead]) {
+            yield 'a tombstone, ' . $read => [$leaderRead, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]), ''];
+            yield "the server's delete marker, " . $read => [$leaderRead, '', "Nats-Marker-Reason: MaxAge\r\n"];
+            yield 'a message that is no record, ' . $read => [$leaderRead, 'not a record', ''];
+        }
+    }
+
+    /**
+     * A free name can hold a message: the rename expects its sequence, also when it is no object record.
+     *
+     * @param array<string,mixed>|string $body
+     */
+    #[DataProvider('lastMessagesOfAFreeName')]
+    public function testUpdateMetaRenameExpectsTheLastMessageUnderAFreeName(bool $leaderRead, array|string $body, string $headers): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore(
+            self::reads('logo.txt', $leaderRead, 4, self::metaOf('logo.txt'))
+            + self::reads('brand.txt', $leaderRead, 7, $body, $headers)
+            + ['write brand.txt' => [$this->pubAck(20)], 'write logo.txt' => [$this->pubAck(21)]],
+            $log,
+        );
+
+        self::assertSame('brand.txt', $store->updateMeta('logo.txt', 'brand.txt')->await()->name);
+
+        self::assertSame(['brand.txt over 7: n1', 'logo.txt over 4: deleted'], $this->metaWrites($transport));
+    }
+
+    /**
+     * The last message under the new name expires between two tries: the second write expects 0, not the sequence
+     * that the first read saw.
+     */
+    public function testUpdateMetaRenameForgetsTheSequenceOfAMessageThatIsGone(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [self::directAt(7, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => ['{"error":{"code":404,"err_code":10037,"description":"no message found"}}'],
+            'write brand.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(20)],
+            'write logo.txt' => [$this->pubAck(21)],
+        ], $log);
+
+        $store->updateMeta('logo.txt', 'brand.txt')->await();
+
+        self::assertSame(
+            ['brand.txt over 7: n1', 'brand.txt over 0: n1', 'logo.txt over 4: deleted'],
+            $this->metaWrites($transport),
+        );
+    }
+
+    /**
+     * The new name was taken between the check and the write, while the Direct Get still says 404: the second check
+     * reads the leader and refuses the rename, and nothing is written over the other object.
+     */
+    public function testUpdateMetaRenameIsRefusedWhenTheNewNameWasTakenMeanwhile(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => [self::leaderAt(12, self::metaOf('brand.txt', ['nuid' => 'n2']))],
+            'write brand.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(20)],
+            'write logo.txt' => [$this->pubAck(21)],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', 'brand.txt')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Cannot rename to an existing object: brand.txt', $e->getMessage());
+        }
+
+        self::assertSame(['brand.txt over 0: n1'], $this->metaWrites($transport));
+    }
+
+    /**
+     * Both names change before the write and the new one stays free: the second try reads both from the leader, and
+     * the newer record of the old name is the one renamed.
+     */
+    public function testUpdateMetaRenameTakesTheNewerRecordOfTheOldName(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'leader logo.txt' => [self::leaderAt(9, self::metaOf('logo.txt', ['nuid' => 'n2', 'metadata' => ['by' => 'put']]))],
+            'leader brand.txt' => [self::leaderAt(12, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]))],
+            'write brand.txt' => [self::WRONG_LAST_SEQUENCE_CONSTANT, $this->pubAck(20)],
+            'write logo.txt' => [$this->pubAck(21)],
+        ], $log);
+
+        $info = $store->updateMeta('logo.txt', 'brand.txt')->await();
+
+        self::assertSame(
+            ['direct logo.txt', 'direct brand.txt', 'write brand.txt', 'leader logo.txt', 'leader brand.txt', 'write brand.txt', 'write logo.txt'],
+            $log,
+        );
+        self::assertSame(
+            ['brand.txt over 0: n1', 'brand.txt over 12: n2', 'logo.txt over 9: deleted'],
+            $this->metaWrites($transport),
+        );
+        self::assertSame(['by' => 'put'], $info->metadata);
+    }
+
+    /** @return iterable<string, array{string, int}> */
+    public static function refusedTombstones(): iterable
+    {
+        yield '10071' => [self::WRONG_LAST_SEQUENCE, 10071];
+        yield '10164, a replicated bucket' => [self::WRONG_LAST_SEQUENCE_CONSTANT, 10164];
+        yield 'another refusal' => [self::MAXIMUM_BYTES, 10077];
+    }
+
+    /**
+     * A refused tombstone of the old name: the new record is taken back with a tombstone that expects the sequence its
+     * own write got, no chunks are purged (they are the old name's), and the tombstone's error is thrown, without a
+     * second try.
+     */
+    #[DataProvider('refusedTombstones')]
+    public function testUpdateMetaRenameTakesTheNewRecordBackWhenTheTombstoneIsRefused(string $refusal, int $errCode): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            // What a delete() of the new name would look up before it purges.
+            'leader brand.txt' => [self::leaderAt(20, self::metaOf('brand.txt'))],
+            'write brand.txt' => [$this->pubAck(20), $this->pubAck(22)],
+            'write logo.txt' => [$refusal],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', 'brand.txt')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame($errCode, $e->getErrCode());
+        }
+
+        self::assertSame(
+            ['brand.txt over 0: n1', 'logo.txt over 4: deleted', 'brand.txt over 20: deleted'],
+            $this->metaWrites($transport),
+        );
+        self::assertSame([], $this->purgedNuids($transport));
+        self::assertSame(['direct logo.txt', 'direct brand.txt', 'write brand.txt', 'write logo.txt', 'write brand.txt'], $log);
+    }
+
+    /**
+     * A tombstone refused for lack of permission was not stored either: the new record is taken back, so that the two
+     * names are not both live on the same chunks, and the refusal is thrown.
+     */
+    public function testUpdateMetaRenameTakesTheNewRecordBackWhenTheTombstoneIsNotPermitted(): void
+    {
+        $subject = '$O.assets.M.' . $this->encodeName('logo.txt');
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'write brand.txt' => [$this->pubAck(20), $this->pubAck(22)],
+            'write logo.txt' => ["-ERR 'Permissions Violation for Publish to \"{$subject}\"'\r\n"],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', 'brand.txt')->await();
+            self::fail('Expected a PermissionViolationException');
+        } catch (PermissionViolationException $e) {
+            self::assertSame($subject, $e->getSubject());
+        }
+
+        self::assertSame(
+            ['brand.txt over 0: n1', 'logo.txt over 4: deleted', 'brand.txt over 20: deleted'],
+            $this->metaWrites($transport),
+        );
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /** @return iterable<string, array{string|null}> */
+    public static function failedTakeBacks(): iterable
+    {
+        // The new name's upload stays: the server refuses a tombstone that expects the sequence before it.
+        yield 'the new name was overwritten meanwhile' => ['{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 21"}}'];
+        yield 'another refusal' => [self::MAXIMUM_BYTES];
+        yield 'no answer' => [null];
+    }
+
+    /**
+     * A new record that cannot be taken back does not hide why the rename failed.
+     */
+    #[DataProvider('failedTakeBacks')]
+    public function testUpdateMetaRenameThrowsTheTombstonesErrorWhenTheTakeBackFails(?string $takeBack): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'write brand.txt' => [$this->pubAck(20), $takeBack],
+            'write logo.txt' => [self::WRONG_LAST_SEQUENCE],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', 'brand.txt')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10071, $e->getErrCode());
+            self::assertSame('wrong last sequence: 31', $e->getMessage());
+        }
+
+        self::assertSame(
+            ['brand.txt over 0: n1', 'logo.txt over 4: deleted', 'brand.txt over 20: deleted'],
+            $this->metaWrites($transport),
+        );
+    }
+
+    /**
+     * A tombstone without an answer may have been stored, so the new record stays: taking it back could leave both
+     * names deleted.
+     */
+    public function testUpdateMetaRenameTakesNothingBackWhenTheTombstoneGetsNoAnswer(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'write brand.txt' => [$this->pubAck(20)],
+            'write logo.txt' => [null],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', 'brand.txt')->await();
+            self::fail('Expected a TimeoutException');
+        } catch (TimeoutException) {
+        }
+
+        self::assertSame(['brand.txt over 0: n1', 'logo.txt over 4: deleted'], $this->metaWrites($transport));
+    }
+
+    /**
+     * A handle whose server answers each request from the queue of its kind and object name, so that a test gives each
+     * name its own records and sequences. The kinds are "direct" (Direct Get), "leader" (STREAM.MSG.GET) and "write"
+     * (a meta publish). The last answer of a queue stands for every later request of it. A null answer, and a request
+     * without a queue, get none. An answer is a JSON body, a whole HMSG or -ERR frame, or a closure that returns one of
+     * these when the request comes in. $log gets "<kind> <name>" for each request.
+     *
+     * @param array<string, list<string|\Closure|null>> $answers by "<kind> <name>"
+     * @param list<string> $log
+     * @return array{ObjectStoreBucket, FakeTransport}
+     */
+    private function metaStore(array $answers, array &$log): array
+    {
+        $transport = $this->scriptedServer();
+        $base = null;
+
+        $transport->onWrite = static function (string $bytes) use (&$answers, &$log, &$base): array {
+            [$head, $rest] = explode("\r\n", $bytes, 2) + [1 => ''];
+            $tokens = explode(' ', $head);
+            if ($tokens[0] === 'SUB' && str_ends_with($tokens[1] ?? '', '.*')) {
+                $base = substr($tokens[1], 0, -1);
+
+                return [];
+            }
+
+            $subject = $tokens[1] ?? '';
+            $replyTo = $tokens[2] ?? '';
+            if ($base === null || !str_starts_with($replyTo, $base)) {
+                return [];
+            }
+
+            $kind = match (true) {
+                str_starts_with($subject, '$JS.API.DIRECT.GET.') => 'direct',
+                str_starts_with($subject, '$JS.API.STREAM.MSG.GET.') => 'leader',
+                str_starts_with($subject, '$O.assets.M.') => 'write',
+                default => null,
+            };
+            if ($kind === null || preg_match('/\$O\.assets\.M\.([A-Za-z0-9_=-]+)/', $kind === 'write' ? $subject : $rest, $match) !== 1) {
+                return [];
+            }
+
+            $request = $kind . ' ' . base64_decode(strtr($match[1], '-_', '+/'), true);
+            $log[] = $request;
+
+            $queue = $answers[$request] ?? [null];
+            $answer = $queue[0];
+            if (count($queue) > 1) {
+                array_shift($answers[$request]);
+            }
+
+            if ($answer instanceof \Closure) {
+                $answer = $answer();
+            }
+            if ($answer === null) {
+                return [];
+            }
+
+            return [match (true) {
+                str_starts_with($answer, 'HMSG ') => self::rewriteReplyFrame($answer, $replyTo),
+                str_starts_with($answer, '-ERR') => $answer,
+                default => sprintf("MSG %s 1 %d\r\n%s\r\n", $replyTo, strlen($answer), $answer),
+            }];
+        };
+
+        $client = $this->quickClient($transport);
+
+        return [new ObjectStoreBucket($client, $client->jetStream(), 'assets'), $transport];
+    }
+
+    /**
+     * The record of a live object of $name, on the NUID n1 unless $fields says otherwise.
+     *
+     * @param array<string,mixed> $fields
+     * @return array<string,mixed>
+     */
+    private static function metaOf(string $name, array $fields = []): array
+    {
+        return array_merge(
+            ['name' => $name, 'bucket' => 'assets', 'nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => 'SHA-256=old', 'deleted' => false],
+            $fields,
+        );
+    }
+
+    /**
+     * The Direct Get answer for a message stored at $sequence.
+     *
+     * @param array<string,mixed>|string $body
+     */
+    private static function directAt(int $sequence, array|string $body, string $moreHeaders = ''): string
+    {
+        $body = is_array($body) ? json_encode($body, JSON_THROW_ON_ERROR) : $body;
+        $headers = "NATS/1.0\r\nNats-Stream: OBJ_assets\r\nNats-Sequence: {$sequence}\r\n{$moreHeaders}\r\n";
+        $length = strlen($headers);
+
+        return sprintf("HMSG _INBOX.x 1 %d %d\r\n%s%s\r\n", $length, $length + strlen($body), $headers, $body);
+    }
+
+    /**
+     * The STREAM.MSG.GET answer for a message stored at $sequence. An empty body is a message without `data`.
+     *
+     * @param array<string,mixed>|string $body
+     */
+    private static function leaderAt(int $sequence, array|string $body): string
+    {
+        $body = is_array($body) ? json_encode($body, JSON_THROW_ON_ERROR) : $body;
+
+        return json_encode(
+            ['message' => ['seq' => $sequence] + ($body === '' ? [] : ['data' => base64_encode($body)])],
+            JSON_THROW_ON_ERROR,
+        );
+    }
+
+    /**
+     * The queues of metaStore() for the first read of $name, by Direct Get or, with $leaderRead, by STREAM.MSG.GET
+     * after a 503: the message at $sequence, or none.
+     *
+     * @param array<string,mixed>|string $body
+     * @return array<string, list<string>>
+     */
+    private static function reads(string $name, bool $leaderRead, ?int $sequence = null, array|string $body = '', string $moreHeaders = ''): array
+    {
+        $status = static function (int $code, string $description): string {
+            $headers = "NATS/1.0 {$code} {$description}\r\n\r\n";
+
+            return sprintf("HMSG _INBOX.x 1 %d %d\r\n%s\r\n", strlen($headers), strlen($headers), $headers);
+        };
+
+        if (!$leaderRead) {
+            return ['direct ' . $name => [$sequence === null ? $status(404, 'Message Not Found') : self::directAt($sequence, $body, $moreHeaders)]];
+        }
+
+        return [
+            'direct ' . $name => [$status(503, 'No Responders')],
+            'leader ' . $name => [$sequence === null
+                ? '{"error":{"code":404,"err_code":10037,"description":"no message found"}}'
+                : self::leaderAt($sequence, $body)],
+        ];
+    }
+
+    /**
+     * @return list<string> "<name> over <expected revision>: <NUID, or deleted>" of each meta record written, in write
+     *         order; "-" for a write without an expected revision
+     */
+    private function metaWrites(FakeTransport $transport): array
+    {
+        $writes = [];
+        foreach ($transport->writes as $write) {
+            if (preg_match('/\AHPUB \$O\.assets\.M\.(\S+) \S+ (\d+) \d+\r\n/', $write, $match) !== 1) {
+                continue;
+            }
+
+            $headers = substr($write, strlen($match[0]), (int) $match[2]);
+            $expected = preg_match('/\r\nNats-Expected-Last-Subject-Sequence:(\d+)\r\n/', $headers, $sequence) === 1
+                ? $sequence[1]
+                : '-';
+            /** @var array{deleted?: bool, nuid?: string} $record */
+            $record = json_decode(substr($write, strlen($match[0]) + (int) $match[2], -2), true, 512, JSON_THROW_ON_ERROR);
+
+            $writes[] = sprintf(
+                '%s over %s: %s',
+                base64_decode(strtr($match[1], '-_', '+/'), true),
+                $expected,
+                ($record['deleted'] ?? false) ? 'deleted' : ($record['nuid'] ?? ''),
+            );
+        }
+
+        return $writes;
     }
 }

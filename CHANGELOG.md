@@ -18,6 +18,22 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.5] - 2026-12-27
+
+### Fixed
+
+- `[bugfix]` `ObjectStoreBucket::updateMeta()` wrote the record it had read over whatever the name held by then. A
+  `put()` of the same name in between lost its content and a `delete()` was undone, both calls reported success, and
+  `get()` then failed with `Incomplete object download` (#422). Each write of `updateMeta()` now expects the revision
+  it read. A re-tag is applied to the newer record (404 when the object was deleted), a rename onto a name taken in
+  between is refused, and after 10 refused writes the server's error is thrown. On a replicated bucket a write
+  refused with err_code 10164 is tried again after a pause that grows with each attempt, up to 0.9 s in one call. A
+  rename can now fail where it used to report success: when the old name changes while it runs it throws err_code
+  10071 (10164 on a replicated bucket), the old name keeps its newer record, the new name is left deleted, and the
+  call can be repeated. A rename whose tombstone the user may not publish now takes the new name back too: it used to
+  leave both names live on the same chunks. A rename while an upload or a `delete()` of the old name is running can
+  still lose the renamed object (#424).
+
 ## [2.52.4] - 2026-12-27
 
 ### Fixed

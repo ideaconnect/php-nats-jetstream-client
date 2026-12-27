@@ -19,6 +19,8 @@ use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\KeyValue\KeyWatchOptions;
 use IDCT\NATS\JetStream\Models\StoredMessage;
 use IDCT\NATS\Services\ServiceError;
+use IDCT\NATS\Tests\Support\InterposingTransport;
+use IDCT\NATS\Transport\AmpSocketTransport;
 use IDCT\NATS\Transport\WebSocketTransport;
 use PHPUnit\Framework\TestCase;
 
@@ -1138,6 +1140,88 @@ final class ClientParityIntegrationTest extends TestCase
 
         $store->deleteBucket()->await();
         $client->disconnect()->await();
+    }
+
+    /**
+     * #422 - a put() between updateMeta()'s read and its write: the change goes onto the new upload's record, so the
+     * new content is read, with the new metadata.
+     */
+    public function testObjectStoreUpdateMetaKeepsAnUploadThatCameBetweenItsReadAndItsWrite(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ob' . strtolower(bin2hex(random_bytes(4)));
+        $other = $this->client();
+        $otherStore = $other->jetStream()->objectStore($bucket);
+        $otherStore->create()->await();
+        $otherStore->put('report', 'first content')->await();
+
+        $uploaded = false;
+        $client = $this->clientWritingFirst($bucket, 'report', static function () use ($otherStore, &$uploaded): void {
+            $otherStore->put('report', 'second content')->await();
+            $uploaded = true;
+        });
+
+        $client->jetStream()->objectStore($bucket)->updateMeta('report', null, ['tag' => 'x'])->await();
+
+        self::assertTrue($uploaded);
+        $fetched = $otherStore->get('report')->await();
+        self::assertSame('second content', $fetched?->data);
+        self::assertSame(['tag' => 'x'], $fetched->info->metadata);
+
+        $otherStore->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
+     * #422 - a put() of the old name right before the tombstone of a rename: the rename fails, the old name keeps the
+     * new content and the new name is left deleted.
+     */
+    public function testObjectStoreRenameFailsWhenTheOldNameIsUploadedBeforeItsTombstone(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ob' . strtolower(bin2hex(random_bytes(4)));
+        $other = $this->client();
+        $otherStore = $other->jetStream()->objectStore($bucket);
+        $otherStore->create()->await();
+        $otherStore->put('report', 'first content')->await();
+
+        // A rename writes the new name first, so the first write to the old name is its tombstone.
+        $client = $this->clientWritingFirst($bucket, 'report', static function () use ($otherStore): void {
+            $otherStore->put('report', 'second content')->await();
+        });
+
+        try {
+            $client->jetStream()->objectStore($bucket)->updateMeta('report', 'final')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(10071, $e->getErrCode());
+        }
+
+        self::assertSame('second content', $otherStore->get('report')->await()?->data);
+        self::assertTrue($otherStore->info('final')->await()?->deleted);
+        self::assertNull($otherStore->get('final')->await());
+
+        $otherStore->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
+     * A connected client that runs $first before its first write of the meta record of $name goes out (#422).
+     *
+     * @param \Closure():void $first
+     */
+    private function clientWritingFirst(string $bucket, string $name, \Closure $first): NatsClient
+    {
+        $options = new NatsOptions(servers: [$this->integrationServerUrl()]);
+        $write = 'HPUB $O.' . $bucket . '.M.' . strtr(base64_encode($name), '+/', '-_') . ' ';
+        $client = new NatsClient($options, new InterposingTransport(new AmpSocketTransport($options), $write, $first));
+        $client->connect()->await();
+
+        return $client;
     }
 
     /**
