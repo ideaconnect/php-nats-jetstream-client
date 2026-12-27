@@ -7032,7 +7032,8 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
-     * Ten writes in all, then the server's error as it came.
+     * Ten writes in all, then the server's error as it came. No pause after err_code 10071: the newer record can be
+     * read at once. Pauses would add up to 0.9 s.
      */
     public function testUpdateMetaThrowsTheServersErrorAfterTenRefusedWrites(): void
     {
@@ -7043,6 +7044,7 @@ final class ObjectStoreBucketTest extends TestCase
             'write logo.txt' => [self::WRONG_LAST_SEQUENCE],
         ], $log);
 
+        $started = hrtime(true);
         try {
             $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
             self::fail('Expected a JetStreamException');
@@ -7051,7 +7053,31 @@ final class ObjectStoreBucketTest extends TestCase
             self::assertSame('wrong last sequence: 31', $e->getMessage());
         }
 
+        self::assertLessThan(0.45, (hrtime(true) - $started) / 1e9);
         self::assertCount(10, $this->metaWrites($transport));
+    }
+
+    /**
+     * On a replicated bucket the server answers 10164 while another write of the name is not stored yet. The call
+     * pauses longer after each such refusal, so that its attempts last until that write is there: here 250 ms after
+     * the first refusal.
+     */
+    public function testUpdateMetaWaitsForAWriteThatIsNotStoredYet(): void
+    {
+        $firstRefusal = null;
+        $write = function () use (&$firstRefusal): string {
+            $firstRefusal ??= hrtime(true);
+
+            return hrtime(true) - $firstRefusal < 250_000_000 ? self::WRONG_LAST_SEQUENCE_CONSTANT : $this->pubAck(10);
+        };
+        $log = [];
+        [$store] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'write logo.txt' => [$write],
+        ], $log);
+
+        self::assertSame(['tag' => 'x'], $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await()->metadata);
     }
 
     /**
@@ -7289,10 +7315,10 @@ final class ObjectStoreBucketTest extends TestCase
      * A handle whose server answers each request from the queue of its kind and object name, so that a test gives each
      * name its own records and sequences. The kinds are "direct" (Direct Get), "leader" (STREAM.MSG.GET) and "write"
      * (a meta publish). The last answer of a queue stands for every later request of it. A null answer, and a request
-     * without a queue, get none. An answer is a JSON body or a whole HMSG frame. $log gets "<kind> <name>" for each
-     * request.
+     * without a queue, get none. An answer is a JSON body, a whole HMSG frame, or a closure that returns one of
+     * these when the request comes in. $log gets "<kind> <name>" for each request.
      *
-     * @param array<string, list<string|null>> $answers by "<kind> <name>"
+     * @param array<string, list<string|\Closure|null>> $answers by "<kind> <name>"
      * @param list<string> $log
      * @return array{ObjectStoreBucket, FakeTransport}
      */
@@ -7335,6 +7361,9 @@ final class ObjectStoreBucketTest extends TestCase
                 array_shift($answers[$request]);
             }
 
+            if ($answer instanceof \Closure) {
+                $answer = $answer();
+            }
             if ($answer === null) {
                 return [];
             }

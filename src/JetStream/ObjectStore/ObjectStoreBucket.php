@@ -26,6 +26,7 @@ use IDCT\NATS\JetStream\Models\PubAck;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 
 use function Amp\async;
+use function Amp\delay;
 
 /**
  * Implements NATS JetStream Object Store bucket operations using the official on-wire layout
@@ -72,10 +73,18 @@ final class ObjectStoreBucket
 
     /**
      * How many times updateMeta() writes a meta record that the server refuses with a wrong last sequence before it
-     * passes the refusal on. Each refusal means that another write of the name got through, so a call can need as many
-     * attempts as there are writers at once (#422).
+     * passes the refusal on. A refusal with err_code 10071 means that another write of the name got through, so a call
+     * can need as many attempts as there are writers at once (#422). err_code 10164 means that such a write is still on
+     * its way to the replicas: see {@see UPDATE_META_RETRY_DELAY_S}.
      */
     private const UPDATE_META_ATTEMPTS = 10;
+
+    /**
+     * Base pause of updateMeta() after a meta write refused with err_code 10164, in seconds, multiplied by the number of
+     * the attempt. Until the other write is stored, the leader answers with the old record and refuses every write that
+     * expects a revision, so attempts without a pause are used up before it is there (#422).
+     */
+    private const UPDATE_META_RETRY_DELAY_S = 0.02;
 
     /**
      * Default idle-heartbeat (ns) requested by {@see watch()} so the missed-heartbeat watchdog arms
@@ -1329,7 +1338,8 @@ final class ObjectStoreBucket
      * the write of the changed record with err_code 10071, or 10164 on a replicated bucket, the call reads again from
      * the leader (a rename reads both names) and makes the same change to the newer record: a re-tag keeps a put()
      * that came in between, an object deleted in between fails with code 404, and a rename onto a name that was taken
-     * in between is refused. After 10 refused writes the server's error is thrown.
+     * in between is refused. After 10 refused writes the server's error is thrown. After err_code 10164 the call pauses
+     * before it reads again, longer after each refused write, so on a replicated bucket it can wait up to 0.9 s.
      *
      * A rename writes the new name first and then the tombstone of the old name. When the server refuses the
      * tombstone, with err_code 10071 or 10164 because the old name changed while the call ran, the new record is taken
@@ -1388,6 +1398,11 @@ final class ObjectStoreBucket
                     ], true);
                     if (!$wrongLastSequence || $attempt === self::UPDATE_META_ATTEMPTS) {
                         throw $e;
+                    }
+
+                    // After 10071 the newer record can be read at once; after 10164 it is not stored yet.
+                    if ($e->getErrCode() === ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT) {
+                        delay(self::UPDATE_META_RETRY_DELAY_S * $attempt);
                     }
                 }
             }
