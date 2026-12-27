@@ -70,6 +70,13 @@ final class ObjectStoreBucket
     private const MAX_LINK_HOPS = 8;
 
     /**
+     * How many times updateMeta() writes a meta record that the server refuses with a wrong last sequence before it
+     * passes the refusal on. Each refusal means that another write of the name got through, so a call can need as many
+     * attempts as there are writers at once (#422).
+     */
+    private const UPDATE_META_ATTEMPTS = 10;
+
+    /**
      * Default idle-heartbeat (ns) requested by {@see watch()} so the missed-heartbeat watchdog arms
      * (#113 parity with {@see \IDCT\NATS\JetStream\KeyValue\KeyValueBucket::WATCH_IDLE_HEARTBEAT_NS}):
      * a silent or reaped watch consumer then surfaces a "not active" error instead of hanging forever,
@@ -1169,13 +1176,17 @@ final class ObjectStoreBucket
     /**
      * The read behind {@see info()}. When it returns an {@see ObjectInfo}, $record holds the decoded meta record that
      * object was made from, with the fields an ObjectInfo does not carry, for updateMeta() to publish back (#404).
+     * $revision is the sequence of the last message on the name's meta subject, also when that message is no object
+     * record and the method returns null, and null when there is no message (#422).
      *
      * @param array<string,mixed>|null $record
      * @param-out array<string,mixed>|null $record
+     * @param-out int|null $revision
      */
-    private function readInfo(string $name, ?array &$record = null): ?ObjectInfo
+    private function readInfo(string $name, ?array &$record = null, ?int &$revision = null): ?ObjectInfo
     {
         $this->assertValidName($name);
+        $revision = null;
 
         // Read the latest meta record via the Direct Get API (served by any replica, not just the
         // leader), consistent with list(). The Direct Get body is the raw meta JSON; 404 = absent.
@@ -1191,13 +1202,13 @@ final class ObjectStoreBucket
             if ($e->getCode() === 503) {
                 // Direct Get unavailable (allow_direct disabled / legacy stream); fall back to the
                 // leader STREAM.MSG.GET path so reads still work on interop buckets.
-                return $this->fetchInfoBySubject($this->metaSubject($name), $record);
+                return $this->fetchInfoBySubject($this->metaSubject($name), $record, $revision);
             }
 
             throw $e;
         }
 
-        return $this->decodeDirectGetMeta($message, $record);
+        return $this->decodeDirectGetMeta($message, $record, $revision);
     }
 
     /**
@@ -1235,9 +1246,12 @@ final class ObjectStoreBucket
      *
      * @param array<string,mixed>|null $record the decoded meta record, when an ObjectInfo is returned
      * @param-out array<string,mixed>|null $record
+     * @param-out int|null $revision the sequence of the message, also when it is no object record (#422)
      */
-    private function fetchInfoBySubject(string $subject, ?array &$record = null): ?ObjectInfo
+    private function fetchInfoBySubject(string $subject, ?array &$record = null, ?int &$revision = null): ?ObjectInfo
     {
+        $revision = null;
+
         try {
             $response = $this->requestStreamMessage($subject);
         } catch (JetStreamException $e) {
@@ -1254,13 +1268,14 @@ final class ObjectStoreBucket
             return null;
         }
 
+        $revision = isset($message['seq']) ? (int) $message['seq'] : null;
+
         $metadata = $this->decodeMetadataFromApiMessage($message);
         if ($metadata === null) {
             return null;
         }
         $record = $metadata;
 
-        $revision = isset($message['seq']) ? (int) $message['seq'] : null;
         $serverTime = is_string($message['time'] ?? null) ? $message['time'] : null;
 
         return $this->storedObjectInfo($metadata, $revision, $serverTime);
@@ -1308,6 +1323,19 @@ final class ObjectStoreBucket
      * are NOT purged - they now belong to the renamed object). Renaming onto an existing live object is
      * rejected.
      *
+     * The call does not write over a meta record it has not read (#422): each write expects the sequence of the last
+     * message of the name (`Nats-Expected-Last-Subject-Sequence`), 0 for a name without one. When the server refuses
+     * the write of the changed record with err_code 10071, or 10164 on a replicated bucket, the call reads again from
+     * the leader (a rename reads both names) and makes the same change to the newer record: a re-tag keeps a put()
+     * that came in between, an object deleted in between fails with code 404, and a rename onto a name that was taken
+     * in between is refused. After 10 refused writes the server's error is thrown.
+     *
+     * A rename writes the new name first and then the tombstone of the old name. When the server refuses the
+     * tombstone, with err_code 10071 or 10164 because the old name changed while the call ran, the new record is taken
+     * back, the old name keeps its newer record, the server's error is thrown and the call can be repeated. A tombstone
+     * without an answer (a TimeoutException or a ConnectionException) may have been stored, so the new record stays. A
+     * rename while an upload or a delete() of the old name is running can still lose the renamed object (#424).
+     *
      * @param string|null               $newName  New object name, or null to keep the current name.
      * @param array<string,string>|null $metadata Replacement metadata bag, or null to keep the current one.
      * @return Future<ObjectInfo>
@@ -1317,38 +1345,96 @@ final class ObjectStoreBucket
         return async(function () use ($name, $newName, $metadata): ObjectInfo {
             $this->assertValidName($name);
 
-            $existing = $this->readInfo($name, $record);
-            if ($existing === null || $existing->deleted) {
-                throw new JetStreamException('Object not found: ' . $name, 404);
-            }
-
             $isRename = $newName !== null && $newName !== $name;
-            if ($isRename) {
-                $this->assertValidName($newName);
-                $clash = $this->info($newName)->await();
-                if ($clash !== null && !$clash->deleted) {
-                    throw new JetStreamException('Cannot rename to an existing object: ' . $newName);
+            $targetName = $newName ?? $name;
+
+            for ($attempt = 1;; ++$attempt) {
+                // After a refused write only the leader is asked: a Direct Get may answer with the same old record.
+                $fromLeader = $attempt > 1;
+
+                $existing = $this->readForUpdate($name, $fromLeader, $record, $revision);
+                if ($existing === null || $existing->deleted) {
+                    throw new JetStreamException('Object not found: ' . $name, 404);
+                }
+
+                $expectedRevision = $revision;
+                if ($isRename) {
+                    $this->assertValidName($newName);
+                    $clash = $this->readForUpdate($newName, $fromLeader, revision: $targetRevision);
+                    if ($clash !== null && !$clash->deleted) {
+                        throw new JetStreamException('Cannot rename to an existing object: ' . $newName);
+                    }
+
+                    // A free name can hold a message all the same, such as a tombstone or a delete marker.
+                    $expectedRevision = $targetRevision ?? 0;
+                }
+
+                // Changed, not rebuilt: a new record would lose what this method does not set, such as a link (#404).
+                $record['name'] = $targetName;
+                $record['mtime'] = gmdate('Y-m-d\TH:i:s\Z');
+                if ($metadata !== null) {
+                    $record['metadata'] = $metadata;
+                }
+
+                try {
+                    $written = $this->publishMeta($targetName, $record, $expectedRevision);
+
+                    break;
+                } catch (JetStreamException $e) {
+                    $wrongLastSequence = in_array($e->getErrCode(), [
+                        ApiErrCode::STREAM_WRONG_LAST_SEQUENCE,
+                        ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT,
+                    ], true);
+                    if (!$wrongLastSequence || $attempt === self::UPDATE_META_ATTEMPTS) {
+                        throw $e;
+                    }
                 }
             }
 
-            // Changed, not rebuilt: a new record would lose what this method does not set, such as a link (#404).
-            $targetName = $newName ?? $name;
-            $record['name'] = $targetName;
-            $record['mtime'] = gmdate('Y-m-d\TH:i:s\Z');
-            if ($metadata !== null) {
-                $record['metadata'] = $metadata;
-            }
-
-            $this->publishMeta($targetName, $record);
-
             if ($isRename) {
-                // Tombstone the old name so it no longer resolves; the chunks stay (same NUID, now
-                // owned by the renamed object), so this must NOT purge chunks like delete() does.
-                $this->publishMeta($name, $this->tombstoneMeta($name));
+                $this->tombstoneRenamed($name, $revision, $targetName, $written);
             }
 
             return ObjectInfo::fromArray($this->bucket, $record);
         });
+    }
+
+    /**
+     * updateMeta()'s read of a name: {@see readInfo()} at first, and {@see fetchInfoBySubject()}, the leader's answer,
+     * after a refused write (#422).
+     *
+     * @param array<string,mixed>|null $record
+     * @param-out array<string,mixed>|null $record
+     * @param-out int|null $revision
+     */
+    private function readForUpdate(string $name, bool $fromLeader, ?array &$record = null, ?int &$revision = null): ?ObjectInfo
+    {
+        return $fromLeader
+            ? $this->fetchInfoBySubject($this->metaSubject($name), $record, $revision)
+            : $this->readInfo($name, $record, $revision);
+    }
+
+    /**
+     * The second write of a rename: the tombstone of the old name, expecting the revision of the record that was
+     * renamed. The chunks stay (same NUID, now owned by the renamed object), so this must NOT purge them like delete()
+     * does. A JetStreamException says that the tombstone was not stored (#422): the new record is then taken back with
+     * a tombstone that expects the sequence its own write got, so that a later write of the new name stays, and never
+     * with delete(), which purges the chunks. Any other failure leaves the outcome unknown: it goes through as it is,
+     * with the new record in place.
+     */
+    private function tombstoneRenamed(string $name, ?int $revision, string $newName, int $newRevision): void
+    {
+        try {
+            $this->publishMeta($name, $this->tombstoneMeta($name), $revision);
+        } catch (JetStreamException $refused) {
+            try {
+                $this->publishMeta($newName, $this->tombstoneMeta($newName), $newRevision);
+            } catch (\Throwable) {
+                // Best-effort cleanup on an already-failing path; the tombstone's error must surface.
+            }
+
+            throw $refused;
+        }
     }
 
     /**
@@ -1640,8 +1726,11 @@ final class ObjectStoreBucket
      * is retained, then validates the publish acknowledgement.
      *
      * @param array<string,mixed> $info
+     * @param int|null $expectedRevision When given, the server stores the record only when this is the sequence of the
+     *                                   last message on the name's meta subject, 0 for a subject without one (#422).
+     * @return int The stream sequence of the stored record.
      */
-    private function publishMeta(string $name, array $info): void
+    private function publishMeta(string $name, array $info, ?int $expectedRevision = null): int
     {
         // The official Object Store meta schema declares `metadata`, `headers` and `options` as maps or objects
         // with `omitempty`. PHP's json_encode() of a list array - even a non-empty one keyed 0, 1, 2, ... - always
@@ -1660,19 +1749,26 @@ final class ObjectStoreBucket
             }
         }
 
+        $headers = ['Nats-Rollup' => 'sub'];
+        if ($expectedRevision !== null) {
+            $headers['Nats-Expected-Last-Subject-Sequence'] = (string) $expectedRevision;
+        }
+
         // Normalize a no-responders failure to JetStreamException(503) like jsRequest(), so a
         // JetStream-disabled server / unbound subject is catchable as JetStreamException (#161).
         $message = JetStreamRequest::withHeaders(
             $this->client,
             $this->metaSubject($name),
             json_encode($info, JSON_THROW_ON_ERROR),
-            ['Nats-Rollup' => 'sub'],
+            $headers,
         );
 
         /** @var array<string,mixed> $data */
         $data = json_decode($message->payload, true, 512, JSON_THROW_ON_ERROR);
 
         $this->throwIfApiError($data, 'JetStream publish error');
+
+        return (int) ($data['seq'] ?? 0);
     }
 
     /**
@@ -1947,10 +2043,12 @@ final class ObjectStoreBucket
      *
      * @param array<string,mixed>|null $record the decoded meta record, when an ObjectInfo is returned
      * @param-out array<string,mixed>|null $record
+     * @param-out int|null $revision the sequence of the message, also when it is no object record (#422)
      */
-    private function decodeDirectGetMeta(NatsMessage $message, ?array &$record = null): ?ObjectInfo
+    private function decodeDirectGetMeta(NatsMessage $message, ?array &$record = null, ?int &$revision = null): ?ObjectInfo
     {
         $headers = NatsHeaders::fromWireBlock($message->rawHeaders);
+        $revision = isset($headers['Nats-Sequence']) ? (int) $headers['Nats-Sequence'] : null;
 
         if (($headers['Nats-Marker-Reason'] ?? '') !== '') {
             // Server-written subject delete-marker (ADR-43): the object's meta aged out / was purged.
@@ -1964,7 +2062,6 @@ final class ObjectStoreBucket
         }
         $record = $metadata;
 
-        $revision = isset($headers['Nats-Sequence']) ? (int) $headers['Nats-Sequence'] : null;
         $info = $this->storedObjectInfo($metadata, $revision, $headers['Nats-Time-Stamp'] ?? null);
 
         return $info->name === '' ? null : $info;
