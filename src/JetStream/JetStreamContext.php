@@ -1642,7 +1642,7 @@ final class JetStreamContext
      * @param callable(NatsMessage):void $handler
      * @param array<string,mixed> $consumerOverrides Extra consumer-config fields for the INITIAL
      *        instance (e.g. a watch's `deliver_policy` of new/last_per_subject/all, `headers_only`,
-     *        `opt_start_seq`). The ordered invariants (ack none, max_deliver 1, flow control,
+     *        `opt_start_seq`, `opt_start_time`). The ordered invariants (ack none, max_deliver 1, flow control,
      *        heartbeat, mem_storage, R1) always win on conflict, and a recreate that has already
      *        delivered resumes from `by_start_sequence` regardless of the initial policy; a recreate
      *        BEFORE any delivery re-applies the initial policy, so a `new`/`last_per_subject` watch
@@ -1752,6 +1752,8 @@ final class JetStreamContext
                 if ($lastStreamSeq > 0) {
                     $consumerOptions['deliver_policy'] = 'by_start_sequence';
                     $consumerOptions['opt_start_seq'] = $lastStreamSeq + 1;
+                    // A by_start_time caller's time: the server refuses it beside a start sequence.
+                    unset($consumerOptions['opt_start_time']);
                 } else {
                     // Nothing delivered yet: re-apply the INITIAL policy. A by_start_sequence restart
                     // from sequence 1 here would replay the whole stream into a consumer whose caller

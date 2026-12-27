@@ -18,6 +18,15 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` An ordered consumer started with `deliver_policy: by_start_time` stopped for good the first time it had to
+  be recreated after a delivery: after a gap, a server restart or a deleted consumer. The recreate kept `opt_start_time`
+  beside `by_start_sequence`, which the server refuses, and one error in the `errorListener` or the logger was the only
+  sign. The recreate now leaves the start time out. A recreate before the first delivery still sends it (#421).
+
 ## [2.52.3] - 2026-12-27
 
 ### Fixed
