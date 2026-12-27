@@ -1388,6 +1388,10 @@ final class JetStreamContext
      * Without an `inactive_threshold` in the options the consumer gets 5 minutes, or the stream's
      * `consumer_limits.inactive_threshold` when that is lower. A threshold given in the options is sent as it is.
      *
+     * With `ack_policy: none` and no `max_ack_pending` in the options the client sends -1, because the stream's
+     * `consumer_limits.max_ack_pending` would otherwise make the server refuse the consumer. A `max_ack_pending`
+     * given in the options is sent as it is.
+     *
      * @param array<string,mixed> $options Additional consumer config fields.
      * @return Future<ConsumerInfo>
      */
@@ -1404,6 +1408,13 @@ final class JetStreamContext
             $config['deliver_subject'] = $deliverSubject;
             $config = $this->applyFilterSubjects($config, $filterSubject);
             $subject = $this->apiSubject(JetStreamApi::CONSUMER_CREATE_PREFIX) . $stream;
+
+            // A stream's `consumer_limits.max_ack_pending` becomes the value of a consumer that names none, and the
+            // server then refuses a push consumer without acks for having one (err_code 10082). -1 names no limit.
+            // Only without acks: a consumer with acks would run without the stream's limit.
+            if ($config['ack_policy'] === 'none' && !array_key_exists('max_ack_pending', $config)) {
+                $config['max_ack_pending'] = -1;
+            }
 
             if (array_key_exists('inactive_threshold', $config)) {
                 return $this->requestConsumerChange($subject, $stream, $config);
@@ -1577,6 +1588,10 @@ final class JetStreamContext
      *
      * Without an `inactive_threshold` in the options the consumer gets 5 minutes, or the stream's
      * `consumer_limits.inactive_threshold` when that is lower ({@see createEphemeralPushConsumer()}).
+     *
+     * With `ack_policy: none` and no `max_ack_pending` in the options the client sends -1, because the stream's
+     * `consumer_limits.max_ack_pending` would otherwise make the server refuse the consumer. A `max_ack_pending`
+     * given in the options is sent as it is.
      *
      * @param callable(NatsMessage):void $handler
      * @param array<string,mixed> $consumerOptions Additional consumer config fields.

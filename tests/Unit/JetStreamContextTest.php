@@ -3840,6 +3840,120 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
+     * A stream's `consumer_limits.max_ack_pending` becomes the value of a consumer that names none, and the server
+     * refuses a push consumer without acks for having one (err_code 10082). Such a consumer asks for -1, also in the
+     * create without a threshold.
+     */
+    public function testAnEphemeralPushConsumerWithoutAcksAsksForNoAckPendingLimitInBothCreates(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_THRESHOLD_ABOVE_THE_LIMIT, self::PUSH_CONSUMER_CREATED],
+        );
+
+        $js->createEphemeralPushConsumer('ORDERS', 'deliver.ep', null, ['ack_policy' => 'none'])->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(2, $requests);
+        [$subject, $body] = $requests[0];
+        self::assertSame(-1, $body['config']['max_ack_pending'] ?? null);
+        self::assertSame(300_000_000_000, $body['config']['inactive_threshold'] ?? null);
+        unset($body['config']['inactive_threshold']);
+        self::assertSame([$subject, $body], $requests[1]);
+    }
+
+    /** A create with the caller's own threshold asks for no ack-pending limit too, when the consumer has no acks. */
+    public function testAnEphemeralPushConsumerWithoutAcksAndWithTheCallersThresholdAsksForNoAckPendingLimit(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.12.0', [self::PUSH_CONSUMER_CREATED]);
+
+        $js->createEphemeralPushConsumer(
+            'ORDERS',
+            'deliver.ep',
+            null,
+            ['ack_policy' => 'none', 'inactive_threshold' => 30_000_000_000],
+        )->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(1, $requests);
+        self::assertSame(-1, $requests[0][1]['config']['max_ack_pending'] ?? null);
+        self::assertSame(30_000_000_000, $requests[0][1]['config']['inactive_threshold'] ?? null);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function maxAckPendingValuesOfTheCaller(): iterable
+    {
+        yield '0' => [0];
+        yield '5' => [5];
+    }
+
+    #[DataProvider('maxAckPendingValuesOfTheCaller')]
+    public function testTheCallersMaxAckPendingOfAConsumerWithoutAcksIsSentAsItIs(int $maxAckPending): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.12.0', [self::PUSH_CONSUMER_CREATED]);
+
+        $js->createEphemeralPushConsumer(
+            'ORDERS',
+            'deliver.ep',
+            null,
+            ['ack_policy' => 'none', 'max_ack_pending' => $maxAckPending],
+        )->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(1, $requests);
+        self::assertSame($maxAckPending, $requests[0][1]['config']['max_ack_pending'] ?? null);
+    }
+
+    /** @return iterable<string, array{array<string, string>}> */
+    public static function ephemeralPushConsumerOptionsWithAcks(): iterable
+    {
+        yield 'no ack_policy' => [[]];
+        yield 'explicit' => [['ack_policy' => 'explicit']];
+        yield 'all' => [['ack_policy' => 'all']];
+        yield 'flow_control' => [['ack_policy' => 'flow_control']];
+    }
+
+    /**
+     * The server takes -1 from a consumer with acks too, which would then run without the stream's limit: such a
+     * consumer names no `max_ack_pending`.
+     *
+     * @param array<string, string> $options
+     */
+    #[DataProvider('ephemeralPushConsumerOptionsWithAcks')]
+    public function testAnEphemeralPushConsumerWithAcksNamesNoMaxAckPending(array $options): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.12.0', [self::PUSH_CONSUMER_CREATED]);
+
+        $js->createEphemeralPushConsumer('ORDERS', 'deliver.ep', null, $options)->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(1, $requests);
+        $config = $requests[0][1]['config'] ?? null;
+        self::assertIsArray($config);
+        self::assertArrayNotHasKey('max_ack_pending', $config);
+    }
+
+    /** Only ephemeral push consumers get the default: a durable push consumer and a pull consumer name no value. */
+    public function testADurablePushOrPullConsumerWithoutAcksNamesNoMaxAckPending(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_CONSUMER_CREATED, self::PUSH_CONSUMER_CREATED],
+        );
+
+        $js->createPushConsumer('ORDERS', 'PROC', 'deliver.ep', null, ['ack_policy' => 'none'])->await();
+        $js->createEphemeralConsumer('ORDERS', null, ['ack_policy' => 'none'])->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(2, $requests);
+        foreach ($requests as [$subject, $body]) {
+            $config = $body['config'] ?? null;
+            self::assertIsArray($config, $subject);
+            self::assertArrayNotHasKey('max_ack_pending', $config, $subject);
+        }
+    }
+
+    /**
      * Verifies push subscription auto-responds to flow-control and forwards payload deliveries.
      */
     public function testSubscribePushConsumerHandlesFlowControl(): void

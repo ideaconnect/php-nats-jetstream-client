@@ -20,6 +20,16 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` On a stream whose `consumer_limits.max_ack_pending` is set, the server gives that limit to every consumer
+  that names none, and then refused this client's push consumers without acks for having one (400, err_code 10082). So
+  KV `keys()`, `listKeys()`, `history()`, `purgeDeletes()` and `watch()`, Object Store `watch()`,
+  `subscribeOrderedConsumer()`, and `subscribeEphemeralPushConsumer()` and `createEphemeralPushConsumer()` with
+  `ack_policy: none` failed there. Such a consumer now asks for `max_ack_pending: -1` when the caller names no value,
+  and a value the caller gives is sent as it is. Consumers with acks keep the stream's limit. These consumers now show
+  `max_ack_pending: -1` in their stored config on every stream, where the field was absent before (#423).
+
 ### Testing & CI
 
 - `[docs]` Two integration tests could read a consumer's pending count before the server had counted the messages:
