@@ -7157,6 +7157,30 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * The last message under the new name expires between two tries: the second write expects 0, not the sequence
+     * that the first read saw.
+     */
+    public function testUpdateMetaRenameForgetsTheSequenceOfAMessageThatIsGone(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [self::directAt(7, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => ['{"error":{"code":404,"err_code":10037,"description":"no message found"}}'],
+            'write brand.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(20)],
+            'write logo.txt' => [$this->pubAck(21)],
+        ], $log);
+
+        $store->updateMeta('logo.txt', 'brand.txt')->await();
+
+        self::assertSame(
+            ['brand.txt over 7: n1', 'brand.txt over 0: n1', 'logo.txt over 4: deleted'],
+            $this->metaWrites($transport),
+        );
+    }
+
+    /**
      * The new name was taken between the check and the write, while the Direct Get still says 404: the second check
      * reads the leader and refuses the rename, and nothing is written over the other object.
      */
