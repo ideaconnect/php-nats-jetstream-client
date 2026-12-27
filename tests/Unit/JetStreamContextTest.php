@@ -5247,6 +5247,146 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
+     * The server refuses opt_start_time beside by_start_sequence, so the recreate that resumes by sequence leaves the
+     * start time of a by_start_time consumer out and keeps the caller's other fields (#421).
+     */
+    public function testOrderedConsumerStartedByStartTimeRecreatesBySequenceWithoutTheStartTime(): void
+    {
+        $createReply = static fn(string $name): string => json_encode([
+            'stream_name' => 'EVENTS',
+            'name' => $name,
+            'config' => ['deliver_subject' => 'deliver.ord', 'ack_policy' => 'none'],
+        ], JSON_THROW_ON_ERROR);
+        $deleteReply = '{"success":true}';
+
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $this->orderedConsumerServer(
+            $transport,
+            onCreate: [
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD1'))],
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD2'))],
+            ],
+            onDelete: [
+                static fn(string $rt): array => [self::muxMsg($rt, $deleteReply)],
+            ],
+            deliverEpochs: [
+                static fn(int $sid): array => [
+                    // Stream sequence 7 is the first delivery, then a push is missed (consumer seq 3, expected 2).
+                    "MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD1.1.7.1.0.0 4\r\nmsg7\r\n",
+                    "MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD1.1.9.3.0.0 4\r\nbad9\r\n",
+                ],
+            ],
+        );
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message): void {}, consumerOverrides: [
+            'deliver_policy' => 'by_start_time',
+            'opt_start_time' => '2026-01-02T03:04:05Z',
+            'headers_only' => true,
+        ])->await();
+
+        for ($i = 0; $i < 6; $i++) {
+            $client->processIncoming()->await();
+        }
+
+        $configs = self::createdConsumerConfigs($transport);
+        self::assertCount(2, $configs);
+        self::assertSame('by_start_time', $configs[0]['deliver_policy']);
+        self::assertSame('2026-01-02T03:04:05Z', $configs[0]['opt_start_time']);
+        self::assertSame('by_start_sequence', $configs[1]['deliver_policy']);
+        self::assertSame(8, $configs[1]['opt_start_seq']);
+        self::assertArrayNotHasKey('opt_start_time', $configs[1]);
+        self::assertTrue($configs[1]['headers_only']);
+    }
+
+    /**
+     * A recreate before the first delivery still starts at the caller's time, and the recreate after a later delivery
+     * drops it: the start time is left out of one recreate, not taken from the initial options (#421).
+     */
+    public function testOrderedConsumerStartedByStartTimeKeepsTheStartTimeUntilTheFirstDelivery(): void
+    {
+        $createReply = static fn(string $name): string => json_encode([
+            'stream_name' => 'EVENTS',
+            'name' => $name,
+            'config' => ['deliver_subject' => 'deliver.ord', 'ack_policy' => 'none'],
+        ], JSON_THROW_ON_ERROR);
+        $deleteReply = '{"success":true}';
+
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $rotatedSid = 0;
+        $this->orderedConsumerServer(
+            $transport,
+            onCreate: [
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD1'))],
+                // ORD2 delivers on the rotated inbox after its create reply: stream sequence 7, then a missed push.
+                static function (string $rt) use ($createReply, &$rotatedSid): array {
+                    return [
+                        self::muxMsg($rt, $createReply('ORD2')),
+                        "MSG deliver.ord $rotatedSid \$JS.ACK.EVENTS.ORD2.1.7.1.0.0 4\r\nmsg7\r\n",
+                        "MSG deliver.ord $rotatedSid \$JS.ACK.EVENTS.ORD2.1.9.3.0.0 4\r\nbad9\r\n",
+                    ];
+                },
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD3'))],
+            ],
+            onDelete: [
+                static fn(string $rt): array => [self::muxMsg($rt, $deleteReply)],
+                static fn(string $rt): array => [self::muxMsg($rt, $deleteReply)],
+            ],
+            deliverEpochs: [
+                // The very first push is already missed (consumer seq 2, expected 1): nothing is delivered yet.
+                static fn(int $sid): array => ["MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD1.1.6.2.0.0 4\r\nbad6\r\n"],
+                static function (int $sid) use (&$rotatedSid): array {
+                    $rotatedSid = $sid;
+
+                    return [];
+                },
+            ],
+        );
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message): void {}, consumerOverrides: [
+            'deliver_policy' => 'by_start_time',
+            'opt_start_time' => '2026-01-02T03:04:05Z',
+        ])->await();
+
+        for ($i = 0; $i < 8; $i++) {
+            $client->processIncoming()->await();
+        }
+
+        $configs = self::createdConsumerConfigs($transport);
+        self::assertCount(3, $configs);
+        self::assertSame('by_start_time', $configs[1]['deliver_policy']);
+        self::assertSame('2026-01-02T03:04:05Z', $configs[1]['opt_start_time']);
+        self::assertArrayNotHasKey('opt_start_seq', $configs[1]);
+        self::assertSame('by_start_sequence', $configs[2]['deliver_policy']);
+        self::assertSame(8, $configs[2]['opt_start_seq']);
+        self::assertArrayNotHasKey('opt_start_time', $configs[2]);
+    }
+
+    /**
+     * The config of each CONSUMER.CREATE the transport has seen, in write order.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private static function createdConsumerConfigs(FakeTransport $transport): array
+    {
+        $configs = [];
+        foreach (self::jsApiRequests($transport) as [$subject, $body]) {
+            if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.')) {
+                /** @var array<string,mixed> $config */
+                $config = $body['config'];
+                $configs[] = $config;
+            }
+        }
+
+        return $configs;
+    }
+
+    /**
      * Recreates rotate the deliver sid, so the sid subscribeOrderedConsumer() returned goes stale
      * after the first rotation and a plain unsubscribe() then matches nothing - pre-fix the
      * consumer (and its watchdog) could never be stopped again. stopOrderedConsumer() resolves the

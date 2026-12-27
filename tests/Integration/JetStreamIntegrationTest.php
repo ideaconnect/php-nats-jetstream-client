@@ -1663,6 +1663,72 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * After a delivery a recreate resumes from by_start_sequence, which the server refuses beside opt_start_time, so
+     * an ordered consumer started by_start_time must leave the time out there (#421). The whole list is compared: a
+     * recreate that starts from the time again delivers the first three messages a second time.
+     */
+    public function testJetStreamOrderedConsumerStartedByStartTimeSurvivesADeletedConsumer(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $stream = 'IT_' . strtoupper(bin2hex(random_bytes(3)));
+        $subject = 'it.' . strtolower($stream) . '.evt';
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $js->createStream($stream, [$subject])->await();
+
+        foreach (['m1', 'm2', 'm3'] as $payload) {
+            $js->publish($subject, $payload)->await();
+        }
+
+        $received = [];
+        $sid = $js->subscribeOrderedConsumer(
+            $stream,
+            static function (NatsMessage $message) use (&$received): void {
+                $received[] = $message->payload;
+            },
+            $subject,
+            200_000_000,
+            ['deliver_policy' => 'by_start_time', 'opt_start_time' => gmdate('Y-m-d\TH:i:s\Z', time() - 60)],
+        )->await();
+
+        $cancellation = new TimeoutCancellation(15.0);
+        try {
+            while (count($received) < 3) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+        // assertContains (not assertSame) so $received keeps a dynamic count for the second wait loop.
+        self::assertContains('m3', $received);
+
+        // Delete the ordered consumer server-side, standing in for a reap.
+        $names = $js->consumerNames($stream)->await();
+        self::assertCount(1, $names, 'the ordered consumer must be the only consumer on the stream');
+        $js->deleteConsumer($stream, $names[0])->await();
+
+        foreach (['m4', 'm5', 'm6'] as $payload) {
+            $js->publish($subject, $payload)->await();
+        }
+        $cancellation = new TimeoutCancellation(15.0);
+        try {
+            while (count($received) < 6) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame(['m1', 'm2', 'm3', 'm4', 'm5', 'm6'], $received, 'the recreated consumer must resume after the last delivery');
+
+        $js->stopOrderedConsumer($sid)->await();
+        $js->deleteStream($stream)->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies the idle-heartbeat watchdog (#113) surfaces a "not active" error when a KV watch's
      * server-side consumer disappears. The default KV watch previously requested no idle heartbeat, so
      * total silence was indistinguishable from an idle stream and a reaped watch consumer hung forever;
