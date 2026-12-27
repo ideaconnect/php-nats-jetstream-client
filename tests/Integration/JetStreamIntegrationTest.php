@@ -1663,6 +1663,72 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * After a delivery a recreate resumes from by_start_sequence, which the server refuses beside opt_start_time, so
+     * an ordered consumer started by_start_time must leave the time out there (#421). The whole list is compared: a
+     * recreate that starts from the time again delivers the first three messages a second time.
+     */
+    public function testJetStreamOrderedConsumerStartedByStartTimeSurvivesADeletedConsumer(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $stream = 'IT_' . strtoupper(bin2hex(random_bytes(3)));
+        $subject = 'it.' . strtolower($stream) . '.evt';
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $js->createStream($stream, [$subject])->await();
+
+        foreach (['m1', 'm2', 'm3'] as $payload) {
+            $js->publish($subject, $payload)->await();
+        }
+
+        $received = [];
+        $sid = $js->subscribeOrderedConsumer(
+            $stream,
+            static function (NatsMessage $message) use (&$received): void {
+                $received[] = $message->payload;
+            },
+            $subject,
+            200_000_000,
+            ['deliver_policy' => 'by_start_time', 'opt_start_time' => gmdate('Y-m-d\TH:i:s\Z', time() - 60)],
+        )->await();
+
+        $cancellation = new TimeoutCancellation(15.0);
+        try {
+            while (count($received) < 3) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+        // assertContains (not assertSame) so $received keeps a dynamic count for the second wait loop.
+        self::assertContains('m3', $received);
+
+        // Delete the ordered consumer server-side, standing in for a reap.
+        $names = $js->consumerNames($stream)->await();
+        self::assertCount(1, $names, 'the ordered consumer must be the only consumer on the stream');
+        $js->deleteConsumer($stream, $names[0])->await();
+
+        foreach (['m4', 'm5', 'm6'] as $payload) {
+            $js->publish($subject, $payload)->await();
+        }
+        $cancellation = new TimeoutCancellation(15.0);
+        try {
+            while (count($received) < 6) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame(['m1', 'm2', 'm3', 'm4', 'm5', 'm6'], $received, 'the recreated consumer must resume after the last delivery');
+
+        $js->stopOrderedConsumer($sid)->await();
+        $js->deleteStream($stream)->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies the idle-heartbeat watchdog (#113) surfaces a "not active" error when a KV watch's
      * server-side consumer disappears. The default KV watch previously requested no idle heartbeat, so
      * total silence was indistinguishable from an idle stream and a reaped watch consumer hung forever;
@@ -3837,6 +3903,160 @@ final class JetStreamIntegrationTest extends TestCase
 
         $js->stopOrderedConsumer($sid)->await();
         $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /** @return iterable<string, array{array<string, int>}> */
+    public static function consumerLimitsOfOneMessagePendingAck(): iterable
+    {
+        yield 'max_ack_pending 1' => [['max_ack_pending' => 1]];
+        yield 'max_ack_pending 1 and inactive_threshold 60 s' => [
+            ['max_ack_pending' => 1, 'inactive_threshold' => 60_000_000_000],
+        ];
+    }
+
+    /**
+     * A KV bucket whose stream sets `consumer_limits.max_ack_pending` still serves keys(), history() and watch()
+     * (#423). The limit is 1 and each call reads several messages.
+     *
+     * @param array<string, int> $limits
+     */
+    #[DataProvider('consumerLimitsOfOneMessagePendingAck')]
+    public function testJetStreamKeyValueReadsOfABucketThatLimitsPendingAcks(array $limits): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'ack' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $kv = $js->keyValue($bucket);
+        $created = $kv->create(['history' => 5, 'consumer_limits' => $limits])->await();
+        self::assertEquals($limits, $created->raw['config']['consumer_limits'] ?? null);
+
+        $kv->put('a', 'one')->await();
+        $kv->put('a', 'two')->await();
+        $kv->put('b', 'three')->await();
+
+        self::assertSame(['a', 'b'], $kv->keys()->await());
+        self::assertSame(
+            ['one', 'two'],
+            array_map(static fn(KeyValueEntry $entry): ?string => $entry->value, $kv->history('a')->await()),
+        );
+
+        /** @var list<string> $seen */
+        $seen = [];
+        $sid = $kv->watch(static function (KeyValueEntry $entry) use (&$seen): void {
+            $seen[] = $entry->key . '=' . $entry->value;
+        })->await();
+
+        $kv->put('c', 'later')->await();
+        $kv->put('d', 'latest')->await();
+
+        $cancellation = new TimeoutCancellation(5.0);
+        try {
+            while (count($seen) < 2) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame(['c=later', 'd=latest'], $seen);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
+     * An Object Store watch() on a bucket whose stream sets `consumer_limits.max_ack_pending` delivers updates (#423).
+     *
+     * @param array<string, int> $limits
+     */
+    #[DataProvider('consumerLimitsOfOneMessagePendingAck')]
+    public function testJetStreamObjectStoreWatchOfABucketThatLimitsPendingAcks(array $limits): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'obj' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $store = $js->objectStore($bucket);
+        $created = $store->create(['consumer_limits' => $limits])->await();
+        self::assertEquals($limits, $created->raw['config']['consumer_limits'] ?? null);
+
+        $seen = null;
+        $sid = $store->watch(static function (\IDCT\NATS\JetStream\ObjectStore\ObjectInfo $info) use (&$seen): void {
+            $seen = $info;
+        })->await();
+
+        $store->put('logo.txt', 'hello-object')->await();
+
+        $cancellation = new TimeoutCancellation(5.0);
+        try {
+            while ($seen === null) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertNotNull($seen);
+        self::assertSame('logo.txt', $seen->name);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $store->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
+     * On a stream that sets `consumer_limits.max_ack_pending` to 1, an ordered consumer delivers all of three
+     * messages, and an ephemeral push consumer with acks keeps the stream's limit (#423).
+     *
+     * @param array<string, int> $limits
+     */
+    #[DataProvider('consumerLimitsOfOneMessagePendingAck')]
+    public function testJetStreamOrderedConsumerOnAStreamThatLimitsPendingAcks(array $limits): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $stream = 'ACKLIMIT_' . strtoupper($suffix);
+        $subject = 'acklimit.' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $created = $js->createStream($stream, [$subject], ['consumer_limits' => $limits])->await();
+        self::assertEquals($limits, $created->raw['config']['consumer_limits'] ?? null);
+
+        foreach (['one', 'two', 'three'] as $payload) {
+            $js->publish($subject, $payload)->await();
+        }
+
+        /** @var list<string> $seen */
+        $seen = [];
+        $sid = $js->subscribeOrderedConsumer($stream, static function (NatsMessage $message) use (&$seen): void {
+            $seen[] = $message->payload;
+        })->await();
+
+        $cancellation = new TimeoutCancellation(5.0);
+        try {
+            while (count($seen) < 3) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame(['one', 'two', 'three'], $seen);
+
+        $withAcks = $js->createEphemeralPushConsumer($stream, '_INBOX.acklimit.' . $suffix)->await();
+        self::assertSame(1, $withAcks->raw['config']['max_ack_pending'] ?? null);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $js->deleteStream($stream)->await();
         $client->disconnect()->await();
     }
 

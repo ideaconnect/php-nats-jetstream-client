@@ -3840,6 +3840,120 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
+     * A stream's `consumer_limits.max_ack_pending` becomes the value of a consumer that names none, and the server
+     * refuses a push consumer without acks for having one (err_code 10082). Such a consumer asks for -1, also in the
+     * create without a threshold.
+     */
+    public function testAnEphemeralPushConsumerWithoutAcksAsksForNoAckPendingLimitInBothCreates(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_THRESHOLD_ABOVE_THE_LIMIT, self::PUSH_CONSUMER_CREATED],
+        );
+
+        $js->createEphemeralPushConsumer('ORDERS', 'deliver.ep', null, ['ack_policy' => 'none'])->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(2, $requests);
+        [$subject, $body] = $requests[0];
+        self::assertSame(-1, $body['config']['max_ack_pending'] ?? null);
+        self::assertSame(300_000_000_000, $body['config']['inactive_threshold'] ?? null);
+        unset($body['config']['inactive_threshold']);
+        self::assertSame([$subject, $body], $requests[1]);
+    }
+
+    /** A create with the caller's own threshold asks for no ack-pending limit too, when the consumer has no acks. */
+    public function testAnEphemeralPushConsumerWithoutAcksAndWithTheCallersThresholdAsksForNoAckPendingLimit(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.12.0', [self::PUSH_CONSUMER_CREATED]);
+
+        $js->createEphemeralPushConsumer(
+            'ORDERS',
+            'deliver.ep',
+            null,
+            ['ack_policy' => 'none', 'inactive_threshold' => 30_000_000_000],
+        )->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(1, $requests);
+        self::assertSame(-1, $requests[0][1]['config']['max_ack_pending'] ?? null);
+        self::assertSame(30_000_000_000, $requests[0][1]['config']['inactive_threshold'] ?? null);
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function maxAckPendingValuesOfTheCaller(): iterable
+    {
+        yield '0' => [0];
+        yield '5' => [5];
+    }
+
+    #[DataProvider('maxAckPendingValuesOfTheCaller')]
+    public function testTheCallersMaxAckPendingOfAConsumerWithoutAcksIsSentAsItIs(int $maxAckPending): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.12.0', [self::PUSH_CONSUMER_CREATED]);
+
+        $js->createEphemeralPushConsumer(
+            'ORDERS',
+            'deliver.ep',
+            null,
+            ['ack_policy' => 'none', 'max_ack_pending' => $maxAckPending],
+        )->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(1, $requests);
+        self::assertSame($maxAckPending, $requests[0][1]['config']['max_ack_pending'] ?? null);
+    }
+
+    /** @return iterable<string, array{array<string, string>}> */
+    public static function ephemeralPushConsumerOptionsWithAcks(): iterable
+    {
+        yield 'no ack_policy' => [[]];
+        yield 'explicit' => [['ack_policy' => 'explicit']];
+        yield 'all' => [['ack_policy' => 'all']];
+        yield 'flow_control' => [['ack_policy' => 'flow_control']];
+    }
+
+    /**
+     * The server takes -1 from a consumer with acks too, which would then run without the stream's limit: such a
+     * consumer names no `max_ack_pending`.
+     *
+     * @param array<string, string> $options
+     */
+    #[DataProvider('ephemeralPushConsumerOptionsWithAcks')]
+    public function testAnEphemeralPushConsumerWithAcksNamesNoMaxAckPending(array $options): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer('2.12.0', [self::PUSH_CONSUMER_CREATED]);
+
+        $js->createEphemeralPushConsumer('ORDERS', 'deliver.ep', null, $options)->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(1, $requests);
+        $config = $requests[0][1]['config'] ?? null;
+        self::assertIsArray($config);
+        self::assertArrayNotHasKey('max_ack_pending', $config);
+    }
+
+    /** Only ephemeral push consumers get the default: a durable push consumer and a pull consumer name no value. */
+    public function testADurablePushOrPullConsumerWithoutAcksNamesNoMaxAckPending(): void
+    {
+        [$js, $transport] = $this->jetStreamOnServer(
+            '2.12.0',
+            [self::PUSH_CONSUMER_CREATED, self::PUSH_CONSUMER_CREATED],
+        );
+
+        $js->createPushConsumer('ORDERS', 'PROC', 'deliver.ep', null, ['ack_policy' => 'none'])->await();
+        $js->createEphemeralConsumer('ORDERS', null, ['ack_policy' => 'none'])->await();
+
+        $requests = self::jsApiRequests($transport);
+        self::assertCount(2, $requests);
+        foreach ($requests as [$subject, $body]) {
+            $config = $body['config'] ?? null;
+            self::assertIsArray($config, $subject);
+            self::assertArrayNotHasKey('max_ack_pending', $config, $subject);
+        }
+    }
+
+    /**
      * Verifies push subscription auto-responds to flow-control and forwards payload deliveries.
      */
     public function testSubscribePushConsumerHandlesFlowControl(): void
@@ -5130,6 +5244,146 @@ final class JetStreamContextTest extends TestCase
         self::assertSame(2, substr_count($written, '$JS.API.CONSUMER.CREATE.EVENTS'));
         // The recreate resumes from the expected (first missing) sequence, not the out-of-order one.
         self::assertStringContainsString('"opt_start_seq":2', $written);
+    }
+
+    /**
+     * The server refuses opt_start_time beside by_start_sequence, so the recreate that resumes by sequence leaves the
+     * start time of a by_start_time consumer out and keeps the caller's other fields (#421).
+     */
+    public function testOrderedConsumerStartedByStartTimeRecreatesBySequenceWithoutTheStartTime(): void
+    {
+        $createReply = static fn(string $name): string => json_encode([
+            'stream_name' => 'EVENTS',
+            'name' => $name,
+            'config' => ['deliver_subject' => 'deliver.ord', 'ack_policy' => 'none'],
+        ], JSON_THROW_ON_ERROR);
+        $deleteReply = '{"success":true}';
+
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $this->orderedConsumerServer(
+            $transport,
+            onCreate: [
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD1'))],
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD2'))],
+            ],
+            onDelete: [
+                static fn(string $rt): array => [self::muxMsg($rt, $deleteReply)],
+            ],
+            deliverEpochs: [
+                static fn(int $sid): array => [
+                    // Stream sequence 7 is the first delivery, then a push is missed (consumer seq 3, expected 2).
+                    "MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD1.1.7.1.0.0 4\r\nmsg7\r\n",
+                    "MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD1.1.9.3.0.0 4\r\nbad9\r\n",
+                ],
+            ],
+        );
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message): void {}, consumerOverrides: [
+            'deliver_policy' => 'by_start_time',
+            'opt_start_time' => '2026-01-02T03:04:05Z',
+            'headers_only' => true,
+        ])->await();
+
+        for ($i = 0; $i < 6; $i++) {
+            $client->processIncoming()->await();
+        }
+
+        $configs = self::createdConsumerConfigs($transport);
+        self::assertCount(2, $configs);
+        self::assertSame('by_start_time', $configs[0]['deliver_policy']);
+        self::assertSame('2026-01-02T03:04:05Z', $configs[0]['opt_start_time']);
+        self::assertSame('by_start_sequence', $configs[1]['deliver_policy']);
+        self::assertSame(8, $configs[1]['opt_start_seq']);
+        self::assertArrayNotHasKey('opt_start_time', $configs[1]);
+        self::assertTrue($configs[1]['headers_only']);
+    }
+
+    /**
+     * A recreate before the first delivery still starts at the caller's time, and the recreate after a later delivery
+     * drops it: the start time is left out of one recreate, not taken from the initial options (#421).
+     */
+    public function testOrderedConsumerStartedByStartTimeKeepsTheStartTimeUntilTheFirstDelivery(): void
+    {
+        $createReply = static fn(string $name): string => json_encode([
+            'stream_name' => 'EVENTS',
+            'name' => $name,
+            'config' => ['deliver_subject' => 'deliver.ord', 'ack_policy' => 'none'],
+        ], JSON_THROW_ON_ERROR);
+        $deleteReply = '{"success":true}';
+
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $rotatedSid = 0;
+        $this->orderedConsumerServer(
+            $transport,
+            onCreate: [
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD1'))],
+                // ORD2 delivers on the rotated inbox after its create reply: stream sequence 7, then a missed push.
+                static function (string $rt) use ($createReply, &$rotatedSid): array {
+                    return [
+                        self::muxMsg($rt, $createReply('ORD2')),
+                        "MSG deliver.ord $rotatedSid \$JS.ACK.EVENTS.ORD2.1.7.1.0.0 4\r\nmsg7\r\n",
+                        "MSG deliver.ord $rotatedSid \$JS.ACK.EVENTS.ORD2.1.9.3.0.0 4\r\nbad9\r\n",
+                    ];
+                },
+                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD3'))],
+            ],
+            onDelete: [
+                static fn(string $rt): array => [self::muxMsg($rt, $deleteReply)],
+                static fn(string $rt): array => [self::muxMsg($rt, $deleteReply)],
+            ],
+            deliverEpochs: [
+                // The very first push is already missed (consumer seq 2, expected 1): nothing is delivered yet.
+                static fn(int $sid): array => ["MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD1.1.6.2.0.0 4\r\nbad6\r\n"],
+                static function (int $sid) use (&$rotatedSid): array {
+                    $rotatedSid = $sid;
+
+                    return [];
+                },
+            ],
+        );
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message): void {}, consumerOverrides: [
+            'deliver_policy' => 'by_start_time',
+            'opt_start_time' => '2026-01-02T03:04:05Z',
+        ])->await();
+
+        for ($i = 0; $i < 8; $i++) {
+            $client->processIncoming()->await();
+        }
+
+        $configs = self::createdConsumerConfigs($transport);
+        self::assertCount(3, $configs);
+        self::assertSame('by_start_time', $configs[1]['deliver_policy']);
+        self::assertSame('2026-01-02T03:04:05Z', $configs[1]['opt_start_time']);
+        self::assertArrayNotHasKey('opt_start_seq', $configs[1]);
+        self::assertSame('by_start_sequence', $configs[2]['deliver_policy']);
+        self::assertSame(8, $configs[2]['opt_start_seq']);
+        self::assertArrayNotHasKey('opt_start_time', $configs[2]);
+    }
+
+    /**
+     * The config of each CONSUMER.CREATE the transport has seen, in write order.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private static function createdConsumerConfigs(FakeTransport $transport): array
+    {
+        $configs = [];
+        foreach (self::jsApiRequests($transport) as [$subject, $body]) {
+            if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.')) {
+                /** @var array<string,mixed> $config */
+                $config = $body['config'];
+                $configs[] = $config;
+            }
+        }
+
+        return $configs;
     }
 
     /**
