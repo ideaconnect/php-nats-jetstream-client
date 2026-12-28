@@ -1019,8 +1019,13 @@ final class KeyValueBucket
      * (`KV-Operation`/`Nats-Sequence`), so tombstones are filtered by the `KV-Operation` header alone
      * and no value body crosses the wire (nats.go's `Keys()` uses the same headers-only watcher). The
      * previous `array_keys(getAll())` transferred every value just to discard it (#110). The returned
-     * set of names is identical to `array_keys(getAll())`; the order (stream-sequence order of the
-     * latest record per key) is unspecified, as it was before.
+     * set of names is identical to `array_keys(getAll())`; the order is unspecified, as it was before.
+     *
+     * A key written while the call runs is replayed again and is listed once; a key whose delete or
+     * purge marker reaches the replay is left out. A replay that misses a record or gets one twice - the
+     * connection was lost and the server went on, or the replay started again after a restart - fails the
+     * call with a {@see JetStreamException} "Key enumeration interrupted": nothing is returned, and the
+     * call can be repeated (#430).
      *
      * `$filter` narrows the listing to the keys matching one key pattern or any of a non-empty list
      * of them (ADR-8 revision 6, nats.go `ListKeysFiltered()`): `keys(filter: 'user.>')` replays only
@@ -1039,21 +1044,26 @@ final class KeyValueBucket
         $progressTimeoutSeconds ??= self::KEYS_TIMEOUT_S;
 
         return async(function () use ($progressTimeoutSeconds, $filter): array {
-            /** @var list<string> $keys */
+            // The names are array keys, so a key written during the replay, delivered again, is listed once.
+            /** @var array<array-key, true> $keys */
             $keys = [];
             $this->replayLatestRecords(
                 $filter,
                 $progressTimeoutSeconds,
                 static function (string $key, string $operation) use (&$keys): void {
                     // Exclude DEL/PURGE tombstones (and server delete-markers) - the same records getAll()
-                    // omits - using only the headers; the value body is never fetched.
-                    if ($operation !== 'DEL' && $operation !== 'PURGE') {
-                        $keys[] = $key;
+                    // omits - using only the headers; the value body is never fetched. One that follows a live
+                    // record of the key, written during the replay, takes the name out again.
+                    if ($operation === 'DEL' || $operation === 'PURGE') {
+                        unset($keys[$key]);
+                    } else {
+                        $keys[$key] = true;
                     }
                 },
             );
 
-            return $keys;
+            // PHP makes an array key such as "123" an int.
+            return array_map(strval(...), array_keys($keys));
         });
     }
 
@@ -1087,10 +1097,11 @@ final class KeyValueBucket
      * A marker's age is the client's wall clock minus the server's store timestamp, as nats.go measures
      * it, so clock skew between the two shifts it.
      *
-     * The replay ends - unsubscribed, and its consumer deleted - before the first purge. The purges go
-     * one at a time, in replay order. A purge the server refuses throws its {@see JetStreamException}:
-     * the purges before it stay done, the rest are not sent, and the count of what was removed so far
-     * is not returned.
+     * The replay ends - unsubscribed, and its consumer deleted - before the first purge. One that is
+     * interrupted or stalls, as in {@see keys()}, throws before any purge is sent, and the call can be
+     * repeated (#430). The purges go one at a time, in replay order. A purge the server refuses throws
+     * its {@see JetStreamException}: the purges before it stay done, the rest are not sent, and the count
+     * of what was removed so far is not returned.
      *
      * A handle that fronts a mirror (made by {@see create()}, {@see updateBucket()} or
      * {@see createOrUpdateBucket()} with `mirror`, or by {@see bind()} to a mirror) is refused with a
@@ -1180,6 +1191,10 @@ final class KeyValueBucket
      * taken for a stalled one (#368). The deliver subscription is unsubscribed and the consumer deleted
      * on every way out ({@see deleteReplayConsumer()}, #367), before this method returns or throws.
      *
+     * The consumer sequence of the deliveries goes up by one from 1. Another number means that records
+     * are missing or repeated (#430): the replay then ends with a {@see JetStreamException} "Key
+     * enumeration interrupted", and what `$onRecord` was given is not a complete listing.
+     *
      * @param string|list<string> $filter A key pattern, or a non-empty list of them; `>` is every key.
      * @param \Closure(string, string, int, int): void $onRecord Called with the key, its operation as
      *                                                          {@see operationFromHeaders()} reads it, the
@@ -1209,7 +1224,8 @@ final class KeyValueBucket
 
             $replayed = 0;
             $caughtUp = false;
-            $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use ($onRecord, &$replayed, &$caughtUp): void {
+            $interrupted = false;
+            $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use ($onRecord, &$replayed, &$caughtUp, &$interrupted): void {
                 // Null-tolerant metadata parse: a non-conformant / control delivery without a parseable
                 // $JS.ACK reply subject must NOT throw out of the shared dispatch loop and tear down every
                 // subscription on the connection (the #90 class, as in history()). Skip such a frame.
@@ -1219,6 +1235,12 @@ final class KeyValueBucket
                 }
 
                 ++$replayed;
+                // The consumer sequence counts the deliveries from 1: another number means that records are
+                // missing or repeated (#430). Noted, not thrown: this runs in the dispatch loop.
+                if ($meta->consumerSequence !== $replayed) {
+                    $interrupted = true;
+                }
+
                 $key = $this->keyFromSubject($message->subject);
                 if ($key !== null && $key !== '') {
                     $onRecord(
@@ -1247,7 +1269,7 @@ final class KeyValueBucket
             $lastActivityNs = hrtime(true);
             $seen = $replayed;
             try {
-                while (!$caughtUp) {
+                while (!$caughtUp && !$interrupted) {
                     $nowNs = hrtime(true);
                     if ($nowNs - $lastActivityNs >= $progressIntervalNs) {
                         throw new JetStreamException(sprintf(
@@ -1279,13 +1301,20 @@ final class KeyValueBucket
             } finally {
                 $this->client->unsubscribe($sid)->await();
             }
+
+            // Checked after the loop: the read that ends the replay can be the one that shows it.
+            if ($interrupted) {
+                throw new JetStreamException(
+                    'Key enumeration interrupted: records are missing or repeated in the replay; the call can be repeated',
+                );
+            }
         } finally {
             $this->deleteReplayConsumer($consumer->name);
         }
     }
 
     /**
-     * Alias of {@see keys()} (nats.java naming), with the same parameters.
+     * Alias of {@see keys()} (nats.java naming), with the same parameters, result and errors.
      *
      * @param float|null $progressTimeoutSeconds No-progress bound in seconds (null uses the default).
      * @param string|list<string> $filter A key pattern, or a non-empty list of them; `>` is every key.
@@ -1307,6 +1336,10 @@ final class KeyValueBucket
      * slow large history that keeps making progress never fails - only a server that makes NO progress
      * for the whole interval throws a JetStreamException rather than returning a truncated prefix, so a
      * genuinely stalled server surfaces as an error instead of a silent partial result (#121).
+     *
+     * A replay that misses a revision or gets one twice - the connection was lost and the server went on,
+     * or the replay started again after a restart - fails the call with a JetStreamException "Key history
+     * for "KEY" interrupted": nothing is returned, and the call can be repeated (#430).
      *
      * @param float|null $progressTimeoutSeconds No-progress bound in seconds (null uses the default).
      * @return Future<list<KeyValueEntry>>
@@ -1336,7 +1369,8 @@ final class KeyValueBucket
                 /** @var list<KeyValueEntry> $entries */
                 $entries = [];
                 $caughtUp = false;
-                $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use (&$entries, &$caughtUp, $key): void {
+                $interrupted = false;
+                $sid = $this->client->subscribe($deliver, function (NatsMessage $message) use (&$entries, &$caughtUp, &$interrupted, $key): void {
                     // Use the null-tolerant metadata parse: a non-conformant / control delivery without a
                     // parseable $JS.ACK reply subject must NOT throw out of the shared dispatch loop and tear
                     // down every subscription on the connection (the #90 class, here for history() - #96).
@@ -1348,6 +1382,11 @@ final class KeyValueBucket
 
                     $headers = NatsHeaders::fromWireBlock($message->rawHeaders);
                     $entries[] = $this->buildEntry($key, $message->payload, $this->operationFromHeaders($headers), $meta->streamSequence);
+                    // The consumer sequence counts the deliveries from 1: another number means that revisions
+                    // are missing or repeated (#430). Noted, not thrown: this runs in the dispatch loop.
+                    if ($meta->consumerSequence !== count($entries)) {
+                        $interrupted = true;
+                    }
 
                     if ($meta->numPending === 0) {
                         $caughtUp = true;
@@ -1364,7 +1403,7 @@ final class KeyValueBucket
                 $lastActivityNs = hrtime(true);
                 $seen = count($entries);
                 try {
-                    while (!$caughtUp) {
+                    while (!$caughtUp && !$interrupted) {
                         $nowNs = hrtime(true);
                         if ($nowNs - $lastActivityNs >= $progressIntervalNs) {
                             // No revision arrived for the whole progress interval (num_pending never reached
@@ -1400,6 +1439,15 @@ final class KeyValueBucket
                     }
                 } finally {
                     $this->client->unsubscribe($sid)->await();
+                }
+
+                // Checked after the loop: the read that ends the replay can be the one that shows it.
+                if ($interrupted) {
+                    throw new JetStreamException(sprintf(
+                        'Key history for "%s" interrupted: records are missing or repeated in the replay; '
+                            . 'the call can be repeated',
+                        $key,
+                    ));
                 }
 
                 return $entries;

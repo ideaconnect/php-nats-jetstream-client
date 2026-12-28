@@ -2059,6 +2059,128 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * @return iterable<string, array{string, list<string>, string, \Closure(KeyValueBucket): Future<mixed>}> The
+     *     prefix of the read's deliver inbox, the keys of the three records written first, the key of the fourth,
+     *     and the read.
+     */
+    public static function keyValueReplaysThatMissRecords(): iterable
+    {
+        yield 'keys()' => ['_INBOX.KV.KEYS.', ['a', 'b', 'c'], 'd', static fn(KeyValueBucket $kv): Future => $kv->keys()];
+        yield 'history()' => ['_INBOX.KV.HIST.', ['a', 'a', 'a'], 'a', static fn(KeyValueBucket $kv): Future => $kv->history('a')];
+    }
+
+    /**
+     * A replay that misses records fails the read (#430), here with no lost connection and no restart. Before the
+     * read's deliver SUB goes out, a second client subscribes to the consumer's deliver subject, takes the three
+     * records, unsubscribes and writes a fourth. The first delivery the read gets is then number 4, with nothing
+     * pending.
+     *
+     * @param list<string> $keys
+     * @param \Closure(KeyValueBucket): Future<mixed> $read
+     */
+    #[DataProvider('keyValueReplaysThatMissRecords')]
+    public function testJetStreamKeyValueReadFailsWhenItsReplayMissesRecords(string $inbox, array $keys, string $fourth, \Closure $read): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'gapcon' . strtolower(bin2hex(random_bytes(2)));
+        $other = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $other->connect()->await();
+        $js = $other->jetStream();
+        $kv = $js->keyValue($bucket);
+        $kv->create(['history' => 5])->await();
+        foreach ($keys as $key) {
+            $kv->put($key, 'one')->await();
+        }
+        $stream = $kv->streamName();
+
+        $taken = 0;
+        $options = new NatsOptions(servers: [$this->integrationServerUrl()]);
+        $client = new NatsClient($options, new InterposingTransport(
+            new AmpSocketTransport($options),
+            'SUB ' . $inbox,
+            static function () use ($other, $js, $kv, $stream, $fourth, &$taken): void {
+                [$name] = $js->consumerNames($stream)->await();
+                $deliver = (string) ($js->getConsumer($stream, $name)->await()->raw['config']['deliver_subject'] ?? '');
+                $sid = $other->subscribe($deliver, static function () use (&$taken): void {
+                    ++$taken;
+                })->await();
+                $cancellation = new TimeoutCancellation(5.0);
+                while ($taken < 3) {
+                    $other->processIncoming($cancellation)->await();
+                }
+                $other->unsubscribe($sid)->await();
+                $other->flush()->await();
+                $kv->put($fourth, 'two')->await();
+            },
+        ));
+        $client->connect()->await();
+
+        try {
+            $read($client->jetStream()->keyValue($bucket))->await();
+            self::fail('expected the replay to be reported as interrupted');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('interrupted', $e->getMessage());
+        }
+        self::assertSame(3, $taken, 'the second client must have taken the three records');
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(KeyValueBucket): Future<mixed>, list<string>}> The write made while
+     *     keys() runs, and the keys it must list.
+     */
+    public static function writesDuringAKeyListing(): iterable
+    {
+        yield 'a key is written again' => [static fn(KeyValueBucket $kv): Future => $kv->put('a', 'two'), ['a', 'b', 'c']];
+        yield 'a key is deleted' => [static fn(KeyValueBucket $kv): Future => $kv->delete('a'), ['b', 'c']];
+    }
+
+    /**
+     * keys() lists each live key once (#430). A second client writes `a` again, or deletes it, after the replay
+     * consumer of a, b and c exists and before the deliver SUB goes out, so the replay delivers `a` twice: with
+     * history 5 the first revision is still there.
+     *
+     * @param \Closure(KeyValueBucket): Future<mixed> $write
+     * @param list<string> $expected
+     */
+    #[DataProvider('writesDuringAKeyListing')]
+    public function testJetStreamKeyValueKeysListsEachLiveKeyOnceDuringAWrite(\Closure $write, array $expected): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'oncecon' . strtolower(bin2hex(random_bytes(2)));
+        $other = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $other->connect()->await();
+        $kv = $other->jetStream()->keyValue($bucket);
+        $kv->create(['history' => 5])->await();
+        foreach (['a', 'b', 'c'] as $key) {
+            $kv->put($key, 'one')->await();
+        }
+
+        $options = new NatsOptions(servers: [$this->integrationServerUrl()]);
+        $client = new NatsClient($options, new InterposingTransport(
+            new AmpSocketTransport($options),
+            'SUB _INBOX.KV.KEYS.',
+            static function () use ($write, $kv): void {
+                $write($kv)->await();
+            },
+        ));
+        $client->connect()->await();
+
+        $listed = $client->jetStream()->keyValue($bucket)->keys()->await();
+        sort($listed);
+        self::assertSame($expected, $listed);
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
+    }
+
+    /**
      * purgeDeletes() (#368) against a live server. With the default threshold every marker is young, so each
      * deleted key keeps its marker and loses only the revisions under it; with -1 every marker goes, with what
      * is under it, and the stream holds only the live key's record. keys() is the same before and after both

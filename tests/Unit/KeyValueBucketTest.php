@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use Amp\CancelledException;
+use Amp\DeferredCancellation;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\JetStreamException;
@@ -13,11 +15,13 @@ use IDCT\NATS\JetStream\KeyValue\KeyValueEntry;
 use IDCT\NATS\JetStream\KeyValue\KeyWatchOptions;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
+use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ServerWithoutBatchedDirectGet;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 
+use function Amp\async;
 use function Amp\delay;
 
 final class KeyValueBucketTest extends TestCase
@@ -1579,8 +1583,8 @@ final class KeyValueBucketTest extends TestCase
     {
         [$client] = $this->connectForPurgeDeletes(20, [
             $this->replayRecordFrame('k0', 'DEL', 1, 0, 10),
-            $this->replayRecordFrame('k1', 'PURGE', 2, 0, 10),
-            $this->replayRecordFrame('k2', null, 3, 0, 10),
+            $this->replayRecordFrame('k1', 'PURGE', 2, 0, 10, consumerSeq: 2),
+            $this->replayRecordFrame('k2', null, 3, 0, 10, consumerSeq: 3),
         ]);
 
         try {
@@ -1803,12 +1807,203 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
-     * A headers-only replay delivery of the `cfg` bucket's key $key on the deliver subscription (sid 2) of
-     * keys() and purgeDeletes(), whose `$JS.ACK` reply subject carries the stream sequence $seq, the store
-     * timestamp $timestampNanos and $pending, as a server's does (#368). A null $operation is a live key
-     * (no `KV-Operation` header); $markerReason adds the `Nats-Marker-Reason` of a server-written marker.
+     * Replays that miss a record or get one twice, each delivery written as (consumer sequence, num_pending):
+     * the consumer sequence of a complete replay goes up by one with each delivery, from 1. Each comes once with
+     * a read per delivery and once in a single read.
+     *
+     * @return iterable<string, array{string, list<array{int, int}>, bool}>
      */
-    private function replayRecordFrame(string $key, ?string $operation, int $seq, int $timestampNanos, int $pending, ?string $markerReason = null): string
+    public static function interruptedReplays(): iterable
+    {
+        $replays = [
+            'a gap' => [[1, 2], [3, 0]],
+            'the first delivery missing' => [[2, 0]],
+            'the replay starting again' => [[1, 2], [2, 1], [1, 2], [2, 1], [3, 0]],
+            'a repeat and a gap that add up' => [[1, 2], [1, 2], [3, 0]],
+        ];
+
+        foreach (self::replayOperations() as $opName => [$op]) {
+            foreach ($replays as $name => $deliveries) {
+                yield "{$opName}, {$name}, a read each" => [$op, $deliveries, false];
+                yield "{$opName}, {$name}, one read" => [$op, $deliveries, true];
+            }
+        }
+    }
+
+    /**
+     * A delivery of $op's replay on the deliver subscription (sid 2) with consumer sequence $consumerSeq and
+     * $pending: a live key for keys(), a revision of `theme` for history().
+     */
+    private function replayDelivery(string $op, int $consumerSeq, int $pending): string
+    {
+        return $op === 'keys'
+            ? $this->replayRecordFrame('k' . $consumerSeq, null, $consumerSeq, 0, $pending, consumerSeq: $consumerSeq)
+            : "MSG \$KV.cfg.theme 2 \$JS.ACK.KV_cfg.HIST.1.{$consumerSeq}.{$consumerSeq}.0.{$pending} 2\r\nv1\r\n";
+    }
+
+    /**
+     * keys() and history() fail when their replay misses a record or gets one twice, also when the delivery that
+     * shows it comes in the read that ends the replay: they return nothing, unsubscribe, and delete the consumer
+     * once (#430).
+     *
+     * @param list<array{int, int}> $deliveries
+     */
+    #[DataProvider('interruptedReplays')]
+    public function testAnInterruptedReplayFailsTheCallAndDeletesItsConsumer(string $op, array $deliveries, bool $oneRead): void
+    {
+        $frames = array_map(fn(array $delivery): string => $this->replayDelivery($op, ...$delivery), $deliveries);
+        [$client, $transport] = $this->connectForReplay(
+            $op,
+            $this->replayCreateReply($op, 3),
+            $oneRead ? [implode('', $frames)] : $frames,
+        );
+
+        try {
+            $this->callReplay($client, $op);
+            self::fail('expected the replay to be reported as interrupted');
+        } catch (JetStreamException $e) {
+            self::assertStringStartsWith(
+                $op === 'keys' ? 'Key enumeration interrupted: ' : 'Key history for "theme" interrupted: ',
+                $e->getMessage(),
+            );
+            self::assertStringContainsString('records are missing or repeated', $e->getMessage());
+            self::assertStringContainsString('the call can be repeated', $e->getMessage());
+        }
+
+        $writes = implode('', $transport->writes);
+        $deleteFrame = "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.{$this->replayConsumerName($op)} 0\r\n\r\n";
+        self::assertSame(1, substr_count($writes, $deleteFrame));
+        self::assertStringContainsString("UNSUB 2\r\n", $writes);
+        self::assertGreaterThan(strpos($writes, "UNSUB 2\r\n"), strpos($writes, $deleteFrame));
+    }
+
+    /**
+     * The deliver handler only notes the interruption. It can run in a read of the application's own, here a
+     * processIncoming() loop in a fiber of its own, and that read must not get the call's error (#430, #90).
+     */
+    #[DataProvider('replayOperations')]
+    public function testAnInterruptedReplayDoesNotFailTheApplicationsOwnRead(string $op): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->own(new NatsClient(new NatsOptions(connectTimeoutMs: 500, pingIntervalSeconds: 0), $transport));
+        $client->connect()->await();
+        $createReply = $this->replayCreateReply($op, 3);
+        $transport->responder = static fn(string $subject, ?string $replyTo, string $payload): array => str_starts_with($subject, '$JS.API.CONSUMER.CREATE.') && $replyTo !== null
+            ? $transport->replyFrame($replyTo, $createReply)
+            : [];
+        // The first delivery is number 2.
+        $transport->afterWrite = function (string $bytes) use ($transport, $op): void {
+            if (str_starts_with($bytes, 'SUB _INBOX.KV.')) {
+                $transport->pushFrame($this->replayDelivery($op, 2, 1));
+            }
+        };
+
+        $stop = new DeferredCancellation();
+        $failures = [];
+        $reader = async(static function () use ($client, $stop, &$failures): void {
+            while (!$stop->getCancellation()->isRequested()) {
+                try {
+                    $client->processIncoming($stop->getCancellation())->await();
+                } catch (CancelledException) {
+                    return;
+                } catch (\Throwable $e) {
+                    $failures[] = $e;
+
+                    return;
+                }
+            }
+        });
+        delay(0.01); // The application's read is under way before the call starts.
+
+        try {
+            $this->callReplay($client, $op, progressTimeoutSeconds: 1.0);
+            self::fail('expected the replay to be reported as interrupted');
+        } catch (JetStreamException $e) {
+            self::assertStringContainsString('interrupted', $e->getMessage());
+        } finally {
+            $stop->cancel();
+            $reader->await();
+        }
+
+        self::assertSame([], $failures, "the application's read must not get the call's error");
+    }
+
+    /**
+     * purgeDeletes() runs on keys()' replay: one that misses a record, here between two markers, fails the call
+     * before any STREAM.PURGE, and its consumer is deleted once (#430).
+     */
+    public function testPurgeDeletesSendsNoPurgeWhenItsReplayIsInterrupted(): void
+    {
+        [$client, $transport] = $this->connectForPurgeDeletes(
+            3,
+            [
+                $this->replayRecordFrame('a', 'DEL', 4, 0, 2),
+                $this->replayRecordFrame('c', 'DEL', 6, 0, 0, consumerSeq: 3),
+            ],
+            [self::purgeReply(1), self::purgeReply(1)],
+        );
+
+        try {
+            $client->jetStream()->keyValue('cfg')->purgeDeletes()->await();
+            self::fail('expected the replay to be reported as interrupted');
+        } catch (JetStreamException $e) {
+            self::assertStringStartsWith('Key enumeration interrupted: ', $e->getMessage());
+        }
+
+        self::assertSame([], self::streamPurgeRequests($transport));
+        self::assertSame(1, substr_count(implode('', $transport->writes), "PUB \$JS.API.CONSUMER.DELETE.KV_cfg.KEYS 0\r\n\r\n"));
+    }
+
+    /** A key written while the replay runs is delivered again: keys() lists it once (#430). */
+    public function testKeysListsAKeyWrittenDuringTheReplayOnce(): void
+    {
+        [$client] = $this->connectForReplay('keys', $this->replayCreateReply('keys', 2), [
+            $this->replayRecordFrame('a', null, 1, 0, 1),
+            $this->replayRecordFrame('b', null, 2, 0, 1, consumerSeq: 2),
+            $this->replayRecordFrame('a', null, 3, 0, 0, consumerSeq: 3),
+        ]);
+
+        self::assertSame(['a', 'b'], $client->jetStream()->keyValue('cfg')->keys()->await());
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function markerOperations(): iterable
+    {
+        yield 'DEL' => ['DEL'];
+        yield 'PURGE' => ['PURGE'];
+    }
+
+    /** A key deleted or purged while the replay runs was delivered as live first: keys() leaves it out (#430). */
+    #[DataProvider('markerOperations')]
+    public function testKeysLeavesOutAKeyDeletedDuringTheReplay(string $operation): void
+    {
+        [$client] = $this->connectForReplay('keys', $this->replayCreateReply('keys', 2), [
+            $this->replayRecordFrame('a', null, 1, 0, 1),
+            $this->replayRecordFrame('b', null, 2, 0, 1, consumerSeq: 2),
+            $this->replayRecordFrame('a', $operation, 3, 0, 0, consumerSeq: 3),
+        ]);
+
+        self::assertSame(['b'], $client->jetStream()->keyValue('cfg')->keys()->await());
+    }
+
+    /** PHP turns the array key "123" into an int: keys() still returns the name as a string (#430). */
+    public function testKeysReturnsANumericKeyNameAsAString(): void
+    {
+        [$client] = $this->connectForReplay('keys', $this->replayCreateReply('keys', 1), [
+            $this->replayRecordFrame('123', null, 1, 0, 0),
+        ]);
+
+        self::assertSame(['123'], $client->jetStream()->keyValue('cfg')->keys()->await());
+    }
+
+    /**
+     * A headers-only replay delivery of the `cfg` bucket's key $key on the deliver subscription (sid 2) of
+     * keys() and purgeDeletes(), whose `$JS.ACK` reply subject carries the stream sequence $seq, the consumer
+     * sequence $consumerSeq (the number of the delivery, from 1), the store timestamp $timestampNanos and
+     * $pending, as a server's does (#368/#430). A null $operation is a live key (no `KV-Operation` header);
+     * $markerReason adds the `Nats-Marker-Reason` of a server-written marker.
+     */
+    private function replayRecordFrame(string $key, ?string $operation, int $seq, int $timestampNanos, int $pending, ?string $markerReason = null, int $consumerSeq = 1): string
     {
         $hdrs = "NATS/1.0\r\nNats-Sequence: {$seq}\r\n";
         if ($operation !== null) {
@@ -1824,7 +2019,7 @@ final class KeyValueBucketTest extends TestCase
             "HMSG \$KV.cfg.%s 2 \$JS.ACK.KV_cfg.KEYS.1.%d.%d.%d.%d %d %d\r\n%s\r\n",
             $key,
             $seq,
-            $seq,
+            $consumerSeq,
             $timestampNanos,
             $pending,
             $h,
@@ -1961,7 +2156,7 @@ final class KeyValueBucketTest extends TestCase
             2,
             [
                 $this->replayRecordFrame('a', 'DEL', 1, self::timestampAged(0.0), 1),
-                $this->replayRecordFrame('b', 'DEL', 2, self::timestampAged(0.0), 0),
+                $this->replayRecordFrame('b', 'DEL', 2, self::timestampAged(0.0), 0, consumerSeq: 2),
             ],
             [self::purgeReply(4)],
         );
@@ -2002,9 +2197,9 @@ final class KeyValueBucketTest extends TestCase
             4,
             [
                 $this->replayRecordFrame('live', null, 3, 0, 3),
-                $this->replayRecordFrame('p', 'PURGE', 4, 0, 2),
-                $this->replayRecordFrame('m', null, 5, 0, 1, markerReason: 'MaxAge'),
-                $this->replayRecordFrame('put', 'PUT', 6, 0, 0),
+                $this->replayRecordFrame('p', 'PURGE', 4, 0, 2, consumerSeq: 2),
+                $this->replayRecordFrame('m', null, 5, 0, 1, markerReason: 'MaxAge', consumerSeq: 3),
+                $this->replayRecordFrame('put', 'PUT', 6, 0, 0, consumerSeq: 4),
             ],
             [self::purgeReply(1), self::purgeReply(1)],
         );
@@ -2090,8 +2285,8 @@ final class KeyValueBucketTest extends TestCase
             3,
             [
                 $this->replayRecordFrame('a', 'DEL', 4, 0, 2),
-                $this->replayRecordFrame('b', 'DEL', 5, 0, 1),
-                $this->replayRecordFrame('c', 'PURGE', 6, 0, 0),
+                $this->replayRecordFrame('b', 'DEL', 5, 0, 1, consumerSeq: 2),
+                $this->replayRecordFrame('c', 'PURGE', 6, 0, 0, consumerSeq: 3),
             ],
             [self::purgeReply(2), self::purgeReply(3), self::purgeReply(5)],
         );
@@ -2110,7 +2305,7 @@ final class KeyValueBucketTest extends TestCase
             2,
             [
                 $this->replayRecordFrame('a', 'DEL', 4, 0, 1),
-                $this->replayRecordFrame('b', 'DEL', 5, 0, 0),
+                $this->replayRecordFrame('b', 'DEL', 5, 0, 0, consumerSeq: 2),
             ],
             [self::purgeReply(1), self::purgeReply(1)],
         );
@@ -2141,8 +2336,8 @@ final class KeyValueBucketTest extends TestCase
             3,
             [
                 $this->replayRecordFrame('a', 'DEL', 4, 0, 2),
-                $this->replayRecordFrame('b', 'DEL', 5, 0, 1),
-                $this->replayRecordFrame('c', 'DEL', 6, 0, 0),
+                $this->replayRecordFrame('b', 'DEL', 5, 0, 1, consumerSeq: 2),
+                $this->replayRecordFrame('c', 'DEL', 6, 0, 0, consumerSeq: 3),
             ],
             [
                 self::purgeReply(2),
@@ -2242,8 +2437,8 @@ final class KeyValueBucketTest extends TestCase
     {
         [$client, $transport] = $this->connectForPurgeDeletes(20, [
             $this->replayRecordFrame('k0', 'DEL', 1, 0, 10),
-            $this->replayRecordFrame('k1', 'PURGE', 2, 0, 10),
-            $this->replayRecordFrame('k2', null, 3, 0, 10),
+            $this->replayRecordFrame('k1', 'PURGE', 2, 0, 10, consumerSeq: 2),
+            $this->replayRecordFrame('k2', null, 3, 0, 10, consumerSeq: 3),
         ]);
 
         try {
@@ -2299,7 +2494,7 @@ final class KeyValueBucketTest extends TestCase
         $transport->onWrite = function (string $bytes) use ($mux, $transport, $count): array {
             if (str_starts_with($bytes, 'SUB _INBOX.KV.KEYS')) {
                 for ($i = 0; $i < $count; ++$i) {
-                    $frame = $this->replayRecordFrame('k' . $i, 'DEL', $i + 1, 0, $count - 1 - $i);
+                    $frame = $this->replayRecordFrame('k' . $i, 'DEL', $i + 1, 0, $count - 1 - $i, consumerSeq: $i + 1);
                     EventLoop::delay(0.1 * ($i + 1), static function () use ($transport, $frame): void {
                         $transport->pushReadChunk($frame);
                     });
