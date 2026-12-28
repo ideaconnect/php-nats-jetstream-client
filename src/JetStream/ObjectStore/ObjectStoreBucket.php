@@ -73,19 +73,19 @@ final class ObjectStoreBucket
     private const MAX_LINK_HOPS = 8;
 
     /**
-     * How many times updateMeta() writes a meta record that the server refuses with a wrong last sequence before it
-     * passes the refusal on. A refusal with err_code 10071 means that another write of the name got through, so a call
-     * can need as many attempts as there are writers at once (#422). err_code 10164 means that such a write is still on
-     * its way to the replicas: see {@see UPDATE_META_RETRY_DELAY_S}.
+     * How many times one call writes a meta record that the server refuses with a wrong last sequence: an upload,
+     * delete(), a link call and updateMeta(). A refusal with err_code 10071 means that another write of the name got
+     * through, so a call can need as many attempts as there are writers at once (#422). err_code 10164 means that such
+     * a write is still on its way to the replicas: see {@see META_WRITE_RETRY_DELAY_S}.
      */
-    private const UPDATE_META_ATTEMPTS = 10;
+    private const META_WRITE_ATTEMPTS = 10;
 
     /**
-     * Base pause of updateMeta() after a meta write refused with err_code 10164, in seconds, multiplied by the number of
-     * the attempt. Until the other write is stored, the leader answers with the old record and refuses every write that
-     * expects a revision, so attempts without a pause are used up before it is there (#422).
+     * Base pause after a meta write refused with err_code 10164, in seconds, multiplied by the number of the attempt.
+     * Until the other write is stored, the leader answers with the old record and refuses every write that expects a
+     * revision, so attempts without a pause are used up before it is there (#422).
      */
-    private const UPDATE_META_RETRY_DELAY_S = 0.02;
+    private const META_WRITE_RETRY_DELAY_S = 0.02;
 
     /**
      * Default idle-heartbeat (ns) requested by {@see watch()} so the missed-heartbeat watchdog arms
@@ -310,6 +310,8 @@ final class ObjectStoreBucket
      * getToCallback() follow it to the target (#59). It has a NUID of its own, without which nats.go
      * refuses to read or delete it (#406).
      *
+     * The name of a live object is refused, also one that is stored while this call runs (#424).
+     *
      * @return Future<ObjectInfo>
      */
     public function addLink(string $name, string $targetName, ?string $targetBucket = null): Future
@@ -320,7 +322,7 @@ final class ObjectStoreBucket
             // nats.go AddLink guards: overwriting a LIVE object with a link would make its content
             // unreachable in one call while orphaning its chunks (no purge runs on this path), and
             // a link to a deleted target or to another link dangles by construction.
-            $this->assertNameFreeForLink($name);
+            $revision = $this->assertNameFreeForLink($name);
 
             $targetSource = ($targetBucket === null || $targetBucket === $this->bucket)
                 ? $this
@@ -340,7 +342,7 @@ final class ObjectStoreBucket
             }
 
             $info = $this->linkMeta($name, ['bucket' => $targetBucket ?? $this->bucket, 'name' => $targetName]);
-            $this->publishMeta($name, $info);
+            $this->publishLinkMeta($name, $info, $revision);
 
             return ObjectInfo::fromArray($this->bucket, $info);
         });
@@ -355,12 +357,15 @@ final class ObjectStoreBucket
      * lookup failure read as "name free" would let the publish overwrite a live object anyway - the
      * exact loss this guard exists to prevent - so only a 404 for the record (not for the stream)
      * means free.
+     *
+     * @return int the sequence of the last message of the name, 0 when there is none, which the link's write expects
+     *         (#424)
      */
-    private function assertNameFreeForLink(string $name): void
+    private function assertNameFreeForLink(string $name): int
     {
         // fetchInfo(swallowErrors: false) maps a 404 for the record to null and PROPAGATES everything
         // else (a transient 503 must fail the addLink, not read as "name free").
-        $existing = $this->fetchInfo($name, false);
+        $existing = $this->fetchInfo($name, false, $revision);
 
         if ($existing !== null && !$existing->deleted && !$existing->isLink()) {
             throw new JetStreamException(sprintf(
@@ -368,11 +373,15 @@ final class ObjectStoreBucket
                 $name,
             ));
         }
+
+        // Never null here: this lookup does not swallow errors.
+        return (int) $revision;
     }
 
     /**
      * Creates a link object pointing at a whole bucket. Mirrors nats.go / nats.java
-     * `ObjectStore.AddBucketLink` (#48).
+     * `ObjectStore.AddBucketLink` (#48). The name of a live object is refused, also one that is stored while this call
+     * runs (#424).
      *
      * @return Future<ObjectInfo>
      */
@@ -380,10 +389,10 @@ final class ObjectStoreBucket
     {
         return async(function () use ($name, $targetBucket): ObjectInfo {
             $this->assertValidName($name);
-            $this->assertNameFreeForLink($name);
+            $revision = $this->assertNameFreeForLink($name);
 
             $info = $this->linkMeta($name, ['bucket' => $targetBucket]);
-            $this->publishMeta($name, $info);
+            $this->publishLinkMeta($name, $info, $revision);
 
             return ObjectInfo::fromArray($this->bucket, $info);
         });
@@ -474,6 +483,12 @@ final class ObjectStoreBucket
     /**
      * Stores an object payload and publishes metadata, purging any previous revision's chunks.
      *
+     * The last writer of a name wins, also when others write it while the upload runs: the meta is written over the
+     * revision the upload read, and when the server refuses that, over the newer one, and the chunks of the record it
+     * replaced are purged (#424). A record that another client renamed in between keeps its chunks. On a replicated
+     * bucket the pauses between those writes can add up to 0.9 s. Chunks of a replaced record can be left behind when
+     * a lookup of the name failed, or when nine writes were refused: the tenth expects no revision and purges nothing.
+     *
      * @param array<string,string> $metadata
      * @param string|null $description Optional human-readable object description (#58).
      * @return Future<ObjectInfo>
@@ -536,7 +551,7 @@ final class ObjectStoreBucket
                 // The lookup must have read the stream before the new meta is written: a lookup that
                 // reaches the server after the meta reads the new revision, and the previous
                 // revision's chunks are never purged (#325).
-                $previous = $previousFuture->await();
+                $lookup = $previousFuture->await();
 
                 $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->digestOf($data), $metadata);
                 if ($description !== null && $description !== '') {
@@ -548,7 +563,7 @@ final class ObjectStoreBucket
                 throw $uploadError;
             }
 
-            $this->publishMetaOrAbandon($name, $info, $nuid);
+            $previous = $this->publishMetaOrAbandon($name, $info, $nuid, $lookup);
 
             // Best-effort cleanup of the previous revision's chunks (rollup keeps only the latest
             // meta, but chunk subjects are NUID-specific and must be purged explicitly).
@@ -570,6 +585,8 @@ final class ObjectStoreBucket
      * acknowledgements are awaited before the next ones are published. Memory: each chunk in flight
      * costs about 4.5 x chunkSize of PHP memory; with the default 128 KiB chunk that measured about
      * 9 MiB at window 16 and 36 MiB at window 64.
+     *
+     * Others who write the name while the upload runs are handled as in {@see put()}: the last writer wins (#424).
      *
      * @param callable(): ?string $producer Returns the next data block, or null at end of stream.
      * @param array<string,string> $metadata
@@ -647,7 +664,7 @@ final class ObjectStoreBucket
                 $this->assertUploadOrderPreserved($ackSequences, $name);
 
                 // Read before the meta is written, as in put() (#325).
-                $previous = $previousFuture->await();
+                $lookup = $previousFuture->await();
 
                 $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->finalizeDigest($hashContext), $metadata);
             } catch (\Throwable $uploadError) {
@@ -656,7 +673,7 @@ final class ObjectStoreBucket
                 throw $uploadError;
             }
 
-            $this->publishMetaOrAbandon($name, $info, $nuid);
+            $previous = $this->publishMetaOrAbandon($name, $info, $nuid, $lookup);
 
             if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
                 $this->purgeChunks($previous->nuid);
@@ -690,8 +707,9 @@ final class ObjectStoreBucket
      *   upload throws after up to twice the ack timeout. When the purge cannot reach the server either, the chunks
      *   it stored stay, with no meta naming them.
      *
-     * The meta step is put()'s: a meta whose outcome is unknown (a TimeoutException, a ConnectionException) purges
-     * nothing and is rethrown, any other failure purges the new chunks.
+     * The meta step is put()'s: the last writer of the name wins (#424), a meta whose outcome is unknown (a
+     * TimeoutException, a ConnectionException) purges nothing and is rethrown, and any other failure purges the new
+     * chunks.
      *
      * @param array<string,string> $metadata
      * @param string|null $description Optional human-readable object description (#58).
@@ -741,7 +759,7 @@ final class ObjectStoreBucket
                 }
 
                 // Read before the meta is written, as in put() (#325).
-                $previous = $previousFuture->await();
+                $lookup = $previousFuture->await();
 
                 $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->digestOf($data), $metadata);
                 if ($description !== null && $description !== '') {
@@ -753,7 +771,7 @@ final class ObjectStoreBucket
                 throw $this->fastUploadError($uploadError);
             }
 
-            $this->publishMetaOrAbandon($name, $info, $nuid);
+            $previous = $this->publishMetaOrAbandon($name, $info, $nuid, $lookup);
 
             if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
                 $this->purgeChunks($previous->nuid);
@@ -772,7 +790,8 @@ final class ObjectStoreBucket
      *
      * The server abandons a batch that has had no message for its batch timeout (10 s by default): a producer that
      * takes longer than that for one block fails the upload with err_code 10208. A producer that throws ends the batch
-     * and its chunks are purged; its exception is what the upload throws.
+     * and its chunks are purged; its exception is what the upload throws. The last writer of the name wins, as in
+     * {@see put()} (#424).
      *
      * @param callable(): ?string $producer Returns the next data block, or null at end of stream.
      * @param array<string,string> $metadata
@@ -849,7 +868,7 @@ final class ObjectStoreBucket
                     $fast->commit($chunkSubject, $held)->await();
                 }
 
-                $previous = $previousFuture->await();
+                $lookup = $previousFuture->await();
 
                 $info = $this->objectMeta($name, $nuid, $totalSize, $chunks, $this->finalizeDigest($hashContext), $metadata);
             } catch (\Throwable $uploadError) {
@@ -858,7 +877,7 @@ final class ObjectStoreBucket
                 throw $this->fastUploadError($uploadError);
             }
 
-            $this->publishMetaOrAbandon($name, $info, $nuid);
+            $previous = $this->publishMetaOrAbandon($name, $info, $nuid, $lookup);
 
             if ($previous !== null && $previous->nuid !== '' && $previous->nuid !== $nuid) {
                 $this->purgeChunks($previous->nuid);
@@ -1231,18 +1250,22 @@ final class ObjectStoreBucket
 
     /**
      * Best-effort metadata lookup for the put()/delete() chunk-purge cleanup (or null when absent).
-     * With $swallowErrors, ANY NatsException maps to null - a JetStream error, a timeout, a lost
-     * connection, a permission refusal - so that a failed lookup never fails the write it serves
-     * (#325). Kept on the leader STREAM.MSG.GET path (not Direct Get) and
+     * With $swallowErrors, ANY NatsException - a JetStream error, a timeout, a lost connection, a
+     * permission refusal - is a failed lookup and returns null too, so that it never fails the write
+     * it serves (#325). $revision tells that from a name without a record (#424): it is the sequence of
+     * the last message on the name's meta subject, also when that message is no object record, 0 when
+     * there is none, and null when the lookup failed. Kept on the leader STREAM.MSG.GET path (not Direct Get) and
      * synchronous within the calling coroutine so a concurrently-launched lookup issues its request
      * at the same nesting depth as the upload's publishes, keeping the request/SID order deterministic.
+     *
+     * @param-out int|null $revision
      */
-    private function fetchInfo(string $name, bool $swallowErrors): ?ObjectInfo
+    private function fetchInfo(string $name, bool $swallowErrors, ?int &$revision = null): ?ObjectInfo
     {
         $this->assertValidName($name);
 
         try {
-            return $this->fetchInfoBySubject($this->metaSubject($name));
+            $info = $this->fetchInfoBySubject($this->metaSubject($name), revision: $revision);
         } catch (NatsException $e) {
             if ($swallowErrors) {
                 return null;
@@ -1250,6 +1273,10 @@ final class ObjectStoreBucket
 
             throw $e;
         }
+
+        $revision ??= 0;
+
+        return $info;
     }
 
     /**
@@ -1302,6 +1329,11 @@ final class ObjectStoreBucket
     /**
      * Marks an object as deleted by writing a metadata tombstone and purging its chunks.
      *
+     * A write of the name that comes while the call runs is handled as in {@see put()} (#424): the tombstone is written
+     * over the newer record, whose chunks are purged, and a record that another client renamed in between keeps its
+     * chunks. On a replicated bucket the pauses can add up to 0.9 s. Chunks can be left behind when a lookup of the name
+     * failed or nine writes were refused.
+     *
      * @return Future<ObjectInfo>
      */
     public function delete(string $name): Future
@@ -1316,9 +1348,7 @@ final class ObjectStoreBucket
 
             $info = $this->tombstoneMeta($name);
 
-            $previous = $previousFuture->await();
-
-            $this->publishMeta($name, $info);
+            $previous = $this->publishMetaOverPrevious($name, $info, $previousFuture->await());
 
             if ($previous !== null && $previous->nuid !== '') {
                 $this->purgeChunks($previous->nuid);
@@ -1354,8 +1384,9 @@ final class ObjectStoreBucket
      * back, the old name keeps its newer record, the server's error is thrown and the call can be repeated. The new
      * record is taken back in the same way when the user may not publish the tombstone, and the
      * PermissionViolationException is thrown. A tombstone without an answer (a TimeoutException or a
-     * ConnectionException) may have been stored, so the new record stays. A rename while an upload or a delete() of the
-     * old name is running can still lose the renamed object (#424).
+     * ConnectionException) may have been stored, so the new record stays. Between the two writes of a rename both names
+     * share the chunks, so when two other calls change both names in that time, such as a delete() of the new name and
+     * then a re-tag of the old one, the object can still be lost.
      *
      * @param string|null               $newName  New object name, or null to keep the current name.
      * @param array<string,string>|null $metadata Replacement metadata bag, or null to keep the current one.
@@ -1402,17 +1433,8 @@ final class ObjectStoreBucket
 
                     break;
                 } catch (JetStreamException $e) {
-                    $wrongLastSequence = in_array($e->getErrCode(), [
-                        ApiErrCode::STREAM_WRONG_LAST_SEQUENCE,
-                        ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT,
-                    ], true);
-                    if (!$wrongLastSequence || $attempt === self::UPDATE_META_ATTEMPTS) {
+                    if (!$this->waitToWriteAgain($e, $attempt)) {
                         throw $e;
-                    }
-
-                    // After 10071 the newer record can be read at once; after 10164 it is not stored yet.
-                    if ($e->getErrCode() === ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT) {
-                        delay(self::UPDATE_META_RETRY_DELAY_S * $attempt);
                     }
                 }
             }
@@ -1738,14 +1760,21 @@ final class ObjectStoreBucket
     /**
      * Looks up the existing object's metadata for an upload or a delete, which start it before their own writes and
      * await it before they write the new meta record: a lookup that reaches the server after the new meta reads the
-     * new record, and the previous revision's chunks are never purged (#325). Best-effort: every NatsException maps
-     * to null, so that a lost or refused lookup never fails the write.
+     * new record, and the previous revision's chunks are never purged (#325). Best-effort: a NatsException is a failed
+     * lookup, so that a lost or refused lookup never fails the write.
      *
-     * @return Future<ObjectInfo|null>
+     * The answer is the record and the sequence that the write over it expects (#424): a record with its sequence; no
+     * record, with the sequence of the last message of the name, or 0 without one; and two nulls for a failed lookup.
+     *
+     * @return Future<array{ObjectInfo|null, int|null}>
      */
     private function lookupExisting(string $name): Future
     {
-        return async(fn(): ?ObjectInfo => $this->fetchInfo($name, true));
+        return async(function () use ($name): array {
+            $previous = $this->fetchInfo($name, true, $revision);
+
+            return [$previous, $revision];
+        });
     }
 
     /**
@@ -1807,12 +1836,17 @@ final class ObjectStoreBucket
      * failure purges nothing and is rethrown as it is: the outcome is unknown, and chunks that no
      * meta names may be left behind.
      *
+     * The writes are {@see publishMetaOverPrevious()}'s, all of them inside this method's try: a refused write that is
+     * tried again purges nothing.
+     *
      * @param array<string,mixed> $info
+     * @param array{ObjectInfo|null, int|null} $lookup the answer of {@see lookupExisting()}
+     * @return ObjectInfo|null the record the meta replaced, as {@see publishMetaOverPrevious()} returns it
      */
-    private function publishMetaOrAbandon(string $name, array $info, string $nuid): void
+    private function publishMetaOrAbandon(string $name, array $info, string $nuid, array $lookup): ?ObjectInfo
     {
         try {
-            $this->publishMeta($name, $info);
+            return $this->publishMetaOverPrevious($name, $info, $lookup);
         } catch (TimeoutException|ConnectionException $unknownOutcome) {
             throw $unknownOutcome;
         } catch (\Throwable $metaError) {
@@ -1820,6 +1854,88 @@ final class ObjectStoreBucket
 
             throw $metaError;
         }
+    }
+
+    /**
+     * Writes the meta record of an upload or a delete() over what its lookup read (#424): the write expects that
+     * sequence. When the server refuses it because the name was written meanwhile, the call looks the name up again, at
+     * the leader, and writes again, {@see META_WRITE_ATTEMPTS} writes in all. The last one expects no revision, and so
+     * does a write after a failed lookup: the call does not start to fail because others write the same name.
+     *
+     * @param array<string,mixed> $info
+     * @param array{ObjectInfo|null, int|null} $lookup the answer of {@see lookupExisting()}
+     * @return ObjectInfo|null the record that the accepted write replaced, whose chunks the caller purges. Null when it
+     *         replaced none, and after a write without an expected revision, since what that replaced is not known.
+     */
+    private function publishMetaOverPrevious(string $name, array $info, array $lookup): ?ObjectInfo
+    {
+        for ($attempt = 1;; ++$attempt) {
+            // Without a revision there is no record either, so nothing is purged after such a write.
+            [$previous, $revision] = $lookup;
+
+            try {
+                $this->publishMeta($name, $info, $revision);
+
+                return $previous;
+            } catch (JetStreamException $refused) {
+                if (!$this->waitToWriteAgain($refused, $attempt)) {
+                    throw $refused;
+                }
+            }
+
+            // The last write expects no revision, so there is nothing to look up for it.
+            $lookup = $attempt + 1 < self::META_WRITE_ATTEMPTS ? $this->lookupExisting($name)->await() : [null, null];
+        }
+    }
+
+    /**
+     * Writes the meta record of a link over the sequence that {@see assertNameFreeForLink()} read (#424). When the
+     * server refuses the write because the name was written meanwhile, that check runs again: a name taken by an object
+     * is refused, and a name that is still free gets another write. After {@see META_WRITE_ATTEMPTS} refused writes the
+     * server's error is thrown. A link is never written without an expected revision.
+     *
+     * @param array<string,mixed> $info
+     */
+    private function publishLinkMeta(string $name, array $info, int $revision): void
+    {
+        for ($attempt = 1;; ++$attempt) {
+            try {
+                $this->publishMeta($name, $info, $revision);
+
+                return;
+            } catch (JetStreamException $refused) {
+                if (!$this->waitToWriteAgain($refused, $attempt)) {
+                    throw $refused;
+                }
+            }
+
+            $revision = $this->assertNameFreeForLink($name);
+        }
+    }
+
+    /**
+     * The rule for a refused meta write, shared by every call that writes over a revision it read: whether it is
+     * written again, after the pause that the refusal asks for. Only a wrong last sequence is tried again, and only
+     * while the call has writes left. After err_code 10071 the newer record can be read at once; after 10164 it is not
+     * stored yet, so the call pauses, longer after each refused write (#422).
+     *
+     * @param int $attempt the number of the refused write, from 1
+     */
+    private function waitToWriteAgain(JetStreamException $refusal, int $attempt): bool
+    {
+        $wrongLastSequence = in_array($refusal->getErrCode(), [
+            ApiErrCode::STREAM_WRONG_LAST_SEQUENCE,
+            ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT,
+        ], true);
+        if (!$wrongLastSequence || $attempt === self::META_WRITE_ATTEMPTS) {
+            return false;
+        }
+
+        if ($refusal->getErrCode() === ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT) {
+            delay(self::META_WRITE_RETRY_DELAY_S * $attempt);
+        }
+
+        return true;
     }
 
     /**
