@@ -60,9 +60,10 @@ final class KeyValueBucket
     private const DEFAULT_DUPLICATE_WINDOW_NS = 120_000_000_000;
 
     /**
-     * READ-side subject prefix override, set only when this handle fronts an EXTERNAL
-     * (cross-domain) mirror: mirrored records keep the origin's `$KV.<origin>.` subjects, so reads
-     * against the local mirror stream must use that prefix. Null = own `$KV.<bucket>.` prefix.
+     * READ-side subject prefix override, set when this handle fronts a mirror that keeps the origin's
+     * `$KV.<origin>.` subjects, in the same domain or another: reads against the local mirror stream
+     * must use that prefix. Null = own `$KV.<bucket>.` prefix, also for a mirror whose subject
+     * transform puts the records under it.
      * Resolved by create(), updateBucket() or createOrUpdateBucket() (from their own config) or
      * {@see bind()} (from STREAM.INFO).
      */
@@ -275,7 +276,7 @@ final class KeyValueBucket
             if ($mirror !== null) {
                 // The mirror is CONFIRMED server-side: this handle now fronts it - writes go
                 // through to the ORIGIN bucket's subjects (the mirror stream ingests nothing
-                // itself), reads follow nats.go's prefix rules. bind() applies the same
+                // itself), reads go where the mirror keeps its records. bind() applies the same
                 // resolution for attached handles.
                 $this->applyMirrorPrefixes($mirror);
             }
@@ -481,15 +482,16 @@ final class KeyValueBucket
     }
 
     /**
-     * Resolves the read/write subject prefixes for a mirror bucket from its mirror config, exactly
-     * as nats.go's mapStreamToKVS does: mirrored records keep the ORIGIN's `$KV.<origin>.` subjects
-     * and the mirror stream ingests no subjects of its own, so
+     * Resolves the read/write subject prefixes for a mirror bucket from its mirror config. The mirror
+     * stream ingests no subjects of its own, so
      *   - writes (put/create/update/delete/purge) always go through to the origin - via
      *     `<external api>.$KV.<origin>.` cross-domain, or `$KV.<origin>.` same-domain (the origin
-     *     stream, not the mirror, stores them; the mirror replicates them back);
-     *   - reads switch to the origin prefix only for an EXTERNAL (cross-domain) mirror, where the
-     *     local mirror stream serves them under the origin subjects; a same-domain mirror handle
-     *     keeps its own prefix for reads (nats.go makes no read-side adjustment there either).
+     *     stream, not the mirror, stores them; the mirror replicates them back), as nats.go's
+     *     mapStreamToKVS does;
+     *   - reads ask the local mirror stream for the subjects it stores the records under: the
+     *     ORIGIN's `$KV.<origin>.`, in the same domain or another, unless the `dest` of a subject
+     *     transform puts them under this bucket's own `$KV.<bucket>.`. This differs from nats.go,
+     *     which takes the origin's prefix for an external mirror only, whatever its transforms (#435).
      *
      * @param array<string,mixed> $mirror
      */
@@ -513,11 +515,17 @@ final class KeyValueBucket
         }
 
         if ($externalApi !== null) {
-            $this->readPrefix = '$KV.' . $origin . '.';
             $this->writePrefix = rtrim($externalApi, '.') . '.$KV.' . $origin . '.';
             $this->writePrefixIsExternal = true;
         } else {
             $this->writePrefix = '$KV.' . $origin . '.';
+        }
+
+        $this->readPrefix = '$KV.' . $origin . '.';
+        foreach ((array) ($mirror['subject_transforms'] ?? []) as $transform) {
+            if (is_array($transform) && str_starts_with((string) ($transform['dest'] ?? ''), '$KV.' . $this->bucket . '.')) {
+                $this->readPrefix = null;
+            }
         }
     }
 
@@ -526,7 +534,7 @@ final class KeyValueBucket
      * sanity-checks the stream is KV-shaped (nats.go ErrBadBucket parity), and resolves the mirror
      * read/write prefixes when the stream is a mirror. Required for a handle ATTACHED to a mirror
      * bucket created elsewhere - without it, writes would target this bucket's own prefix, which no
-     * stream ingests (503), and cross-domain reads would miss the origin-prefixed records.
+     * stream ingests (503), and reads would miss the records the mirror keeps under the origin's subjects.
      * create(), updateBucket() and createOrUpdateBucket() apply the same resolution from their own config, so
      * their handles need no bind().
      *
@@ -1094,10 +1102,9 @@ final class KeyValueBucket
      *
      * A handle that fronts a mirror (made by {@see create()}, {@see updateBucket()} or
      * {@see createOrUpdateBucket()} with `mirror`, or by {@see bind()} to a mirror) is refused with a
-     * {@see JetStreamException} before anything is sent: through it the call would find nothing (a
-     * same-domain mirror) or clean only the mirror's copies (a cross-domain one), since a purge of the
-     * origin does not reach a mirror. Call it on the origin bucket. A handle attached to a mirror
-     * without {@see bind()} is not known to be one.
+     * {@see JetStreamException} before anything is sent: through it the call would clean only the
+     * mirror's copies, since a purge of the origin does not reach a mirror. Call it on the origin
+     * bucket. A handle attached to a mirror without {@see bind()} is not known to be one.
      *
      * @param int|null $olderThanSeconds Markers younger than this keep themselves (their earlier
      *                                   revisions still go). Null is 1800 (30 minutes); 0 or a negative
@@ -1615,8 +1622,9 @@ final class KeyValueBucket
 
     /**
      * Returns the READ-side KV subject prefix for this bucket: its own `$KV.<bucket>.` normally, or
-     * the origin's prefix when this handle fronts an EXTERNAL (cross-domain) mirror - mirrored
-     * records keep the origin's subjects (see {@see applyMirrorPrefixes()}).
+     * the origin's prefix when this handle fronts a mirror that keeps the origin's subjects, in the
+     * same domain or another. A mirror with a subject transform into its own prefix is read under its
+     * own (see {@see applyMirrorPrefixes()}).
      */
     public function subjectPrefix(): string
     {
