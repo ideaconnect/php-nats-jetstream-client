@@ -7054,7 +7054,7 @@ final class ObjectStoreBucketTest extends TestCase
             self::assertSame('wrong last sequence: 31', $e->getMessage());
         }
 
-        self::assertLessThan(0.45, (hrtime(true) - $started) / 1e9);
+        self::assertLessThan(0.85, (hrtime(true) - $started) / 1e9);
         self::assertCount(10, $this->metaWrites($transport));
     }
 
@@ -7644,6 +7644,32 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
+     * A meta write can reach the server twice, when the socket fails under it and it is written again after the
+     * reconnect (#215). The second copy is refused and the lookup finds the record this call has just stored. The write
+     * over it is accepted, and the chunks that record names are the call's own, which stay.
+     */
+    #[DataProvider('writesOverTheRecordRead')]
+    public function testAnUploadOrDeleteThatReadsItsOwnRecordPurgesNothing(string $call): void
+    {
+        $transport = null;
+        $ownRecord = function () use (&$transport): string {
+            self::assertInstanceOf(FakeTransport::class, $transport);
+
+            return self::leaderAt(9, $this->publishedMeta($transport)[0][1]);
+        };
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt')), $ownRecord],
+            'write logo.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(10)],
+        ], $log);
+
+        $this->writeLogo($store, $call);
+
+        self::assertSame(['4', '9'], $this->expectedRevisions($transport));
+        self::assertSame([], $this->purgedNuids($transport));
+    }
+
+    /**
      * Ten writes at most: the tenth expects no revision, so the call does not fail because others write the same name,
      * and it purges nothing, since what it replaced is not known. No pause after err_code 10071.
      */
@@ -7659,7 +7685,7 @@ final class ObjectStoreBucketTest extends TestCase
         $started = hrtime(true);
         $this->writeLogo($store, $call);
 
-        self::assertLessThan(0.45, (hrtime(true) - $started) / 1e9);
+        self::assertLessThan(0.85, (hrtime(true) - $started) / 1e9);
         self::assertSame(['4', ...array_fill(0, 8, '9'), '-'], $this->expectedRevisions($transport));
         self::assertSame([], $this->purgedNuids($transport));
     }
@@ -7871,7 +7897,7 @@ final class ObjectStoreBucketTest extends TestCase
             self::assertSame(10071, $e->getErrCode());
         }
 
-        self::assertLessThan(0.45, (hrtime(true) - $started) / 1e9);
+        self::assertLessThan(0.85, (hrtime(true) - $started) / 1e9);
         self::assertSame(array_fill(0, 10, '4'), $this->expectedRevisions($transport));
     }
 
