@@ -3413,15 +3413,25 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertSame([...array_fill(0, 10, 4), 8, 8], $pulls);
     }
 
+    /** @return iterable<string, array{int, list<int>}> the first refused pull, the pulls that are sent */
+    public static function refusedDownloadPulls(): iterable
+    {
+        yield 'from the first pull' => [1, array_fill(0, 10, 4)];
+        yield 'from the second pull, after a served one' => [2, [4, ...array_fill(0, 10, 8)]];
+    }
+
     /**
      * The tenth 503 in a row reaches the caller, after 1.35 s of pauses, and the consumer is deleted (#436). More pulls
      * are refused than the download may send.
+     *
+     * @param list<int> $expected
      */
-    public function testADownloadWhosePullIsRefusedTenTimesFailsWithThe503(): void
+    #[DataProvider('refusedDownloadPulls')]
+    public function testADownloadWhosePullIsRefusedTenTimesFailsWithThe503(int $firstRefused, array $expected): void
     {
         $pulls = [];
         $transport = null;
-        $store = $this->storeHoldingChunks(20, 131_072, $pulls, refused: range(1, 20), transport: $transport);
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls, refused: range($firstRefused, $firstRefused + 19), transport: $transport);
         $startedAt = hrtime(true);
 
         try {
@@ -3433,7 +3443,7 @@ final class ObjectStoreBucketTest extends TestCase
 
         // Only a lower bound: a loaded machine makes it longer.
         self::assertGreaterThanOrEqual(1.2, (hrtime(true) - $startedAt) / 1e9);
-        self::assertSame(array_fill(0, 10, 4), $pulls);
+        self::assertSame($expected, $pulls);
         self::assertSame(1, substr_count(implode('', $transport->writes), 'PUB $JS.API.CONSUMER.DELETE.OBJ_assets.EPHDL '));
     }
 
