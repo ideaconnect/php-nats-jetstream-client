@@ -3670,6 +3670,88 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function mirrorsWithAndWithoutATransformToTheOwnPrefix(): iterable
+    {
+        yield 'no transform' => [false];
+        yield 'a transform to its own prefix' => [true];
+    }
+
+    /**
+     * Every read through a mirror's handle finds the record, on the handle that made the mirror and on one after
+     * bind(), and createKey() of a deleted key works (#435). A mirror keeps its records under the origin's subjects,
+     * unless a subject transform puts them under its own prefix, so both mirrors are read. The mirror follows its
+     * origin in the background: the test waits for its stream's last sequence, not for an answer of a handle under
+     * test. Runs in both integration stages (2.12 and 2.14).
+     */
+    #[DataProvider('mirrorsWithAndWithoutATransformToTheOwnPrefix')]
+    public function testJetStreamKeyValueMirrorHandlesReadWhatTheMirrorStores(bool $transformToOwnPrefix): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(2)));
+        $originBucket = 'mro' . $suffix;
+        $mirrorBucket = 'mrm' . $suffix;
+        $mirrorStream = 'KV_' . $mirrorBucket;
+        $mirror = ['bucket' => $originBucket];
+        if ($transformToOwnPrefix) {
+            $mirror['subject_transforms'] = [['src' => '$KV.' . $originBucket . '.>', 'dest' => '$KV.' . $mirrorBucket . '.>']];
+        }
+
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $waitForTheMirror = fn(int $sequence) => $this->waitFor(
+            static fn(): bool => (int) ($js->getStream($mirrorStream)->await()->raw['state']['last_seq'] ?? 0) >= $sequence,
+            'the mirror to hold sequence ' . $sequence,
+        );
+
+        try {
+            $js->keyValue($originBucket)->create()->await();
+            $made = $js->keyValue($mirrorBucket);
+            $made->create(['mirror' => $mirror])->await();
+            $bound = $js->keyValue($mirrorBucket)->bind()->await();
+
+            $revision = $bound->put('theme', 'dark')->await()->seq;
+            $waitForTheMirror($revision);
+
+            foreach (['create()' => $made, 'bind()' => $bound] as $madeBy => $kv) {
+                $message = 'a handle after ' . $madeBy;
+                self::assertSame('dark', $kv->get('theme')->await()?->value, $message);
+                self::assertSame('dark', $kv->getRevision('theme', $revision)->await()?->value, $message);
+                self::assertSame(['theme' => 'dark'], $kv->getAll()->await(), $message);
+                self::assertSame(['theme'], $kv->keys()->await(), $message);
+                $history = array_map(static fn(KeyValueEntry $entry): ?string => $entry->value, $kv->history('theme')->await());
+                self::assertSame(['dark'], $history, $message);
+
+                /** @var list<string> $replayed */
+                $replayed = [];
+                $sid = $kv->watch(static function (KeyValueEntry $entry) use (&$replayed): void {
+                    $replayed[] = $entry->key . '=' . $entry->value;
+                }, '>', new KeyWatchOptions())->await();
+                $cancellation = new TimeoutCancellation(4.0);
+                try {
+                    while (count($replayed) < 1) {
+                        $client->processIncoming($cancellation)->await();
+                    }
+                } catch (CancelledException) {
+                }
+                self::assertSame(['theme=dark'], $replayed, $message);
+                $js->stopOrderedConsumer($sid)->await();
+            }
+
+            $bound->put('gone', 'old')->await();
+            $waitForTheMirror($bound->delete('gone')->await()->seq);
+            $waitForTheMirror($bound->createKey('gone', 'new')->await()->seq);
+            self::assertSame('new', $bound->get('gone')->await()?->value);
+        } finally {
+            self::deleteStreamsIfTheyExist($js, [$mirrorStream, 'KV_' . $originBucket]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
      * Verifies multiple KV watchers observe the same updates concurrently.
      */
     public function testJetStreamKeyValueConcurrentWatchers(): void
