@@ -272,11 +272,11 @@ final class JetStreamContext
      * long-lived context had no eviction (not even deleteBucket()), so a client touching many
      * bucket names (e.g. one per tenant) retained one wrapper per name forever (#133).
      *
-     * MIRROR buckets: prefix resolution (write-through to the origin, cross-domain read prefixes) is
+     * MIRROR buckets: prefix resolution (write-through to the origin, read prefix) is
      * per-handle. The handle that runs `create(['mirror' => ...])` is resolved automatically; ANY
      * other handle to a mirror bucket - including a fresh `keyValue()` call in the same process -
      * must call {@see KeyValueBucket::bind()} first, or its writes target the mirror's own subject
-     * (which no stream ingests) and cross-domain reads miss the origin-prefixed records.
+     * (which no stream ingests) and its reads miss the records the mirror keeps under the origin's subjects.
      */
     public function keyValue(string $bucket): KeyValueBucket
     {

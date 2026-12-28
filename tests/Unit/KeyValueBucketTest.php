@@ -974,6 +974,116 @@ final class KeyValueBucketTest extends TestCase
     }
 
     /**
+     * A mirror's server stores a record under the origin's subject, unless a subject transform of the mirror puts it
+     * under the mirror's own prefix, and the handle reads it there, whether the origin is in the same domain or another
+     * (#435). Writes go to the origin in every row. A row is the mirror without its name, as create() sends it and
+     * STREAM.INFO reports it, the subject a get() asks for and the subject a put() publishes to.
+     *
+     * @return iterable<string, array{array<string,mixed>, string, string}>
+     */
+    public static function mirrorConfigsAndTheirSubjects(): iterable
+    {
+        $hub = ['external' => ['api' => '$JS.HUB.API']];
+        $toOwnPrefix = ['src' => '$KV.src.>', 'dest' => '$KV.dst.>'];
+        $put = '$KV.src.k';
+        $putThroughHub = '$JS.HUB.API.$KV.src.k';
+        $transforms = static fn(array ...$entries): array => ['subject_transforms' => array_values($entries)];
+
+        yield 'no transform' => [[], '$KV.src.k', $put];
+        yield 'an empty external api' => [['external' => ['api' => '']], '$KV.src.k', $put];
+        yield 'an empty transform list' => [$transforms(), '$KV.src.k', $put];
+        yield 'a filter_subject' => [['filter_subject' => '$KV.src.k'], '$KV.src.k', $put];
+        yield 'a transform without dest' => [$transforms(['src' => '$KV.src.>']), '$KV.src.k', $put];
+        yield 'a transform with an empty dest' => [$transforms(['src' => '$KV.src.>', 'dest' => '']), '$KV.src.k', $put];
+        yield 'a transform with dest equal to src' => [
+            $transforms(['src' => '$KV.src.>', 'dest' => '$KV.src.>']), '$KV.src.k', $put,
+        ];
+        yield 'a transform to $KV.dst-2.>' => [
+            $transforms(['src' => '$KV.src.>', 'dest' => '$KV.dst-2.>']), '$KV.src.k', $put,
+        ];
+        yield 'another domain without a transform' => [$hub, '$KV.src.k', $putThroughHub];
+        yield 'a transform to $KV.dst.>' => [$transforms($toOwnPrefix), '$KV.dst.k', $put];
+        yield 'a filter-only transform, then one to $KV.dst.a.>' => [
+            $transforms(['src' => '$KV.src.b.>'], ['src' => '$KV.src.>', 'dest' => '$KV.dst.a.>']), '$KV.dst.k', $put,
+        ];
+        yield 'another domain with a transform to $KV.dst.>' => [
+            $hub + $transforms($toOwnPrefix), '$KV.dst.k', $putThroughHub,
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $mirror
+     */
+    #[DataProvider('mirrorConfigsAndTheirSubjects')]
+    public function testMirrorHandleReadsWhereTheMirrorStoresItsRecords(array $mirror, string $readSubject, string $writeSubject): void
+    {
+        $mirror = ['name' => 'KV_src'] + $mirror;
+        $config = ['name' => 'KV_dst', 'max_msgs_per_subject' => 1, 'mirror' => $mirror];
+
+        foreach (['create()', 'bind()'] as $madeBy) {
+            $transport = $this->kvTransport([
+                self::apiReply(json_encode(['config' => $config], JSON_THROW_ON_ERROR)),
+                $this->kvDirectReply($readSubject, 'v', 1, 1),
+                self::apiReply('{"stream":"KV_src","seq":2}'),
+            ]);
+            $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+            $client->connect()->await();
+
+            $kv = $client->jetStream()->keyValue('dst');
+            if ($madeBy === 'create()') {
+                $kv->create(['mirror' => $mirror])->await();
+            } else {
+                $kv->bind()->await();
+            }
+            $kv->get('k')->await();
+            $kv->put('k', 'v')->await();
+
+            $writes = implode('', $transport->writes);
+            preg_match_all('/"last_by_subj":"([^"]*)"/', $writes, $asked);
+            self::assertSame([$readSubject], $asked[1], 'the read of a handle after ' . $madeBy);
+            preg_match_all('/^H?PUB (\S+) /m', $writes, $published);
+            $keyWrites = array_filter($published[1], static fn(string $subject): bool => !str_starts_with($subject, '$JS.API.'));
+            self::assertSame([$writeSubject], array_values($keyWrites), 'the write of a handle after ' . $madeBy);
+        }
+    }
+
+    /**
+     * createKey() of a deleted key through a mirror handle: the read that finds the delete marker asks the mirror's
+     * stream for the origin's subject, and a mirror keeps the origin's sequences, so the second write expects the
+     * marker's revision (#435). Reading under its own prefix, the handle found nothing, expected 0 again and was refused
+     * with "Key already exists".
+     */
+    public function testCreateKeyThroughAMirrorHandleOverADeleteMarkerExpectsTheMarkersSequence(): void
+    {
+        $transport = $this->kvTransport([
+            self::apiReply('{"config":{"name":"KV_dst"}}'),
+            self::apiReply('{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 7"}}'),
+            $this->kvDirectReply('$KV.src.k', '', 7, 1, 'DEL'),
+            self::apiReply('{"stream":"KV_src","seq":8}'),
+        ]);
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
+        $client->connect()->await();
+
+        $kv = $client->jetStream()->keyValue('dst');
+        $kv->create(['mirror' => 'src'])->await();
+        $ack = $kv->createKey('k', 'again')->await();
+
+        self::assertSame(8, $ack->seq);
+        $sent = [];
+        foreach ($transport->writes as $write) {
+            if (preg_match('/^HPUB (\S+) .*Nats-Expected-Last-Subject-Sequence:(\d+)/s', $write, $match) === 1) {
+                $sent[] = ['write', $match[1], $match[2]];
+            } elseif (preg_match('/^PUB \$JS\.API\.DIRECT\.GET\.(\S+) .*"last_by_subj":"([^"]*)"/s', $write, $match) === 1) {
+                $sent[] = ['read', $match[1], $match[2]];
+            }
+        }
+        self::assertSame(
+            [['write', '$KV.src.k', '0'], ['read', 'KV_dst', '$KV.src.k'], ['write', '$KV.src.k', '7']],
+            $sent,
+        );
+    }
+
+    /**
      * A FAILED mirror create must not poison the handle: mirror prefixes are applied only after
      * createStream() succeeds (nats.go builds the KV handle only from a successful create). Pre-fix
      * the prefixes were applied BEFORE the await and never reset, so after a rejected cross-domain
@@ -2376,8 +2486,8 @@ final class KeyValueBucketTest extends TestCase
 
     /**
      * On a handle that fronts a mirror, purgeDeletes() throws before anything is sent: no CONSUMER.CREATE,
-     * no STREAM.PURGE. Through it the call would find nothing (same domain) or clean only the mirror's
-     * copies (cross domain), and look as if it had worked (#368).
+     * no STREAM.PURGE. Through it the call would clean only the mirror's own copies, since a purge of the
+     * origin does not reach a mirror, and look as if it had worked (#368).
      */
     #[DataProvider('mirrorHandles')]
     public function testPurgeDeletesRefusesAMirrorHandleBeforeSendingAnything(string $reply, string $made): void
@@ -7005,7 +7115,8 @@ final class KeyValueBucketTest extends TestCase
     /**
      * An EMPTY external api string on a mirror is "no external at all": the handle keeps
      * same-domain semantics - writes go through to the origin's own subject (no api prefix glued
-     * on) and reads stay on THIS bucket's prefix.
+     * on), and reads ask the mirror's stream for the origin's subject, as for any mirror without a
+     * transform to its own prefix (#435).
      */
     public function testCreateMirrorEmptyExternalApiTreatedAsSameDomain(): void
     {
@@ -7019,7 +7130,7 @@ final class KeyValueBucketTest extends TestCase
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createReply), $createReply),
             sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($putAck), $putAck),
-            $this->kvDirectReply('$KV.dst.theme', 'blue', 1, 1),
+            $this->kvDirectReply('$KV.src.theme', 'blue', 1, 1),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -7032,7 +7143,7 @@ final class KeyValueBucketTest extends TestCase
 
         $writes = implode('', $transport->writes);
         self::assertStringContainsString('PUB $KV.src.theme ', $writes, 'writes go through to the origin WITHOUT an api prefix');
-        self::assertStringContainsString('"last_by_subj":"$KV.dst.theme"', $writes, 'reads stay on this bucket\'s own prefix (same-domain mirror)');
+        self::assertStringContainsString('"last_by_subj":"$KV.src.theme"', $writes, 'reads use the origin\'s subject, where the mirror stores the record');
     }
 
     /**
