@@ -18,6 +18,20 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Documentation
+
+- `[docs]` The README of 2.52.8 named only the `JetStreamException` for a KeyValue `keys()`, `listKeys()`,
+  `purgeDeletes()` or `history()` that loses its connection (#440). With `waitForReconnect: false`,
+  `reconnectEnabled: false` or `maxReconnectAttempts: 0`, and when the reconnect gives up during the call, it is a
+  `ConnectionException`, which code that catches only the `JetStreamException` misses. The README now says so. The
+  calls are unchanged.
+- `[docs]` The README now says how Object Store `updateMeta()` and `addLink()` fail while the bucket has no leader
+  (#440): right after the leader's server died with a `TimeoutException` at the end of the request timeout, and with a
+  503 once too many servers are down for a new leader. In `updateMeta()` the wait of every such call is new in 2.52.10,
+  whose entry (#434) did not say it: up to 2.52.9 only the first one waited, and the next failed at once with a 503.
+
 ## [2.52.10] - 2026-12-28
 
 ### Fixed
