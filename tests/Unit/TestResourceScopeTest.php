@@ -197,12 +197,12 @@ final class TestResourceScopeTest extends TestCase
 
     /**
      * The shutdown has one deadline, a referenced timer, shared by every resource: two connections whose disconnects
-     * each wait for a held dial nobody releases (5 s connect timeouts) are reported together at the 0.3 s budget, not
+     * each wait for a held dial nobody releases (5 s connect timeouts) are reported together at the 1.0 s budget, not
      * at twice it, and with nothing else on the event loop the deadline still fires.
      */
     public function testTheDeadlineIsSharedAndFiresWithNothingElseOnTheLoop(): void
     {
-        $scope = $this->scope(0.3);
+        $scope = $this->scope(1.0);
         $held = [];
         foreach (['a', 'b'] as $name) {
             $inner = new ReconnectingTransport();
@@ -214,6 +214,9 @@ final class TestResourceScopeTest extends TestCase
         }
         self::waitUntil(static fn(): bool => $held[0][1]->state() === ConnectionState::Connecting && $held[1][1]->state() === ConnectionState::Connecting);
 
+        // close() throws this class, which would otherwise be read from disk inside the timed section: on a busy disk
+        // that takes long enough to miss the upper bound (#432).
+        class_exists(TestResourceCleanupFailure::class);
         $started = hrtime(true);
         $failure = null;
         try {
@@ -227,8 +230,8 @@ final class TestResourceScopeTest extends TestCase
         self::assertStringContainsString('Test resources of this case did not shut down cleanly', $failure->getMessage());
         self::assertStringContainsString('connection a: disconnect() did not complete in time', $failure->getMessage());
         self::assertStringContainsString('connection b: disconnect() did not complete in time', $failure->getMessage());
-        self::assertGreaterThanOrEqual(0.28, $elapsed);
-        self::assertLessThan(0.55, $elapsed, 'one deadline for both');
+        self::assertGreaterThanOrEqual(0.98, $elapsed);
+        self::assertLessThan(1.5, $elapsed, 'one deadline for both');
 
         foreach ($held as [$inner, $connection, $reader]) {
             $inner->releaseDial();
