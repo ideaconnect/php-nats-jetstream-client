@@ -679,6 +679,10 @@ final class KeyValueBucket
      * operation `DEL`/`PURGE` and a null value - inspect `$entry->operation` to tell a live value from
      * a tombstone. (`getAll()`, by contrast, omits deleted keys entirely.)
      *
+     * Any replica may answer (Direct Get), and it can be a moment behind the leader: on a replicated bucket, or one
+     * that has a mirror, a get() right after an acknowledged write can return null or the entry from before it.
+     * {@see getRevision()} with the write's sequence asks the leader (#429).
+     *
      * A bucket whose stream does not exist (never created, or deleted since this handle was made) is
      * not a missing key: the read fails with a {@see JetStreamException} with code 404 and err_code
      * {@see ApiErrCode::STREAM_NOT_FOUND} (#303).
@@ -1406,7 +1410,8 @@ final class KeyValueBucket
     }
 
     /**
-     * Returns latest values for all keys currently present in bucket.
+     * Returns latest values for all keys currently present in bucket. Right after a write a value can be the one from
+     * before it, as with {@see get()}.
      *
      * @return Future<array<string,string>>
      */
