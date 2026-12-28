@@ -12,6 +12,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\PermissionViolationException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\CreatesBucketStreams;
@@ -788,9 +789,27 @@ final class KeyValueBucket
     }
 
     /**
-     * Leader STREAM.MSG.GET fallback for get() when Direct Get is unavailable (allow_direct disabled
-     * or a server without Direct Get support). Returns null when the key does not exist; the 404 of
-     * a stream that does not exist (err_code 10059) is thrown.
+     * createKey()'s read of a key: {@see getViaStreamMessage()}, the leader's answer (#434). When that request is
+     * refused - a permission violation, or a 503 such as that of a subject the account does not import - it is
+     * {@see get()}'s answer, and any other failure is thrown.
+     */
+    private function readAtLeader(string $key): ?KeyValueEntry
+    {
+        try {
+            return $this->getViaStreamMessage($key);
+        } catch (PermissionViolationException|JetStreamException $refused) {
+            if ($refused instanceof JetStreamException && $refused->getCode() !== 503) {
+                throw $refused;
+            }
+
+            return $this->get($key)->await();
+        }
+    }
+
+    /**
+     * Leader STREAM.MSG.GET read of a key's latest record: createKey()'s read, and get()'s fallback when
+     * Direct Get is unavailable (allow_direct disabled or a server without Direct Get support). Returns
+     * null when the key does not exist; the 404 of a stream that does not exist (err_code 10059) is thrown.
      */
     private function getViaStreamMessage(string $key): ?KeyValueEntry
     {
@@ -963,6 +982,10 @@ final class KeyValueBucket
      * ({@see ApiErrCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT}): it is taken as the same conflict, and
      * when it refused the second attempt it is in the `getPrevious()` chain.
      *
+     * The re-read asks the leader (`STREAM.MSG.GET`), so a key that was just deleted or purged can be created again at
+     * once: a replica that answers a Direct Get can be a moment behind (#434). A user who may not publish to that
+     * subject, or whose account does not import it, is answered by {@see get()}.
+     *
      * @param int|string|null $ttl Optional per-key TTL (`Nats-TTL`; requires `allow_msg_ttl`, which
      *                             `limit_marker_ttl` sets).
      * @return Future<PubAck>
@@ -983,7 +1006,7 @@ final class KeyValueBucket
 
             // The subject already has history. That is allowed only if the latest record is a
             // delete/purge tombstone: recreate the key against that tombstone's revision.
-            $entry = $this->get($key)->await();
+            $entry = $this->readAtLeader($key);
             if ($entry !== null && $entry->operation !== 'DEL' && $entry->operation !== 'PURGE') {
                 throw self::keyExistsException($key, null);
             }

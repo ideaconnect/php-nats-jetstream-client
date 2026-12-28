@@ -9,6 +9,7 @@ use Amp\DeferredCancellation;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Exception\JetStreamException;
+use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\KeyValue\KeyValueBucket;
 use IDCT\NATS\JetStream\KeyValue\KeyValueEntry;
@@ -365,8 +366,8 @@ final class KeyValueBucketTest extends TestCase
         ]);
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            // ...then get() (Direct Get) shows a live value, so the key really exists.
-            $this->kvDirectReply('$KV.cfg.theme', 'green', 4, 2),
+            // ...then the leader shows a live value, so the key really exists.
+            self::leaderReply(4, 'green'),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -393,7 +394,7 @@ final class KeyValueBucketTest extends TestCase
         ]);
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            $this->kvDirectReply('$KV.cfg.theme', 'green', 4, 2),
+            self::leaderReply(4, 'green'),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -418,7 +419,7 @@ final class KeyValueBucketTest extends TestCase
         ]);
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            $this->kvDirectReply('$KV.cfg.theme', 'green', 4, 2),
+            self::leaderReply(4, 'green'),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -472,7 +473,7 @@ final class KeyValueBucketTest extends TestCase
         ]);
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            $this->kvDirectReply('$KV.cfg.theme', 'green', 4, 2),
+            self::leaderReply(4, 'green'),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -498,7 +499,7 @@ final class KeyValueBucketTest extends TestCase
     {
         $transport = $this->kvTransport([
             self::apiReply(self::CONFLICT_10164),
-            $this->kvDirectReply('$KV.cfg.theme', 'green', 4, 2),
+            self::leaderReply(4, 'green'),
         ]);
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
@@ -523,7 +524,7 @@ final class KeyValueBucketTest extends TestCase
         $ack = '{"stream":"KV_cfg","seq":6,"duplicate":false}';
         $transport = $this->kvTransport([
             self::apiReply(self::CONFLICT_10164),
-            $this->kvDirectReply('$KV.cfg.theme', '', 5, 2, 'DEL'),
+            self::leaderReply(5, '', 'DEL'),
             self::apiReply($ack),
         ]);
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -532,7 +533,7 @@ final class KeyValueBucketTest extends TestCase
         $result = $client->jetStream()->keyValue('cfg')->createKey('theme', 'newval')->await();
 
         self::assertSame(6, $result->seq);
-        // writes[3] is the first attempt, [4] the Direct Get, [5] the second attempt.
+        // writes[3] is the first attempt, [4] the leader read, [5] the second attempt.
         self::assertStringStartsWith('HPUB $KV.cfg.theme _INBOX.', $transport->writes[5]);
         self::assertStringContainsString('Nats-Expected-Last-Subject-Sequence:5', $transport->writes[5]);
     }
@@ -546,7 +547,7 @@ final class KeyValueBucketTest extends TestCase
     {
         $transport = $this->kvTransport([
             self::apiReply('{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}}'),
-            $this->kvDirectReply('$KV.cfg.theme', '', 5, 2, 'DEL'),
+            self::leaderReply(5, '', 'DEL'),
             self::apiReply(self::CONFLICT_10164),
         ]);
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -573,7 +574,7 @@ final class KeyValueBucketTest extends TestCase
     {
         $transport = $this->kvTransport([
             self::apiReply(self::CONFLICT_10164),
-            $this->kvDirectStatus(2, 404, 'Message Not Found'),
+            self::apiReply(self::NO_MESSAGE),
             self::apiReply('{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 6"}}'),
         ]);
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -602,7 +603,7 @@ final class KeyValueBucketTest extends TestCase
     {
         $transport = $this->kvTransport([
             self::apiReply('{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}}'),
-            $this->kvDirectReply('$KV.cfg.theme', '', 5, 2, 'DEL'),
+            self::leaderReply(5, '', 'DEL'),
             self::apiReply(self::OTHER_ERROR_10052),
         ]);
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -5897,13 +5898,13 @@ final class KeyValueBucketTest extends TestCase
     /**
      * Verifies createKey() succeeds when the key was previously deleted (tombstone entry)
      * by publishing against the tombstone's revision; tests the null-entry revision=0 branch
-     * when get() returns null after a wrong-last-sequence error.
+     * when the leader has no message after a wrong-last-sequence error.
      */
     public function testCreateKeySucceedsAfterKeyDeletedEntryIsNull(): void
     {
         // First attempt (expected seq 0) -> wrong-last-sequence.
         $errAck = '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 3"}}';
-        // get() via Direct Get returns 404 (key fully gone / race condition).
+        // The leader has no message of the key (fully gone / race condition).
         // Then the second put (seq 0 from null entry) succeeds.
         $putAck = '{"stream":"KV_cfg","seq":4,"duplicate":false}';
 
@@ -5913,7 +5914,7 @@ final class KeyValueBucketTest extends TestCase
         ]);
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),   // first put -> wrong-last-seq
-            $this->kvDirectStatus(2, 404, 'Message Not Found'),                   // get() -> null
+            self::apiReply(self::NO_MESSAGE),                   // the leader -> no message
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($putAck), $putAck),   // second put -> success
         ]);
 
@@ -5937,7 +5938,7 @@ final class KeyValueBucketTest extends TestCase
     {
         // First attempt (expected seq 0) -> wrong-last-sequence.
         $errAck = '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}}';
-        // get() returns a DEL tombstone at revision 5.
+        // The leader has a DEL tombstone at revision 5.
         $putAck2 = '{"stream":"KV_cfg","seq":6,"duplicate":false}';
 
         $transport = new FakeTransport([
@@ -5946,7 +5947,7 @@ final class KeyValueBucketTest extends TestCase
         ]);
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),          // first put -> wrong-last-seq
-            $this->kvDirectReply('$KV.cfg.theme', '', 5, 2, 'DEL'),                      // get() -> DEL tombstone at seq 5
+            self::leaderReply(5, '', 'DEL'),                      // the leader -> DEL tombstone at seq 5
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($putAck2), $putAck2),         // second put -> success
         ]);
 
@@ -5957,7 +5958,7 @@ final class KeyValueBucketTest extends TestCase
 
         self::assertSame(6, $ack->seq);
         // The second put must use expected-seq 5 (the tombstone's revision). Over the shared mux inbox the
-        // three request publishes are consecutive (writes[2] is the mux SUB): put1 HPUB [3], Direct-Get [4],
+        // three request publishes are consecutive (writes[2] is the mux SUB): put1 HPUB [3], STREAM.MSG.GET [4],
         // put2 HPUB [5].
         self::assertStringContainsString('Nats-Expected-Last-Subject-Sequence:5', $transport->writes[5]);
     }
@@ -7332,5 +7333,186 @@ final class KeyValueBucketTest extends TestCase
         // Reads still hit the LOCAL mirror stream under the ORIGIN's subject.
         self::assertStringContainsString('"last_by_subj":"$KV.src.cache"', $writes);
         self::assertStringNotContainsString('"last_by_subj":"$KV.dst.cache"', $writes);
+    }
+
+    // ─── createKey() reads from the leader, and by Direct Get when that is refused (#434) ─────
+
+    private const NO_MESSAGE = '{"error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+    private const WRONG_LAST_SEQUENCE_5 = '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 5"}}';
+
+    private const CREATED_AT_6 = '{"stream":"KV_cfg","seq":6,"duplicate":false}';
+
+    /**
+     * A handle of the bucket `cfg` whose requests are answered by their kind: "direct" (Direct Get), "leader"
+     * (STREAM.MSG.GET) and "write", each from a queue of its own. The last answer of a queue stands for every later
+     * request of that kind, and a null answer or a kind without a queue gets none. An answer is a frame for the reply
+     * inbox, or an -ERR. $log gets the kind of each request, a write with the sequence it expects.
+     *
+     * @param array<string,list<string|null>> $answers
+     * @param list<string> $log
+     */
+    private function bucketAnsweringByKind(array $answers, array &$log): KeyValueBucket
+    {
+        $transport = new FakeTransport([
+            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
+            "PONG\r\n",
+        ]);
+        $base = null;
+
+        $transport->onWrite = static function (string $bytes) use (&$answers, &$log, &$base): array {
+            $head = explode(' ', (string) strtok($bytes, "\r\n"));
+            if ($head[0] === 'SUB' && str_ends_with($head[1] ?? '', '.*')) {
+                $base = substr($head[1], 0, -1);
+
+                return [];
+            }
+
+            $replyTo = $head[2] ?? '';
+            if ($base === null || !str_starts_with($replyTo, $base)) {
+                return [];
+            }
+
+            $kind = match ($head[1] ?? '') {
+                '$JS.API.DIRECT.GET.KV_cfg' => 'direct',
+                '$JS.API.STREAM.MSG.GET.KV_cfg' => 'leader',
+                '$KV.cfg.theme' => 'write',
+                default => self::fail('unexpected request: ' . ($head[1] ?? '')),
+            };
+            $log[] = $kind === 'write' && preg_match('/Nats-Expected-Last-Subject-Sequence:(\d+)/', $bytes, $expected) === 1
+                ? 'write over ' . $expected[1]
+                : $kind;
+
+            $queue = $answers[$kind] ?? [null];
+            $answer = $queue[0];
+            if (count($queue) > 1) {
+                array_shift($answers[$kind]);
+            }
+
+            if ($answer === null) {
+                return [];
+            }
+
+            return [str_starts_with($answer, '-ERR') ? $answer : self::rewriteReplyFrame($answer, $replyTo, 1)];
+        };
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 300), $transport));
+        $client->connect()->await();
+
+        return $client->jetStream()->keyValue('cfg');
+    }
+
+    /** The STREAM.MSG.GET reply for the key's record at $sequence: a value, or a marker of $operation. */
+    private static function leaderReply(int $sequence, string $value, ?string $operation = null): string
+    {
+        $message = ['subject' => '$KV.cfg.theme', 'seq' => $sequence, 'data' => base64_encode($value)];
+        if ($operation !== null) {
+            $message['hdrs'] = base64_encode("NATS/1.0\r\nKV-Operation: {$operation}\r\n\r\n");
+        }
+
+        return self::apiReply(json_encode(['message' => $message], JSON_THROW_ON_ERROR));
+    }
+
+    public function testCreateKeyOverADeleteMarkerReadsItFromTheLeader(): void
+    {
+        $log = [];
+        $kv = $this->bucketAnsweringByKind([
+            'write' => [self::apiReply(self::WRONG_LAST_SEQUENCE_5), self::apiReply(self::CREATED_AT_6)],
+            'leader' => [self::leaderReply(5, '', 'DEL')],
+        ], $log);
+
+        self::assertSame(6, $kv->createKey('theme', 'blue')->await()->seq);
+
+        self::assertSame(['write over 0', 'leader', 'write over 5'], $log);
+    }
+
+    /**
+     * A replica that is behind still has the marker of an earlier delete: the write expects the sequence of the marker
+     * the leader has.
+     */
+    public function testCreateKeyExpectsTheLeadersMarkerWhileDirectGetHasAnOlderOne(): void
+    {
+        $log = [];
+        $kv = $this->bucketAnsweringByKind([
+            'write' => [self::apiReply(self::WRONG_LAST_SEQUENCE_5), self::apiReply(self::CREATED_AT_6)],
+            'leader' => [self::leaderReply(5, '', 'DEL')],
+            'direct' => [$this->kvDirectReply('$KV.cfg.theme', '', 3, 1, 'DEL')],
+        ], $log);
+
+        $kv->createKey('theme', 'blue')->await();
+
+        self::assertSame(['write over 0', 'leader', 'write over 5'], $log);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}> a refused read of the leader, and whether Direct Get finds a live
+     *         value
+     */
+    public static function refusedLeaderReadsOfAKey(): iterable
+    {
+        $refusals = [
+            '-ERR' => "-ERR 'Permissions Violation for Publish to \"\$JS.API.STREAM.MSG.GET.KV_cfg\"'\r\n",
+            '503' => "HMSG _INBOX.x 1 16 16\r\nNATS/1.0 503\r\n\r\n\r\n",
+        ];
+        foreach ($refusals as $form => $refusal) {
+            yield $form . ', a delete marker' => [$refusal, false];
+            yield $form . ', a live value' => [$refusal, true];
+        }
+    }
+
+    /**
+     * A user who may not ask the leader creates a key as before: Direct Get answers, with either outcome.
+     */
+    #[DataProvider('refusedLeaderReadsOfAKey')]
+    public function testCreateKeyReadsWithDirectGetWhenTheLeaderRefuses(string $refusal, bool $live): void
+    {
+        $log = [];
+        $kv = $this->bucketAnsweringByKind([
+            'write' => [self::apiReply(self::WRONG_LAST_SEQUENCE_5), self::apiReply(self::CREATED_AT_6)],
+            'leader' => [$refusal],
+            'direct' => [$live
+                ? $this->kvDirectReply('$KV.cfg.theme', 'green', 5, 1)
+                : $this->kvDirectReply('$KV.cfg.theme', '', 5, 1, 'DEL')],
+        ], $log);
+
+        try {
+            $outcome = 'created at ' . $kv->createKey('theme', 'blue')->await()->seq;
+        } catch (JetStreamException $e) {
+            $outcome = $e->getMessage();
+        }
+
+        self::assertSame($live ? 'Key already exists: theme' : 'created at 6', $outcome);
+        self::assertSame(['write over 0', 'leader', 'direct', ...($live ? [] : ['write over 5'])], $log);
+    }
+
+    /** @return iterable<string, array{string|null, class-string<\Throwable>}> a failed read that is no refusal */
+    public static function otherFailuresOfALeaderReadOfAKey(): iterable
+    {
+        yield 'an API error' => ['{"error":{"code":500,"err_code":10000,"description":"internal error"}}', JetStreamException::class];
+        yield 'no stream' => ['{"error":{"code":404,"err_code":10059,"description":"stream not found"}}', JetStreamException::class];
+        yield 'no answer' => [null, TimeoutException::class];
+    }
+
+    /**
+     * @param class-string<\Throwable> $exception
+     */
+    #[DataProvider('otherFailuresOfALeaderReadOfAKey')]
+    public function testCreateKeyThrowsAnyOtherFailureOfTheLeaderReadWithoutADirectGet(?string $answer, string $exception): void
+    {
+        $log = [];
+        $kv = $this->bucketAnsweringByKind([
+            'write' => [self::apiReply(self::WRONG_LAST_SEQUENCE_5), self::apiReply(self::CREATED_AT_6)],
+            'leader' => [$answer === null ? null : self::apiReply($answer)],
+            'direct' => [$this->kvDirectReply('$KV.cfg.theme', '', 5, 1, 'DEL')],
+        ], $log);
+
+        try {
+            $kv->createKey('theme', 'blue')->await();
+            self::fail('Expected ' . $exception);
+        } catch (JetStreamException|TimeoutException $e) {
+            self::assertInstanceOf($exception, $e);
+        }
+
+        self::assertSame(['write over 0', 'leader'], $log);
     }
 }
