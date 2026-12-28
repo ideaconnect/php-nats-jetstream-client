@@ -18,6 +18,21 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.12] - 2026-12-28
+
+### Fixed
+
+- `[bugfix]` Key-Value: a `sources` entry with a `filter_subject` and no `subject_transforms` of its own is now
+  refused with a `JetStreamException` before anything is sent, by `create()`, `updateBucket()` and
+  `createOrUpdateBucket()`; the message names `subject_transforms` (#441). The client added its own transform
+  beside the filter, and the server takes one or the other: in one domain it refused the request with err_code
+  10144, about transforms the caller never passed. For a source in another domain under another bucket name,
+  nats-server 2.10 and 2.11 did not refuse it: `create()` succeeded, the bucket stayed empty, and now the call
+  throws. Such an existing bucket is filled by `updateBucket()` with a transform of your own in place of the filter
+  (measured on 2.10.29 and 2.11.17), while `create()` with it is refused with err_code 10058. Unchanged: a source
+  in another domain with this bucket's own name keeps its `filter_subject`, and an empty or `null` one copies the
+  whole bucket.
+
 ## [2.52.11] - 2026-12-28
 
 ### Fixed

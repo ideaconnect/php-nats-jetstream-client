@@ -3874,6 +3874,60 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * The README's copy of some of the keys (#441): one source with two transforms of its own, one with `>` and one
+     * whose `*` becomes `{{wildcard(1)}}`. The copy holds exactly the keys they pick, under their names, and the
+     * bucket's handle reads them. The last key put is one that is picked, and a source is copied in the origin's order,
+     * so the copy has seen every other key once it holds the third record. Runs in both integration stages
+     * (2.12 and 2.14).
+     */
+    public function testJetStreamKeyValueSourceTransformsCopyTheKeysTheyPick(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = strtolower(bin2hex(random_bytes(3)));
+        $origin = 'kvto' . $suffix;
+        $copy = 'kvtc' . $suffix;
+        $client = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $client->connect()->await();
+        $js = $client->jetStream();
+
+        try {
+            $from = $js->keyValue($origin);
+            $from->create()->await();
+            foreach (['app.name', 'flags.beta.users', 'web.theme', 'web.font.size', 'flags.beta'] as $key) {
+                $from->put($key, 'value of ' . $key)->await();
+            }
+
+            $kv = $js->keyValue($copy);
+            $kv->create(['sources' => [[
+                'bucket' => $origin,
+                'subject_transforms' => [
+                    ['src' => '$KV.' . $origin . '.web.>', 'dest' => '$KV.' . $copy . '.web.>'],
+                    ['src' => '$KV.' . $origin . '.flags.*', 'dest' => '$KV.' . $copy . '.flags.{{wildcard(1)}}'],
+                ],
+            ]]])->await();
+            $this->waitFor(
+                static fn(): bool => (int) ($js->getStream('KV_' . $copy)->await()->raw['state']['messages'] ?? 0) >= 3,
+                'the copy to hold the three records its transforms pick',
+            );
+
+            $entries = $kv->getAll()->await();
+            ksort($entries);
+            self::assertSame(
+                [
+                    'flags.beta' => 'value of flags.beta',
+                    'web.font.size' => 'value of web.font.size',
+                    'web.theme' => 'value of web.theme',
+                ],
+                $entries,
+            );
+        } finally {
+            self::deleteStreamsIfTheyExist($js, ['KV_' . $copy, 'KV_' . $origin]);
+            $client->disconnect()->await();
+        }
+    }
+
+    /**
      * Verifies multiple KV watchers observe the same updates concurrently.
      */
     public function testJetStreamKeyValueConcurrentWatchers(): void

@@ -1330,11 +1330,25 @@ $mirror->put('theme', 'dark')->await();   // written through to the origin bucke
 echo $mirror->get('theme')->await()?->value, PHP_EOL;
 ```
 
-A mirror keeps its records under the origin's subjects, and its handle reads them there, whether the origin is in the same JetStream domain or in another one. When a `subject_transforms` entry of the mirror puts the records under the mirror's own prefix (`$KV.cfg-replica.>`), the handle reads them there instead. The mirror follows its origin in the background, so a read through it right after a write can miss that write.
+A mirror keeps its records under the origin's subjects, and its handle reads them there, whether the origin is in the same JetStream domain or in another one. When a `subject_transforms` entry of the mirror puts the records under the mirror's own prefix (`$KV.cfg-replica.>`), the handle reads them there instead. The mirror follows its origin in the background, so a read through it right after a write can miss that write. Mirror the original bucket, not another mirror: a mirror of a mirror holds the records under the first bucket's subjects while its handle asks for the middle one's, so it reads nothing, and a `put()` through it fails with a 503.
 
-Do not give a mirror a `filter_subject` or `subject_transforms` when its origin is in the same domain. The mirror's server also answers the origin's Direct Gets, but it has only what the mirror stores, under the subjects the mirror stores it. So the origin's own `get()` returns `null` for keys that exist, in about half of the calls with one server for both. `mirror_direct: false` does not prevent it: the server sets it to the origin's `allow_direct`. For a copy of some of the keys, or a copy under its own prefix, use `sources`.
+Do not give a mirror a `filter_subject` or `subject_transforms` when its origin is in the same domain. The mirror's server also answers the origin's Direct Gets, but it has only what the mirror stores, under the subjects the mirror stores it. So the origin's own `get()` returns `null` for keys that exist, in about half of the calls with one server for both. `mirror_direct: false` does not prevent it: the server sets it to the origin's `allow_direct`. For a copy of some of the keys, or a copy under its own prefix, use `sources`:
 
-_Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testMirrorHandleReadsWhereTheMirrorStoresItsRecords`, `testCreateKeyThroughAMirrorHandleOverADeleteMarkerExpectsTheMarkersSequence`, `testCreateMirrorEmptyExternalApiTreatedAsSameDomain`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueMirrorHandlesReadWhatTheMirrorStores`)._
+```php
+$js->keyValue('web-cfg')->create(['sources' => [[
+	'bucket' => 'cfg',
+	'subject_transforms' => [
+		['src' => '$KV.cfg.web.>', 'dest' => '$KV.web-cfg.web.>'],
+		['src' => '$KV.cfg.flags.*', 'dest' => '$KV.web-cfg.flags.{{wildcard(1)}}'],
+	],
+]]])->await();
+```
+
+A transform filters and renames in one step. `src` picks records by their subject in the origin, and `dest` is the subject they get in this bucket, so it has to start with `$KV.<bucket>.`. With `'dest' => '$KV.web-cfg.>'` in the first entry, `web.theme` would be stored as `theme`. The first `*` of `src` is `{{wildcard(1)}}` in `dest`, the second `{{wildcard(2)}}`. No `src` of a source may cover another one (err_code 10147). Beside your own transforms a `name` is used as it is, so write `bucket`, or the stream's full name `KV_cfg`: with `'name' => 'cfg'` the create succeeds and the copy stays empty.
+
+A `filter_subject` on a source without `subject_transforms` of its own is refused with a `JetStreamException` before anything is sent, because the client adds a transform to the source and the server takes one or the other. Only a source in another domain with this bucket's own name keeps its `filter_subject`: it needs no transform. Sources need nats-server 2.10 or later: 2.9 drops the transforms, and the bucket's handle finds nothing.
+
+_Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testMirrorHandleReadsWhereTheMirrorStoresItsRecords`, `testCreateKeyThroughAMirrorHandleOverADeleteMarkerExpectsTheMarkersSequence`, `testCreateMirrorEmptyExternalApiTreatedAsSameDomain`, `testASourceThatGetsTheClientsTransformRefusesAFilterSubject`, `testAFilterSubjectTheClientDoesNotRefuseIsSentAsGiven`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueMirrorHandlesReadWhatTheMirrorStores`, `testJetStreamKeyValueSourceTransformsCopyTheKeysTheyPick`)._
 
 `purgeDeletes()` refuses a handle that fronts a mirror (created with `mirror`, or bound to one): call it on the origin bucket ([Removing old delete markers](#removing-old-delete-markers)).
 
