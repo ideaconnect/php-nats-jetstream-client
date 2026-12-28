@@ -19,6 +19,7 @@ use IDCT\NATS\JetStream\ApiErrCode;
 use IDCT\NATS\JetStream\Configuration\StreamConfiguration;
 use IDCT\NATS\JetStream\Enum\NoRespondersCause;
 use IDCT\NATS\JetStream\JetStreamContext;
+use IDCT\NATS\JetStream\KeyValue\KeyValueBucket;
 use IDCT\NATS\JetStream\KeyValue\KeyValueEntry;
 use IDCT\NATS\JetStream\KeyValue\KeyWatchOptions;
 use IDCT\NATS\JetStream\ObjectStore\ObjectData;
@@ -28,6 +29,7 @@ use IDCT\NATS\JetStream\Schedule;
 use IDCT\NATS\Tests\Support\DroppingTransport;
 use IDCT\NATS\Tests\Support\FrameAtATimeTransport;
 use IDCT\NATS\Tests\Support\GatedDialTransport;
+use IDCT\NATS\Tests\Support\InterposingTransport;
 use IDCT\NATS\Tests\Support\SeveringTransport;
 use IDCT\NATS\Transport\AmpSocketTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -2001,6 +2003,59 @@ final class JetStreamIntegrationTest extends TestCase
 
         $kv->deleteBucket()->await();
         $client->disconnect()->await();
+    }
+
+    /**
+     * @return iterable<string, array{string, \Closure(KeyValueBucket): Future<mixed>}> The prefix of the read's
+     *     deliver inbox, and the read.
+     */
+    public static function keyValueReadsThroughAReplayConsumer(): iterable
+    {
+        yield 'keys()' => ['_INBOX.KV.KEYS.', static fn(KeyValueBucket $kv): Future => $kv->keys()];
+        yield 'history()' => ['_INBOX.KV.HIST.', static fn(KeyValueBucket $kv): Future => $kv->history('a')];
+    }
+
+    /**
+     * The replay consumer of keys() and history() lives in the server's memory, on a bucket with file storage too
+     * (#427). A second client reads it from the server while the read is held before the SUB of its deliver inbox:
+     * the consumer exists by then.
+     *
+     * @param \Closure(KeyValueBucket): Future<mixed> $read
+     */
+    #[DataProvider('keyValueReadsThroughAReplayConsumer')]
+    public function testJetStreamKeyValueReadKeepsItsReplayConsumerInMemory(string $inbox, \Closure $read): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'memcon' . strtolower(bin2hex(random_bytes(2)));
+        $other = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $other->connect()->await();
+        $js = $other->jetStream();
+        $kv = $js->keyValue($bucket);
+        $kv->create(['storage' => 'file'])->await();
+        $kv->put('a', 'one')->await();
+        $stream = $kv->streamName();
+        self::assertSame('file', $js->getStream($stream)->await()->raw['config']['storage'] ?? null);
+
+        $inMemory = [];
+        $options = new NatsOptions(servers: [$this->integrationServerUrl()]);
+        $client = new NatsClient($options, new InterposingTransport(
+            new AmpSocketTransport($options),
+            'SUB ' . $inbox,
+            static function () use ($js, $stream, &$inMemory): void {
+                foreach ($js->consumerNames($stream)->await() as $name) {
+                    $inMemory[] = $js->getConsumer($stream, $name)->await()->raw['config']['mem_storage'] ?? false;
+                }
+            },
+        ));
+        $client->connect()->await();
+
+        self::assertNotSame([], $read($client->jetStream()->keyValue($bucket))->await());
+        self::assertSame([true], $inMemory, 'the one replay consumer on the stream is kept in memory');
+
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+        $other->disconnect()->await();
     }
 
     /**
