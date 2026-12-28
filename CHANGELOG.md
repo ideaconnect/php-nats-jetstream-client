@@ -20,8 +20,24 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` `KeyValueBucket`: a handle of a mirror bucket could read nothing (#435): `get()` and `getRevision()`
+  returned `null`, `getAll()`, `keys()` and `history()` came back empty, `watch()` delivered nothing, and `createKey()`
+  of a deleted key failed with "Key already exists". Two kinds of mirror did this: one whose origin is in the same
+  JetStream domain, with no subject transform into the mirror's own prefix, and one whose origin is in another domain,
+  with such a transform. The handle now reads under the origin's subjects for every mirror, and under the mirror's own
+  prefix when the `dest` of one of its `subject_transforms` starts with `$KV.<bucket>.`. `subjectPrefix()` follows: a
+  handle of the first kind now returns the origin's `$KV.<origin>.`, one of the second kind its own `$KV.<bucket>.`.
+  Writes and the stream configs are unchanged.
+
 ### Documentation
 
+- `[docs]` A mirror with a `filter_subject` or `subject_transforms` in the origin's JetStream domain also answers the
+  origin's Direct Gets, from what the mirror stores, so the origin's own `get()` can return `null` for a key that
+  exists (#435). The README now says so. The KeyValue mirror example made such a mirror, with a transform to its own
+  prefix. If you have one, delete it and create it again without the transform, or as a bucket with `sources`, whose
+  handle writes to that bucket and not to the origin.
 - `[docs]` The README and the docblocks did not say that a read right after an acknowledged write can be behind on a
   replicated bucket (#429). KeyValue `get()` and `getAll()`, Object Store `info()`, `get()`, `getToCallback()` and
   `list()`, `counterValue()` and the Direct Get methods may be answered by a replica that does not have the write yet:

@@ -200,7 +200,9 @@ final class KeyValueBucket
      *
      * A mirror bucket: pass its `mirror` again. On nats-server 2.12 and later, an update of a mirror bucket without
      * `mirror` turns it into a standalone bucket with its own subjects that no longer follows its origin, and that
-     * cannot be undone; 2.10 and 2.11 refuse it with err_code 10055. Nothing guards against it, as in nats.go.
+     * cannot be undone. The records the mirror had copied under the origin's subjects stay there, so after such an
+     * update the handle does not find them, although the stream still holds them. 2.10 and 2.11 refuse the update
+     * without `mirror` with err_code 10055. Nothing guards against it, as in nats.go.
      *
      * After a successful update, the handle's read and write prefixes follow the new config, as after create(): with
      * `mirror` the writes go through to the origin, without it the handle uses the bucket's own subjects. A refused
