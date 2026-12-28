@@ -1095,9 +1095,9 @@ final class KeyValueBucket
      *
      * The replay ends - unsubscribed, and its consumer deleted - before the first purge. One that is
      * interrupted or stalls, as in {@see keys()}, throws before any purge is sent, and the call can be
-     * repeated (#430). The purges go one at a time, in replay order. A purge the server refuses throws its {@see JetStreamException}:
-     * the purges before it stay done, the rest are not sent, and the count of what was removed so far
-     * is not returned.
+     * repeated (#430). The purges go one at a time, in replay order. A purge the server refuses throws
+     * its {@see JetStreamException}: the purges before it stay done, the rest are not sent, and the count
+     * of what was removed so far is not returned.
      *
      * A handle that fronts a mirror (made by {@see create()}, {@see updateBucket()} or
      * {@see createOrUpdateBucket()} with `mirror`, or by {@see bind()} to a mirror) is refused with a
@@ -1231,10 +1231,12 @@ final class KeyValueBucket
                 }
 
                 ++$replayed;
-                // Noted, not thrown: this runs in the dispatch loop.
+                // The consumer sequence counts the deliveries from 1: another number means that records are
+                // missing or repeated (#430). Noted, not thrown: this runs in the dispatch loop.
                 if ($meta->consumerSequence !== $replayed) {
                     $interrupted = true;
                 }
+
                 $key = $this->keyFromSubject($message->subject);
                 if ($key !== null && $key !== '') {
                     $onRecord(
