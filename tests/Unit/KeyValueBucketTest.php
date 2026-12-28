@@ -1318,6 +1318,11 @@ final class KeyValueBucketTest extends TestCase
         self::assertCount(2, $history);
         self::assertSame(['v1', 'v2'], array_map(static fn($e): ?string => $e->value, $history));
         self::assertSame([5, 6], array_map(static fn($e): ?int => $e->revision, $history));
+
+        // The replay consumer lives in the server's memory (#427).
+        $configs = self::kvConsumerCreateConfigs($transport);
+        self::assertCount(1, $configs);
+        self::assertTrue($configs[0]['mem_storage'] ?? null);
     }
 
     public function testHistoryToleratesDeliveryWithoutMetadataAndKeepsCollecting(): void
@@ -1921,6 +1926,7 @@ final class KeyValueBucketTest extends TestCase
         self::assertSame('$KV.cfg.>', $configs[0]['filter_subject'] ?? null);
         self::assertSame('last_per_subject', $configs[0]['deliver_policy'] ?? null);
         self::assertTrue($configs[0]['headers_only'] ?? null);
+        self::assertTrue($configs[0]['mem_storage'] ?? null);
     }
 
     /**
@@ -2397,6 +2403,7 @@ final class KeyValueBucketTest extends TestCase
         self::assertCount(1, $configs);
         self::assertSame('$KV.cfg.user.>', $configs[0]['filter_subject'] ?? null);
         self::assertArrayNotHasKey('filter_subjects', $configs[0]);
+        self::assertTrue($configs[0]['mem_storage'] ?? null);
     }
 
     /**
