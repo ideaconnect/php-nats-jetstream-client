@@ -2726,6 +2726,10 @@ The `UNSUB` a dropped shared reply inbox (mux) owes belongs to the connection it
 - `testADownloadAsksForLessWhenABatchArrivesSlowly` - The first pull, of 4 chunks, is answered after 1.2 s: the second asks for 6 at most, not 8 (#410).
 - `testASlowChunkCallbackDoesNotShrinkTheNextPull` - getToCallback() with a callback that waits 1.2 s once in the first batch still pulls 4, 8, 16, 12 chunks: only the pull is timed (#410).
 - `testADownloadPullsTheRestAfterTheServerCutsAPullShort` - The second pull ends after 3 of its 8 chunks with 409 Leadership Change: the next one asks for the remaining 13, and get() returns the whole object (#410).
+- `testADownloadSendsARefusedPullAgainUntilItIsServed` - Pulls 1 to 9 of a 20-chunk download meet no responder (503): get() returns the whole object, the pulls ask for 4 ten times, then 8 and 8, so each attempt is timed on its own (#436).
+- `testADownloadWhosePullIsRefusedTenTimesFailsWithThe503` - Every pull meets no responder: the download fails with code 503 after exactly ten pulls and at least 1.2 s of pauses, and deletes its consumer once (#436).
+- `testADownloadCountsTheRefusalsAnewAfterAServedPull` - Pulls 1 to 5 and 7 to 11 are refused: get() returns the whole object, since the ten attempts are counted for each pull (#436).
+- `testADownloadHandsAChunkThatIsSentAgainToTheCallbackOnce` - Pull 2 is refused and pull 3 starts two chunks back, with no digest in the record: getToCallback() hands each chunk over once and in order, told by the stream sequence, and the pulls ask for 4, 8, 8, 10 (#436).
 - `testTheNextDownloadBatchFollowsTheSpeedOfTheLastOne` - (batch, time) DownloadBatchSize::next() asks for what the last batch's speed brings in 2 s: at most twice the batch, at most 64 chunks, at least one, and twice the batch when no time was measured (#410).
 - `testListRethrowsNonNotFoundError` - list() rethrows a non-404 (500 'boom') error raised while Direct-Getting a meta record.
 - `testListThrowsWhenSubjectEnumerationFails` - list() surfaces an error ('info failed') from the meta-subject enumeration (STREAM.INFO) request.

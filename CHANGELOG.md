@@ -18,6 +18,24 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` Object Store: on a cluster, `get()` and `getToCallback()` of an object read through a consumer (two or
+  more chunks, and one chunk on a bucket without `allow_direct`) could fail at once with `JetStreamException` 503
+  (#436). The client's server did not yet know who serves the pulls of the consumer the download had just made. A
+  pull that meets no responder is now sent again to the same consumer, ten attempts in all with pauses of 30, 60, ...
+  270 ms, counted anew after each pull that is served. A chunk a consumer sends a second time, as one whose server
+  was killed can, is skipped by its stream sequence, so it reaches the callback once. A consumer that is really gone
+  still ends the download with the 503, up to 1.35 s later than before.
+
+### Documentation
+
+- `[docs]` A third reason for the 503 of a pull, in note 5 of the batch fetch in the README and in the docblock of
+  `diagnoseNoResponders()` (#436): on a cluster, a consumer made a moment ago can be unknown to the client's server.
+  `fetchBatch()` is unchanged.
+
 ## [2.52.9] - 2026-12-28
 
 ### Fixed

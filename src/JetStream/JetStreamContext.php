@@ -3141,7 +3141,10 @@ final class JetStreamContext
      * a graceful stop, or in lame duck mode. NATS 2.15 stops each durable consumer on a file stream in about 10 ms, so
      * with many of them that moment is long enough for pulls to land in it. {@see fetchBatch()} reports both as the
      * same JetStreamException(503), and a consumer loop that reads it as a missing consumer ends, or creates the
-     * consumer again on the server that is going away (ideaconnect/symfony-nats-messenger#106).
+     * consumer again on the server that is going away (ideaconnect/symfony-nats-messenger#106). On a cluster there is
+     * a third case: for a moment after a consumer was made, the client's server may not yet know who serves its pulls
+     * (#436). The cause is then {@see NoRespondersCause::ConsumerFound}, and the pull is to be sent again after a
+     * short pause.
      *
      * The answer to CONSUMER.INFO tells them apart. A server that stays answers it at once: with the consumer, or with
      * a 404. A server that is going away does not answer it. A graceful stop shuts the server's eventing down, which
