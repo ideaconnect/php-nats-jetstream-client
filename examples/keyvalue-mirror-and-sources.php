@@ -69,15 +69,11 @@ try {
     // stream. Two consequences the client handles for you:
     //  - writes have to go through to the origin bucket's subjects, because nothing ingests
     //    $KV.<mirror>.<key>;
-    //  - mirrored records keep the origin's subjects unless a subject transform re-subjects them,
-    //    so the transform below is what makes reads through this bucket's own prefix work.
-    $mirrorKv->create(['mirror' => [
-        'bucket' => $origin,
-        'subject_transforms' => [[
-            'src' => '$KV.' . $origin . '.>',
-            'dest' => '$KV.' . $mirror . '.>',
-        ]],
-    ]])->await();
+    //  - mirrored records keep the origin's subjects, $KV.<origin>.<key>, so reads through this
+    //    bucket's handle ask the mirror for those.
+    // A mirror of a bucket in the same JetStream domain should have no filter and no subject
+    // transform: its server also answers the origin's Direct Gets, from what the mirror stores.
+    $mirrorKv->create(['mirror' => ['bucket' => $origin]])->await();
 
     // A SECOND handle to the same mirror bucket. keyValue() only takes a bucket name: this handle
     // never saw the mirror configuration, so it still assumes writes go to $KV.<mirror>.<key>. That
@@ -99,8 +95,8 @@ try {
     // the same handle, so $js->keyValue($mirror)->bind()->await() works as a one-liner too.
     $secondHandle->bind()->await();
 
-    // Reads through the bound handle now use this bucket's prefix, where the subject transform put
-    // the replicated records.
+    // Reads through the bound handle ask the mirror for the origin's subjects, which the replicated
+    // records keep.
     $mirroredValue = null;
     $deadline = hrtime(true) / 1e9 + $waitSeconds;
     while ($mirroredValue === null && hrtime(true) / 1e9 < $deadline) {
