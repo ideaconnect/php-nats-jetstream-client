@@ -324,6 +324,8 @@ final class OperationReadReconnectTest extends TestCase
         yield 'request()' => ['request'];
         yield 'requestMany(max 1)' => ['requestMany'];
         yield 'JetStreamContext::fetchBatch(1)' => ['fetchBatch'];
+        yield 'KeyValueBucket::keys()' => ['kvKeys'];
+        yield 'KeyValueBucket::history()' => ['kvHistory'];
     }
 
     /**
@@ -605,6 +607,8 @@ final class OperationReadReconnectTest extends TestCase
     {
         yield 'SubscriptionQueue::next()' => ['next'];
         yield 'request()' => ['request'];
+        yield 'KeyValueBucket::keys()' => ['kvKeys'];
+        yield 'KeyValueBucket::history()' => ['kvHistory'];
     }
 
     /**
@@ -1068,7 +1072,8 @@ final class OperationReadReconnectTest extends TestCase
     /**
      * Scripts the server's answers on $transport: svc.warm gets "ok" at once; svc.echo gets reply-1, a pull gets m1, a
      * Direct Get batch gets v1 and a Key/Value replay gets one record, each behind $lead in the same chunk, while the
-     * server answers. Returns a closure that makes it answer when it did not before.
+     * server answers. A Key/Value replay's consumer is created also while it does not answer, so that a lost connection
+     * meets the replay itself, not the request before it. Returns a closure that makes it answer when it did not before.
      *
      * @return \Closure(): void
      */
@@ -1088,7 +1093,7 @@ final class OperationReadReconnectTest extends TestCase
             }
 
             $sid = $transport->sidFor($replyTo);
-            if (!$answering || $sid === null) {
+            if ($sid === null) {
                 return [];
             }
 
@@ -1100,6 +1105,10 @@ final class OperationReadReconnectTest extends TestCase
                 return $transport->replyFrame($replyTo, (string) json_encode(['stream_name' => 'KV_b', 'name' => 'c1', 'config' => $request['config'], 'num_pending' => 1]));
             }
 
+            if (!$answering) {
+                return [];
+            }
+
             return match (true) {
                 $subject === 'svc.echo' => [$lead . ReconnectingTransport::msgFrame($replyTo, $sid, 'reply-1')],
                 str_starts_with($subject, '$JS.API.CONSUMER.MSG.NEXT.') => [$lead . ReconnectingTransport::msgFrame('evt.s', $sid, 'm1', self::ACK_SUBJECT)],
@@ -1108,9 +1117,9 @@ final class OperationReadReconnectTest extends TestCase
             };
         };
         // The Key/Value replay's record goes out once the client subscribed to the consumer's deliver subject.
-        $transport->afterWrite = static function (string $bytes) use ($transport, $lead, $replay): void {
+        $transport->afterWrite = static function (string $bytes) use ($transport, $lead, $replay, &$answering): void {
             $deliver = $replay->deliver;
-            if ($deliver !== null && str_contains($bytes, 'SUB ' . $deliver . ' ')) {
+            if ($answering && $deliver !== null && str_contains($bytes, 'SUB ' . $deliver . ' ')) {
                 $replay->deliver = null;
                 $transport->pushFrame($lead . ReconnectingTransport::msgFrame('$KV.b.k', (int) $transport->sidFor($deliver), 'v1', self::KV_ACK_SUBJECT));
             }
