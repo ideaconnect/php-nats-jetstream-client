@@ -1007,6 +1007,9 @@ final class KeyValueBucketTest extends TestCase
         yield 'a filter-only transform, then one to $KV.dst.a.>' => [
             $transforms(['src' => '$KV.src.b.>'], ['src' => '$KV.src.>', 'dest' => '$KV.dst.a.>']), '$KV.dst.k', $put,
         ];
+        yield 'a transform to $KV.dst.a.>, then a filter-only one' => [
+            $transforms(['src' => '$KV.src.a.>', 'dest' => '$KV.dst.a.>'], ['src' => '$KV.src.b.>']), '$KV.dst.k', $put,
+        ];
         yield 'another domain with a transform to $KV.dst.>' => [
             $hub + $transforms($toOwnPrefix), '$KV.dst.k', $putThroughHub,
         ];
@@ -7063,6 +7066,107 @@ final class KeyValueBucketTest extends TestCase
             $transport->writes[3],
             'a numeric source name must resolve exactly like its string form',
         );
+    }
+
+    /**
+     * Sources with a `filter_subject` that would get the client's transform on a handle of bucket `app`, and the
+     * source's stream.
+     *
+     * @return iterable<string, array{array<string,mixed>, string}>
+     */
+    public static function filteredSourcesThatGetTheClientsTransform(): iterable
+    {
+        $filter = ['filter_subject' => '$KV.cfg.web.>'];
+
+        yield 'bucket' => [['bucket' => 'cfg'] + $filter, 'KV_cfg'];
+        yield 'name without KV_' => [['name' => 'cfg'] + $filter, 'KV_cfg'];
+        yield 'name with KV_' => [['name' => 'KV_cfg'] + $filter, 'KV_cfg'];
+        yield 'an empty subject_transforms list' => [['bucket' => 'cfg', 'subject_transforms' => []] + $filter, 'KV_cfg'];
+        yield 'another bucket of another domain' => [['bucket' => 'cfg', 'domain' => 'hub'] + $filter, 'KV_cfg'];
+        yield 'its own bucket name without a domain' => [['bucket' => 'app', 'filter_subject' => '$KV.app.web.>'], 'KV_app'];
+    }
+
+    /**
+     * The server takes subject transforms or one `filter_subject` for a source, never both (err_code 10144), and
+     * nats-server 2.10 and 2.11 skip that check for a source in another domain and make a bucket that stays empty.
+     * So each method that sends `sources` refuses such a source before any request (#441).
+     *
+     * @param array<string,mixed> $source
+     */
+    #[DataProvider('filteredSourcesThatGetTheClientsTransform')]
+    public function testASourceThatGetsTheClientsTransformRefusesAFilterSubject(array $source, string $stream): void
+    {
+        $message = 'A KV source cannot set filter_subject (source ' . $stream . '): the client adds a subject transform'
+            . ' to it, and the server takes one or the other. Use subject_transforms instead, with a dest that starts'
+            . ' with "$KV.app."';
+
+        foreach (['create', 'updateBucket', 'createOrUpdateBucket'] as $method) {
+            $bucket = $this->bucketAnswering([], 'app');
+
+            try {
+                $bucket['kv']->$method(['sources' => [$source]])->await();
+                self::fail($method . '() accepted a source with a filter_subject');
+            } catch (JetStreamException $e) {
+                self::assertSame($message, $e->getMessage(), $method . '()');
+                self::assertNull($e->getErrCode(), $method . '()');
+            }
+
+            self::assertStringNotContainsString('$JS.API.', implode('', $bucket['transport']->writes), $method . '()');
+        }
+    }
+
+    /**
+     * Sources with a `filter_subject` that the client sends, on a handle of bucket `app`, and each one as sent.
+     *
+     * @return iterable<string, array{array<string,mixed>, array<string,mixed>}>
+     */
+    public static function filteredSourcesThatAreSent(): iterable
+    {
+        $clients = ['subject_transforms' => [['src' => '$KV.cfg.>', 'dest' => '$KV.app.>']]];
+        $own = ['subject_transforms' => [['src' => '$KV.cfg.web.>', 'dest' => '$KV.app.web.>']]];
+        $filter = ['filter_subject' => '$KV.cfg.web.>'];
+
+        yield 'its own bucket name in another domain' => [
+            ['bucket' => 'app', 'domain' => 'hub', 'filter_subject' => '$KV.app.web.>'],
+            ['name' => 'KV_app', 'external' => ['api' => '$JS.hub.API'], 'filter_subject' => '$KV.app.web.>'],
+        ];
+        yield 'an empty filter_subject' => [
+            ['bucket' => 'cfg', 'filter_subject' => ''],
+            ['name' => 'KV_cfg', 'filter_subject' => ''] + $clients,
+        ];
+        yield 'a null filter_subject' => [
+            ['bucket' => 'cfg', 'filter_subject' => null],
+            ['name' => 'KV_cfg', 'filter_subject' => null] + $clients,
+        ];
+        yield "beside the caller's own transforms" => [
+            ['bucket' => 'cfg'] + $filter + $own,
+            ['name' => 'KV_cfg'] + $filter + $own,
+        ];
+    }
+
+    /**
+     * A `filter_subject` goes out as given where the client attaches no transform, for a source in another domain with
+     * this bucket's own name and beside the caller's own transforms, and an empty or null one still gets the client's
+     * transform (#441).
+     *
+     * @param array<string,mixed> $source
+     * @param array<string,mixed> $sent
+     */
+    #[DataProvider('filteredSourcesThatAreSent')]
+    public function testAFilterSubjectTheClientDoesNotRefuseIsSentAsGiven(array $source, array $sent): void
+    {
+        $bucket = $this->bucketAnswering(['{"config":{"name":"KV_app"}}'], 'app');
+        $bucket['kv']->create(['sources' => [$source]])->await();
+
+        $configs = self::streamCreateConfigs($bucket['transport']);
+        self::assertCount(1, $configs);
+        $sources = $configs[0]['sources'] ?? null;
+        self::assertIsArray($sources);
+        self::assertCount(1, $sources);
+        self::assertIsArray($sources[0]);
+        /** @var array<string,mixed> $written */
+        $written = $sources[0];
+        self::assertSame(self::sortedByKey($sent), self::sortedByKey($written));
     }
 
     /**

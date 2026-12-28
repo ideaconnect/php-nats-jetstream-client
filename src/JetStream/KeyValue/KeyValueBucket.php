@@ -372,7 +372,9 @@ final class KeyValueBucket
      * used as-is, allowing non-KV streams) - the mandatory KV transform is attached so sourced
      * records are re-subjected into THIS bucket's prefix:
      * `{src: "$KV.<srcBucket>.>", dest: "$KV.<thisBucket>.>"}`. The transform is skipped only for an
-     * external source of the SAME bucket name, whose subjects already match (nats.go rule).
+     * external source of the SAME bucket name, whose subjects already match (nats.go rule). A `filter_subject`
+     * on a source that would get the transform is refused with a `JetStreamException`: the server takes one or
+     * the other.
      *
      * Name resolution: the `bucket` alias explicitly declares a KV BUCKET (nats.go has no such
      * alias), so its value is `KV_`-prefixed UNCONDITIONALLY - a bucket legitimately named `KV_x`
@@ -418,6 +420,18 @@ final class KeyValueBucket
         }
 
         if (!isset($source['external']) || $sourceBucket !== $this->bucket) {
+            // The server takes subject transforms or a filter for a source, never both. 2.10 and 2.11 do not check
+            // that for a source in another domain and create a bucket that stays empty, so refuse it here (#441).
+            if (($source['filter_subject'] ?? '') !== '') {
+                throw new JetStreamException(sprintf(
+                    'A KV source cannot set filter_subject (source KV_%s): the client adds a subject transform to it, '
+                    . 'and the server takes one or the other. Use subject_transforms instead, with a dest that starts '
+                    . 'with "$KV.%s."',
+                    $sourceBucket,
+                    $this->bucket,
+                ));
+            }
+
             $source['subject_transforms'] = [[
                 'src' => '$KV.' . $sourceBucket . '.>',
                 'dest' => '$KV.' . $this->bucket . '.>',
