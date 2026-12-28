@@ -1381,10 +1381,10 @@ final class ObjectStoreBucket
      * may not publish to that subject, or whose account does not import it, reads them with Direct Get, as
      * {@see info()} does. When the server refuses the write of the changed record with err_code 10071, or 10164 on a
      * replicated bucket, the call reads again (a rename reads both names) and makes the same change to the newer
-     * record: a re-tag keeps a put()
-     * that came in between, an object deleted in between fails with code 404, and a rename onto a name that was taken
-     * in between is refused. After 10 refused writes the server's error is thrown. After err_code 10164 the call pauses
-     * before it reads again, longer after each refused write, so on a replicated bucket it can wait up to 0.9 s.
+     * record: a re-tag keeps a put() that came in between, an object deleted in between fails with code 404, and a
+     * rename onto a name that was taken in between is refused. After 10 refused writes the server's error is thrown.
+     * After err_code 10164 the call pauses before it reads again, longer after each refused write, so on a replicated
+     * bucket it can wait up to 0.9 s.
      *
      * A rename writes the new name first and then the tombstone of the old name. When the server refuses the
      * tombstone, with err_code 10071 or 10164 because the old name changed while the call ran, the new record is taken
