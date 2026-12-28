@@ -38,6 +38,21 @@ of the next release that names the release and the entry it corrects.
   exists (#435). The README now says so. The KeyValue mirror example made such a mirror, with a transform to its own
   prefix. If you have one, delete it and create it again without the transform, or as a bucket with `sources`, whose
   handle writes to that bucket and not to the origin.
+
+## [2.52.8] - 2026-12-28
+
+### Fixed
+
+- `[bugfix]` `KeyValueBucket`: `keys()`, `listKeys()`, `purgeDeletes()` and `history()` could return records twice, or
+  only some of them, as if the result were complete, when the connection was lost and the server went on after records
+  that had not arrived, or when the cluster node that held the replay consumer restarted (#430). Such a call now
+  throws a `JetStreamException` ("Key enumeration interrupted" or "Key history for "KEY" interrupted") and can be
+  repeated; `purgeDeletes()` has purged nothing by then. A call that used to return a wrong list now throws.
+- `[bugfix]` `KeyValueBucket::keys()` and `listKeys()` listed a key twice when it was written while the call ran, and
+  listed a key that was deleted or purged while it ran (#430). Each live key is now listed once.
+
+### Documentation
+
 - `[docs]` The README and the docblocks did not say that a read right after an acknowledged write can be behind on a
   replicated bucket (#429). KeyValue `get()` and `getAll()`, Object Store `info()`, `get()`, `getToCallback()` and
   `list()`, `counterValue()` and the Direct Get methods may be answered by a replica that does not have the write yet:
