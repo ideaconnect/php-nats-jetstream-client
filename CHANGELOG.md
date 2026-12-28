@@ -30,6 +30,15 @@ of the next release that names the release and the entry it corrects.
 - `[bugfix]` `KeyValueBucket::keys()` and `listKeys()` listed a key twice when it was written while the call ran, and
   listed a key that was deleted or purged while it ran (#430). Each live key is now listed once.
 
+### Documentation
+
+- `[docs]` The README and the docblocks did not say that a read right after an acknowledged write can be behind on a
+  replicated bucket (#429). KeyValue `get()` and `getAll()`, Object Store `info()`, `get()`, `getToCallback()` and
+  `list()`, `counterValue()` and the Direct Get methods may be answered by a replica that does not have the write yet:
+  the answer is then `null`, a 404 or the older value, and `get()` of an object can fail with `Incomplete object
+  download`. The README now says which calls these are, and how to read your own write from the leader. The client is
+  unchanged.
+
 ## [2.52.7] - 2026-12-28
 
 ### Fixed

@@ -890,6 +890,10 @@ final class ObjectStoreBucket
     /**
      * Retrieves object metadata and payload.
      *
+     * The record is read as in {@see info()}, so on a replicated bucket a get() right after a put() can return null,
+     * and right after an overwrite or a delete() it can fail with "Incomplete object download": it found the older
+     * record, whose chunks are purged already (#429).
+     *
      * @return Future<ObjectData|null>
      */
     public function get(string $name): Future
@@ -1195,6 +1199,9 @@ final class ObjectStoreBucket
      * Returns null when the object has no record. A store whose stream does not exist (never created,
      * or deleted since this handle was made) fails with a {@see JetStreamException} with code 404 and
      * err_code {@see ApiErrCode::STREAM_NOT_FOUND} (#303).
+     *
+     * Any replica may answer (Direct Get), and it can be a moment behind the leader: on a replicated bucket, info()
+     * right after an acknowledged put() or delete() can return null or the record from before it (#429).
      *
      * @return Future<ObjectInfo|null>
      */
@@ -1573,7 +1580,8 @@ final class ObjectStoreBucket
     }
 
     /**
-     * Lists latest metadata records for objects in this bucket.
+     * Lists latest metadata records for objects in this bucket. Right after a write a record can be the one from before
+     * it, as with {@see info()}.
      *
      * Enumerates only the meta subjects (via a subjects filter) and reads the latest record per
      * subject, so cost is O(objects) rather than O(all stream messages).

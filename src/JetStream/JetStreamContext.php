@@ -762,7 +762,9 @@ final class JetStreamContext
 
     /**
      * Fetches the last message stored on a subject using the JetStream Direct Get API
-     * ($JS.API.DIRECT.GET). Requires the stream to be created with allow_direct enabled.
+     * ($JS.API.DIRECT.GET). Requires the stream to be created with allow_direct enabled. A replica that is
+     * a moment behind the leader may answer, so right after a publish the message can be missing (404) or
+     * an older one; {@see getLastMessageForSubject()} asks the leader (#429).
      *
      * @return Future<NatsMessage>
      */
