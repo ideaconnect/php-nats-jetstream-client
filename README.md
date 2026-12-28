@@ -1176,6 +1176,21 @@ _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testCrea
 
 _Verified by: [KeyValueBucketTest](tests/Unit/KeyValueBucketTest.php) (`testReplayDeletesItsConsumerExactlyOnceAfterUnsubscribing`, `testReplayDeletesItsConsumerWhenThereIsNoPending`, `testReplayDeletesItsConsumerAfterAStalledReplayThrows`, `testReplayDeletesThroughTheDomainPrefix`, `testReplayReturnsItsResultWhenTheDeleteWriteFails`, `testReplayWithoutAConsumerNameWritesNoDelete`, `testPurgeDeletesOnAnEmptyBucketSendsNoPurgeAndReturnsZero`, `testPurgeDeletesEndsItsReplayBeforeTheFirstPurge`, `testPurgeDeletesFailsOnAStalledReplayAndDeletesItsConsumer`); live: [JetStreamIntegrationTest](tests/Integration/JetStreamIntegrationTest.php) (`testJetStreamKeyValueKeysAndHistoryDeleteTheirReplayConsumer`, `testJetStreamKeyValuePurgeDeletesRemovesMarkersAndKeepsYoungOnes`, `testJetStreamKeyValueReadKeepsItsReplayConsumerInMemory`)._
 
+#### A read right after a write
+
+`get()` and `getAll()` use [Direct Get](#jetstream-direct-get), which any replica of the bucket may answer, and a replica can be a moment behind the leader. So on a bucket with `num_replicas` above 1, a read right after an acknowledged write can still show the key as it was before: `null` for a new key, the older value of an overwritten one, the last value of a deleted one. Nothing is lost, and the same read finds the write a moment later. A bucket with one replica has this too once it has a mirror bucket in the same domain, whose server also answers for the origin (`mirror_direct`, which `create()` sets for a mirror). It is how NATS defines Key-Value (ADR-8: no read-after-write consistency), and nats.go reads the same way.
+
+To read back what you just wrote, pass the sequence of the write to `getRevision()`, which asks the leader (on a handle of the bucket itself, not of a mirror):
+
+```php
+$ack = $kv->put('theme', 'dark')->await();
+$entry = $kv->getRevision('theme', $ack->seq)->await();
+```
+
+`createKey()` right after a `delete()` of the key can be refused with "Key already exists" for the same reason ([#434](https://github.com/ideaconnect/php-nats-jetstream-client/issues/434)); it can be repeated.
+
+_Measured once for #429 on a three-node cluster with nats-server 2.10.29, 2.11.17, 2.12.15, 2.14.10 and 2.15.4; not covered by a test of this repository, which has no cluster._
+
 #### Key expiry and limit markers
 
 A key that the bucket's `ttl` (its stream's `max_age`) or its own TTL removes vanishes without a trace by default: a watcher sees nothing, and `get()` returns `null`. A bucket created with `limit_marker_ttl` (ADR-8's `LimitMarkerTTL`, nats.go's `KeyValueConfig.LimitMarkerTTL`) gets a marker in the key's place instead, which `watch()` delivers as a `PURGE` entry. The value is how long the marker itself stays, in nanoseconds, the unit of `ttl`:
@@ -1435,6 +1450,12 @@ $store->seal()->await();
 
 $client->disconnect()->await();
 ```
+
+#### An object read right after a write
+
+`info()`, `get()`, `getToCallback()` and `list()` read the object's record with Direct Get, so right after a write they can be behind, as Key-Value reads can ([A read right after a write](#a-read-right-after-a-write)). On a bucket with `num_replicas` above 1, `info()` and `get()` right after a `put()` can return `null`. Right after an overwrite or a `delete()` they can still find the older record, and `get()` can then fail with `Incomplete object download`, because that record's chunks are purged already. For the same reason `updateMeta()` of an object that was just stored can fail with code 404, and `addLink()` to it with "Cannot link to" ([#434](https://github.com/ideaconnect/php-nats-jetstream-client/issues/434)). A rename onto a name that was just deleted or renamed away can be refused with "Cannot rename to an existing object". Nothing is lost, and the same call works a moment later. `put()` returns the `ObjectInfo` it stored, so no read is needed for that.
+
+_Measured once for #429, as for Key-Value; not covered by a test of this repository._
 
 #### Changing an Object Store bucket's config
 
@@ -2527,6 +2548,15 @@ $client->disconnect()->await();
 be answered by any replica. The server returns the stored message directly: the payload is the raw
 body and the stream/sequence/subject/timestamp travel as `Nats-*` headers (preserved on `rawHeaders`).
 A miss is raised as a `JetStreamException` (for example `404 Message Not Found`).
+
+The replica that answers can be a moment behind the stream leader, so a Direct Get right after your own acknowledged
+publish can still miss the message (404), or answer with an older message of the subject. The NATS
+specification says so (ADR-31), and it holds for every call that reads this way: the methods here,
+`counterValue()`, KeyValue `get()` and `getAll()`, Object Store `info()`, `get()`, `getToCallback()` and
+`list()`. A stream with one replica has it too once it has a mirror in the same domain with
+`mirror_direct: true`, because the mirror's server also answers for its origin. To read what you just
+wrote, ask the leader: `getStreamMessage()` with the sequence of the PubAck, or
+`getLastMessageForSubject()`.
 
 ```php
 <?php
