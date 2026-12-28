@@ -312,6 +312,10 @@ final class ObjectStoreBucket
      *
      * The name of a live object is refused, also one that is stored while this call runs (#424).
      *
+     * The target is read from the leader of its bucket (`STREAM.MSG.GET`), so that no link is made to an object that
+     * was just deleted or renamed away, and one that was just stored is found (#434). A user who may not publish to
+     * that subject, or whose account does not import it, reads it with Direct Get, as {@see info()} does.
+     *
      * @return Future<ObjectInfo>
      */
     public function addLink(string $name, string $targetName, ?string $targetBucket = null): Future
@@ -327,7 +331,7 @@ final class ObjectStoreBucket
             $targetSource = ($targetBucket === null || $targetBucket === $this->bucket)
                 ? $this
                 : $this->jetStream->objectStore($targetBucket);
-            $target = $targetSource->info($targetName)->await();
+            $target = $targetSource->readAtLeader($targetName);
             if ($target === null || $target->deleted) {
                 throw new JetStreamException(sprintf(
                     'Cannot link to "%s": the target object does not exist or is deleted',
@@ -1372,12 +1376,15 @@ final class ObjectStoreBucket
      * rejected.
      *
      * The call does not write over a meta record it has not read (#422): each write expects the sequence of the last
-     * message of the name (`Nats-Expected-Last-Subject-Sequence`), 0 for a name without one. When the server refuses
-     * the write of the changed record with err_code 10071, or 10164 on a replicated bucket, the call reads again from
-     * the leader (a rename reads both names) and makes the same change to the newer record: a re-tag keeps a put()
-     * that came in between, an object deleted in between fails with code 404, and a rename onto a name that was taken
-     * in between is refused. After 10 refused writes the server's error is thrown. After err_code 10164 the call pauses
-     * before it reads again, longer after each refused write, so on a replicated bucket it can wait up to 0.9 s.
+     * message of the name (`Nats-Expected-Last-Subject-Sequence`), 0 for a name without one. The names are read from
+     * the leader (`STREAM.MSG.GET`), since a replica that answers a Direct Get can be a moment behind (#434). A user who
+     * may not publish to that subject, or whose account does not import it, reads them with Direct Get, as
+     * {@see info()} does. When the server refuses the write of the changed record with err_code 10071, or 10164 on a
+     * replicated bucket, the call reads again (a rename reads both names) and makes the same change to the newer
+     * record: a re-tag keeps a put() that came in between, an object deleted in between fails with code 404, and a
+     * rename onto a name that was taken in between is refused. After 10 refused writes the server's error is thrown.
+     * After err_code 10164 the call pauses before it reads again, longer after each refused write, so on a replicated
+     * bucket it can wait up to 0.9 s.
      *
      * A rename writes the new name first and then the tombstone of the old name. When the server refuses the
      * tombstone, with err_code 10071 or 10164 because the old name changed while the call ran, the new record is taken
@@ -1401,10 +1408,7 @@ final class ObjectStoreBucket
             $targetName = $newName ?? $name;
 
             for ($attempt = 1;; ++$attempt) {
-                // After a refused write only the leader is asked: a Direct Get may answer with the same old record.
-                $fromLeader = $attempt > 1;
-
-                $existing = $this->readForUpdate($name, $fromLeader, $record, $revision);
+                $existing = $this->readAtLeader($name, $record, $revision);
                 if ($existing === null || $existing->deleted) {
                     throw new JetStreamException('Object not found: ' . $name, 404);
                 }
@@ -1412,7 +1416,7 @@ final class ObjectStoreBucket
                 $expectedRevision = $revision;
                 if ($isRename) {
                     $this->assertValidName($newName);
-                    $clash = $this->readForUpdate($newName, $fromLeader, revision: $targetRevision);
+                    $clash = $this->readAtLeader($newName, revision: $targetRevision);
                     if ($clash !== null && !$clash->deleted) {
                         throw new JetStreamException('Cannot rename to an existing object: ' . $newName);
                     }
@@ -1448,18 +1452,31 @@ final class ObjectStoreBucket
     }
 
     /**
-     * updateMeta()'s read of a name: {@see readInfo()} at first, and {@see fetchInfoBySubject()}, the leader's answer,
-     * after a refused write (#422).
+     * The read of updateMeta() and of addLink()'s target: {@see fetchInfoBySubject()}, the leader's answer (#434).
+     * When that request is refused - a permission violation, or a 503 such as that of a subject the account does not
+     * import - it is {@see readInfo()}'s answer, and any other failure is thrown. A meta record without a name is no
+     * object here either, as for a Direct Get; $revision is its sequence.
      *
      * @param array<string,mixed>|null $record
      * @param-out array<string,mixed>|null $record
      * @param-out int|null $revision
      */
-    private function readForUpdate(string $name, bool $fromLeader, ?array &$record = null, ?int &$revision = null): ?ObjectInfo
+    private function readAtLeader(string $name, ?array &$record = null, ?int &$revision = null): ?ObjectInfo
     {
-        return $fromLeader
-            ? $this->fetchInfoBySubject($this->metaSubject($name), $record, $revision)
-            : $this->readInfo($name, $record, $revision);
+        $this->assertValidName($name);
+
+        try {
+            $info = $this->fetchInfoBySubject($this->metaSubject($name), $record, $revision);
+        } catch (PermissionViolationException|JetStreamException $refused) {
+            if ($refused instanceof JetStreamException && $refused->getCode() !== 503) {
+                throw $refused;
+            }
+
+            return $this->readInfo($name, $record, $revision);
+        }
+
+        // Not a rule of fetchInfoBySubject(): uploads and delete() use it to find the chunks of any record to purge.
+        return $info?->name === '' ? null : $info;
     }
 
     /**

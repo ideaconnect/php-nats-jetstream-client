@@ -49,10 +49,12 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
             'deleted' => false,
         ], JSON_THROW_ON_ERROR);
         $enc = strtr(base64_encode($name), '+/', '-_');
-        $hdrs = "NATS/1.0\r\nNats-Stream: OBJ_{$bucket}\r\nNats-Subject: \$O.{$bucket}.M.{$enc}\r\nNats-Sequence: 2\r\n\r\n";
-        $h = strlen($hdrs);
+        $reply = json_encode(
+            ['message' => ['subject' => "\$O.{$bucket}.M.{$enc}", 'seq' => 2, 'data' => base64_encode($body)]],
+            JSON_THROW_ON_ERROR,
+        );
 
-        return sprintf("HMSG _INBOX.x %d %d %d\r\n%s%s\r\n", $sid, $h, $h + strlen($body), $hdrs, $body);
+        return sprintf("MSG _INBOX.x %d %d\r\n%s\r\n", $sid, strlen($reply), $reply);
     }
 
     private function notFound(): string
@@ -249,12 +251,12 @@ final class ObjectStoreBucket_1MutationTest extends TestCase
         // kills Identical/LogicalOr @ 149 (targetBucket === $this->bucket flip) - a DIFFERENT
         // target bucket must resolve the target's info on THE OTHER bucket's stream and meta
         // subject, not this one's: routing the lookup to OBJ_assets would consult the wrong bucket.
-        self::assertStringContainsString('PUB $JS.API.DIRECT.GET.OBJ_other ', $w);
+        self::assertStringContainsString('PUB $JS.API.STREAM.MSG.GET.OBJ_other ', $w);
         self::assertStringContainsString(
             '"last_by_subj":"$O.other.M.' . strtr(base64_encode('real.bin'), '+/', '-_') . '"',
             $w,
         );
-        self::assertStringNotContainsString('DIRECT.GET.OBJ_assets', $w, 'the cross-bucket target lookup must not touch this bucket\'s stream');
+        self::assertSame(1, substr_count($w, 'PUB $JS.API.STREAM.MSG.GET.OBJ_assets '), 'only the name check reads this bucket\'s stream');
     }
 
     public function testAddLinkRejectsEmptyName(): void

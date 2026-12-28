@@ -30,28 +30,21 @@ final class KeyValueBucket_2MutationTest extends \PHPUnit\Framework\TestCase
     // fan-out (the code these mutants pin); the batched path is covered separately by the #110 pins.
     private const INFO = 'INFO {"server_id":"S1","server_name":"n1","version":"2.10.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
 
-    /** Direct Get reply (HMSG): stored value as body with Nats-* (+ optional KV-Operation). */
-    private function kvDirectReply(string $subject, string $value, ?int $seq, int $sid, ?string $operation = null): string
+    private const NO_MESSAGE = '{"error":{"code":404,"err_code":10037,"description":"no message found"}}';
+
+    /** STREAM.MSG.GET reply: the key's record at $seq, a value or a marker of $operation. */
+    private function leaderReply(?int $seq, string $value, ?string $operation = null): string
     {
-        $hdrs = "NATS/1.0\r\nNats-Stream: KV_cfg\r\nNats-Subject: {$subject}\r\n";
+        $message = ['subject' => '$KV.cfg.theme', 'data' => base64_encode($value)];
         if ($seq !== null) {
-            $hdrs .= "Nats-Sequence: {$seq}\r\n";
+            $message['seq'] = $seq;
         }
         if ($operation !== null) {
-            $hdrs .= "KV-Operation: {$operation}\r\n";
+            $message['hdrs'] = base64_encode("NATS/1.0\r\nKV-Operation: {$operation}\r\n\r\n");
         }
-        $hdrs .= "\r\n";
-        $h = strlen($hdrs);
+        $body = json_encode(['message' => $message], JSON_THROW_ON_ERROR);
 
-        return sprintf("HMSG _INBOX.x %d %d %d\r\n%s%s\r\n", $sid, $h, $h + strlen($value), $hdrs, $value);
-    }
-
-    private function kvDirectStatus(int $sid, int $code, string $description): string
-    {
-        $hdrs = "NATS/1.0 {$code} {$description}\r\nStatus: {$code}\r\n\r\n";
-        $h = strlen($hdrs);
-
-        return sprintf("HMSG _INBOX.x %d %d %d\r\n%s\r\n", $sid, $h, $h, $hdrs);
+        return sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen($body), $body);
     }
 
     /** Returns the last HPUB frame written to the transport (the createKey recreate publish). */
@@ -188,12 +181,12 @@ final class KeyValueBucket_2MutationTest extends \PHPUnit\Framework\TestCase
 
     public function testCreateKeyThrowsExactKeyExistsMessageAndCode(): void
     {
-        // First exclusive create (expected seq 0) is rejected wrong-last-sequence; get() then shows a
+        // First exclusive create (expected seq 0) is rejected wrong-last-sequence; the leader then shows a
         // live value, so the key really exists.
         $errAck = '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 4"}}';
         [$client] = $this->connectMux([
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            $this->kvDirectReply('$KV.cfg.theme', 'green', 4, 2),
+            $this->leaderReply(4, 'green'),
         ]);
         $kv = $client->jetStream()->keyValue('cfg');
 
@@ -217,7 +210,7 @@ final class KeyValueBucket_2MutationTest extends \PHPUnit\Framework\TestCase
         $putAck = '{"stream":"KV_cfg","seq":5,"duplicate":false}';
         [$client, $transport] = $this->connectMux([
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            $this->kvDirectReply('$KV.cfg.theme', 'ignored', 4, 2, 'DEL'),
+            $this->leaderReply(4, 'ignored', 'DEL'),
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($putAck), $putAck),
         ]);
 
@@ -233,13 +226,13 @@ final class KeyValueBucket_2MutationTest extends \PHPUnit\Framework\TestCase
     public function testCreateKeyRecreatesWithZeroSeqWhenTombstoneHasNoRevision(): void
     {
         // kills IncrementInteger + DecrementInteger @ 468 (the `$entry->revision ?? 0` branch):
-        // a DEL tombstone WITHOUT a Nats-Sequence header => revision null => expected seq must be 0.
+        // a DEL tombstone WITHOUT a sequence => revision null => expected seq must be 0.
         $errAck = '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence"}}';
         $putAck = '{"stream":"KV_cfg","seq":9,"duplicate":false}';
-        // A DEL tombstone with NO Nats-Sequence header => revision resolves to null -> ?? 0.
+        // A DEL tombstone with NO `seq` => revision resolves to null -> ?? 0.
         [$client, $transport] = $this->connectMux([
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            $this->kvDirectReply('$KV.cfg.theme', '', null, 2, 'DEL'),
+            $this->leaderReply(null, '', 'DEL'),
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($putAck), $putAck),
         ]);
 
@@ -253,12 +246,12 @@ final class KeyValueBucket_2MutationTest extends \PHPUnit\Framework\TestCase
     public function testCreateKeyRecreatesWithZeroSeqWhenEntryAbsent(): void
     {
         // kills IncrementInteger + DecrementInteger @ 468 (the `: 0` branch):
-        // first create fails wrong-last-seq, then get() races to a 404 (entry null) => expected seq 0.
+        // first create fails wrong-last-seq, then the leader has no message (entry null) => expected seq 0.
         $errAck = '{"error":{"code":400,"err_code":10071,"description":"wrong last sequence"}}';
         $putAck = '{"stream":"KV_cfg","seq":11,"duplicate":false}';
         [$client, $transport] = $this->connectMux([
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($errAck), $errAck),
-            $this->kvDirectStatus(2, 404, 'Message Not Found'),
+            sprintf("MSG _INBOX.b 2 %d\r\n%s\r\n", strlen(self::NO_MESSAGE), self::NO_MESSAGE),
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($putAck), $putAck),
         ]);
 

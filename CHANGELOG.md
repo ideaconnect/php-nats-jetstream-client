@@ -18,6 +18,22 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.10] - 2026-12-28
+
+### Fixed
+
+- `[bugfix]` On a replicated bucket, a call that writes could be refused right after the write it depends on, because it
+  read with Direct Get, which a replica that is a moment behind may answer (#434): `KeyValueBucket::createKey()` after a
+  `delete()` or `purge()` of the key ("Key already exists"), `ObjectStoreBucket::updateMeta()` after a `put()` of the
+  object (404 "Object not found") or for a rename onto a name that was just freed ("Cannot rename to an existing
+  object"), and `addLink()` after a `put()` of its target ("Cannot link to"). `addLink()` could also store a link to a
+  name that had just been deleted or renamed away. These calls now read from the stream's leader
+  (`$JS.API.STREAM.MSG.GET.<stream>`), which takes no more requests than before. A user who may not publish to that
+  subject, or whose account does not import it, keeps the read by Direct Get. A user who may not publish to it then
+  sees one refused request for each such read, in the error listener and in the server's log: allow the subject to get
+  the fix and to end them. On a bucket with `allow_direct: false`, `updateMeta()` and `addLink()` no longer take a meta
+  record without a name for an object, as on every other bucket.
+
 ## [2.52.9] - 2026-12-28
 
 ### Fixed
