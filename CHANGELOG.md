@@ -35,6 +35,15 @@ of the next release that names the release and the entry it corrects.
 - `[docs]` A third reason for the 503 of a pull, in note 5 of the batch fetch in the README and in the docblock of
   `diagnoseNoResponders()` (#436): on a cluster, a consumer made a moment ago can be unknown to the client's server.
   `fetchBatch()` is unchanged.
+- `[docs]` The README of 2.52.8 named only the `JetStreamException` for a KeyValue `keys()`, `listKeys()`,
+  `purgeDeletes()` or `history()` that loses its connection (#440). With `waitForReconnect: false`,
+  `reconnectEnabled: false` or `maxReconnectAttempts: 0`, and when the reconnect gives up during the call, it is a
+  `ConnectionException`, which code that catches only the `JetStreamException` misses. The README now says so. The
+  calls are unchanged.
+- `[docs]` The README now says how Object Store `updateMeta()` and `addLink()` fail while the bucket has no leader
+  (#440): right after the leader's server died with a `TimeoutException` at the end of the request timeout, and with a
+  503 once too many servers are down for a new leader. In `updateMeta()` the wait of every such call is new in 2.52.10,
+  whose entry (#434) did not say it: up to 2.52.9 only the first one waited, and the next failed at once with a 503.
 
 ## [2.52.10] - 2026-12-28
 
