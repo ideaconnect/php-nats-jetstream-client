@@ -3225,20 +3225,35 @@ final class ObjectStoreBucketTest extends TestCase
     /**
      * A connected handle of the bucket `assets` holding `big.bin` in $chunks chunks of one byte each, while its record
      * claims $chunkBytes per chunk: the record's size is not checked against the payload. A pull is answered with the
-     * next chunks, as many as its `batch` asks for (#410).
+     * next chunks, as many as its `batch` asks for (#410). Each chunk comes with the `$JS.ACK` reply subject of its
+     * delivery: the first chunk has the stream sequence 1.
      *
      * @param list<int> $pulls receives the `batch` of each pull, in order
      * @param array<int,float> $delays the seconds that pull number N (from 1) waits for its answer
      * @param array<int,int> $cutShort pull number N ends after this many chunks, with 409 Leadership Change
+     * @param list<int> $refused the pulls that meet no responder: status 503 and no chunk (#436)
+     * @param array<int,int> $sentAgain pull number N starts this many chunks back, as a consumer that started again from
+     *                                  an older position does (#436)
+     * @param bool $withDigest whether the record carries the object's digest
+     * @param-out FakeTransport $transport
      */
-    private function storeHoldingChunks(int $chunks, int $chunkBytes, array &$pulls, array $delays = [], array $cutShort = []): ObjectStoreBucket
-    {
+    private function storeHoldingChunks(
+        int $chunks,
+        int $chunkBytes,
+        array &$pulls,
+        array $delays = [],
+        array $cutShort = [],
+        array $refused = [],
+        array $sentAgain = [],
+        bool $withDigest = true,
+        ?FakeTransport &$transport = null,
+    ): ObjectStoreBucket {
         $data = self::oneByteChunks($chunks);
         $meta = $this->metaGetResponse('big.bin', [
             'nuid' => 'nuidbig',
             'size' => $chunks * $chunkBytes,
             'chunks' => $chunks,
-            'digest' => $this->digestOf($data),
+            'digest' => $withDigest ? $this->digestOf($data) : '',
         ]);
 
         $transport = new FakeTransport([
@@ -3255,7 +3270,8 @@ final class ObjectStoreBucketTest extends TestCase
         self::assertNotNull($requests);
         $sid = 0;
         $sent = 0;
-        $transport->onWrite = static function (string $bytes) use ($requests, $data, $delays, $cutShort, &$pulls, &$sid, &$sent): array {
+        $deliveries = 0;
+        $transport->onWrite = static function (string $bytes) use ($requests, $data, $delays, $cutShort, $refused, $sentAgain, &$pulls, &$sid, &$sent, &$deliveries): array {
             if (preg_match('/^SUB _INBOX\.JS\.FETCH\.\S+ (\d+)\r\n/', $bytes, $subscribed) === 1) {
                 $sid = (int) $subscribed[1];
 
@@ -3275,10 +3291,19 @@ final class ObjectStoreBucketTest extends TestCase
                 delay($delays[$number]);
             }
 
+            if (in_array($number, $refused, true)) {
+                $status = "NATS/1.0 503\r\n\r\n";
+
+                return [sprintf("HMSG _INBOX.JS.FETCH.c %d %d %d\r\n%s\r\n", $sid, strlen($status), strlen($status), $status)];
+            }
+
+            $sent -= $sentAgain[$number] ?? 0;
+
             $frames = [];
             foreach (str_split(substr($data, $sent, min($pull['batch'], $cutShort[$number] ?? $pull['batch']))) as $chunk) {
-                $frames[] = "MSG _INBOX.JS.FETCH.c {$sid} 1\r\n{$chunk}\r\n";
                 ++$sent;
+                ++$deliveries;
+                $frames[] = "MSG _INBOX.JS.FETCH.c {$sid} \$JS.ACK.OBJ_assets.EPHDL.1.{$sent}.{$deliveries}.0.0 1\r\n{$chunk}\r\n";
             }
 
             if (isset($cutShort[$number])) {
@@ -3372,6 +3397,83 @@ final class ObjectStoreBucketTest extends TestCase
 
         self::assertSame(self::oneByteChunks(20), $store->get('big.bin')->await()?->data);
         self::assertSame([4, 8, 13], $pulls);
+    }
+
+    /**
+     * On a cluster, a pull can meet no responder for the consumer that was just made (#436). It is sent again, ten times
+     * in all. Each attempt is timed on its own: the pauses say nothing about the link, so the pull after the served one
+     * asks for twice as much.
+     */
+    public function testADownloadSendsARefusedPullAgainUntilItIsServed(): void
+    {
+        $pulls = [];
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls, refused: range(1, 9));
+
+        self::assertSame(self::oneByteChunks(20), $store->get('big.bin')->await()?->data);
+        self::assertSame([...array_fill(0, 10, 4), 8, 8], $pulls);
+    }
+
+    /** @return iterable<string, array{int, list<int>}> the first refused pull, the pulls that are sent */
+    public static function refusedDownloadPulls(): iterable
+    {
+        yield 'from the first pull' => [1, array_fill(0, 10, 4)];
+        yield 'from the second pull, after a served one' => [2, [4, ...array_fill(0, 10, 8)]];
+    }
+
+    /**
+     * The tenth 503 in a row reaches the caller, after 1.35 s of pauses, and the consumer is deleted (#436). More pulls
+     * are refused than the download may send.
+     *
+     * @param list<int> $expected
+     */
+    #[DataProvider('refusedDownloadPulls')]
+    public function testADownloadWhosePullIsRefusedTenTimesFailsWithThe503(int $firstRefused, array $expected): void
+    {
+        $pulls = [];
+        $transport = null;
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls, refused: range($firstRefused, $firstRefused + 19), transport: $transport);
+        $startedAt = hrtime(true);
+
+        try {
+            $store->get('big.bin')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(503, $e->getCode());
+        }
+
+        // Only a lower bound: a loaded machine makes it longer.
+        self::assertGreaterThanOrEqual(1.2, (hrtime(true) - $startedAt) / 1e9);
+        self::assertSame($expected, $pulls);
+        self::assertSame(1, substr_count(implode('', $transport->writes), 'PUB $JS.API.CONSUMER.DELETE.OBJ_assets.EPHDL '));
+    }
+
+    /** The attempts are counted for each pull: ten refusals in all, five before and five after a served pull (#436). */
+    public function testADownloadCountsTheRefusalsAnewAfterAServedPull(): void
+    {
+        $pulls = [];
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls, refused: [...range(1, 5), ...range(7, 11)]);
+
+        self::assertSame(self::oneByteChunks(20), $store->get('big.bin')->await()?->data);
+        self::assertSame([...array_fill(0, 6, 4), ...array_fill(0, 7, 8)], $pulls);
+    }
+
+    /**
+     * A consumer that started again from an older position sends chunks a second time, as after its server was killed
+     * (#436). Each chunk reaches the callback once, told by its stream sequence, and the next pull asks for what is still
+     * missing. The record has no digest, so nothing else would notice a chunk handed over twice.
+     */
+    public function testADownloadHandsAChunkThatIsSentAgainToTheCallbackOnce(): void
+    {
+        $pulls = [];
+        $store = $this->storeHoldingChunks(20, 131_072, $pulls, refused: [2], sentAgain: [3 => 2], withDigest: false);
+
+        $received = [];
+        $store->getToCallback('big.bin', static function (string $chunk) use (&$received): void {
+            $received[] = $chunk;
+        })->await();
+
+        self::assertSame(str_split(self::oneByteChunks(20)), $received);
+        self::assertSame([4, 8, 8, 10], $pulls);
     }
 
     /** @return iterable<string, array{int, int, int}> batch, nanoseconds, the next batch */

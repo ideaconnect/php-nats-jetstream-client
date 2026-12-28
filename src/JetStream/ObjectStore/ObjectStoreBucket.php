@@ -88,6 +88,21 @@ final class ObjectStoreBucket
     private const META_WRITE_RETRY_DELAY_S = 0.02;
 
     /**
+     * How many times a download sends a pull that meets no responder (503) before the 503 reaches the caller. On a
+     * cluster, the server of a consumer made a moment ago answers the create and announces the pull subject over two
+     * route connections, so the client's server can pass the answer on before it knows who serves the pull (#436). The
+     * count starts again after a pull that was served.
+     */
+    private const DOWNLOAD_PULL_ATTEMPTS = 10;
+
+    /**
+     * Base pause after a pull refused with 503, in seconds, multiplied by the number of the attempt: 1.35 s of pauses in
+     * all. A lost packet between two servers holds the announcement back until TCP sends it again, and a route that was
+     * cut was measured to be back after about 1.02 s (#436).
+     */
+    private const DOWNLOAD_PULL_RETRY_DELAY_S = 0.03;
+
+    /**
      * Default idle-heartbeat (ns) requested by {@see watch()} so the missed-heartbeat watchdog arms
      * (#113 parity with {@see \IDCT\NATS\JetStream\KeyValue\KeyValueBucket::WATCH_IDLE_HEARTBEAT_NS}):
      * a silent or reaped watch consumer then surfaces a "not active" error instead of hanging forever,
@@ -1066,6 +1081,7 @@ final class ObjectStoreBucket
 
         $remaining = $expected;
         $received = 0;
+        $lastSequence = 0;
 
         $consumerName = null;
         try {
@@ -1091,6 +1107,7 @@ final class ObjectStoreBucket
 
             $consumerName = $consumer->name;
             $pullSize = DownloadBatchSize::first($info->size, $expected);
+            $refusedPulls = 0;
 
             while ($remaining > 0) {
                 $batch = min($pullSize, $remaining);
@@ -1109,13 +1126,33 @@ final class ObjectStoreBucket
                         break;
                     }
 
-                    throw $e;
+                    // No responder for the pull: nothing was delivered, so the same pull can be sent again (#436).
+                    if ($e->getCode() !== 503 || ++$refusedPulls >= self::DOWNLOAD_PULL_ATTEMPTS) {
+                        throw $e;
+                    }
+
+                    delay(self::DOWNLOAD_PULL_RETRY_DELAY_S * $refusedPulls);
+
+                    continue;
                 }
+
+                $refusedPulls = 0;
 
                 // Taken before the chunks are handed over: how long the callback takes says nothing about the link.
                 $pullSize = DownloadBatchSize::next($batch, (int) (hrtime(true) - $askedAt));
 
                 foreach ($messages as $message) {
+                    // A consumer whose server was killed can start again from an older position and send chunks a
+                    // second time (#436): a chunk that is not past the last one is skipped.
+                    $sequence = JsMessageMetadata::fromMessage($message)?->streamSequence;
+                    if ($sequence !== null) {
+                        if ($sequence <= $lastSequence) {
+                            continue;
+                        }
+
+                        $lastSequence = $sequence;
+                    }
+
                     hash_update($hashContext, $message->payload);
                     $onChunk($message->payload);
                     ++$received;
@@ -1126,7 +1163,7 @@ final class ObjectStoreBucket
                 // on the wire when the pull's window ends are lost, though: the consumer does not send them again, and
                 // the completeness check below reports them. The empty case surfaces as a 408 above and breaks the
                 // loop.
-                $remaining -= count($messages);
+                $remaining = $expected - $received;
             }
         } finally {
             if ($consumerName !== null && $consumerName !== '') {
