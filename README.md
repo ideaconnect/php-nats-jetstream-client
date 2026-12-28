@@ -1450,7 +1450,7 @@ $client->disconnect()->await();
 
 #### An object read right after a write
 
-`info()`, `get()`, `getToCallback()` and `list()` read the object's record with Direct Get, so right after a write they can be behind, as Key-Value reads can ([A read right after a write](#a-read-right-after-a-write)). On a bucket with `num_replicas` above 1, `info()` and `get()` right after a `put()` can return `null`. Right after an overwrite or a `delete()` they can still find the older record, and `get()` can then fail with `Incomplete object download`, because that record's chunks are purged already. For the same reason `updateMeta()` of an object that was just stored can fail with code 404, and `addLink()` to it with "Cannot link to" ([#434](https://github.com/ideaconnect/php-nats-jetstream-client/issues/434)). Nothing is lost, and the same call works a moment later. `put()` returns the `ObjectInfo` it stored, so no read is needed for that.
+`info()`, `get()`, `getToCallback()` and `list()` read the object's record with Direct Get, so right after a write they can be behind, as Key-Value reads can ([A read right after a write](#a-read-right-after-a-write)). On a bucket with `num_replicas` above 1, `info()` and `get()` right after a `put()` can return `null`. Right after an overwrite or a `delete()` they can still find the older record, and `get()` can then fail with `Incomplete object download`, because that record's chunks are purged already. For the same reason `updateMeta()` of an object that was just stored can fail with code 404, and `addLink()` to it with "Cannot link to" ([#434](https://github.com/ideaconnect/php-nats-jetstream-client/issues/434)). A rename onto a name that was just deleted or renamed away can be refused with "Cannot rename to an existing object". Nothing is lost, and the same call works a moment later. `put()` returns the `ObjectInfo` it stored, so no read is needed for that.
 
 _Measured once for #429, as for Key-Value; not covered by a test of this repository._
 
@@ -2546,7 +2546,7 @@ be answered by any replica. The server returns the stored message directly: the 
 body and the stream/sequence/subject/timestamp travel as `Nats-*` headers (preserved on `rawHeaders`).
 A miss is raised as a `JetStreamException` (for example `404 Message Not Found`).
 
-That replica can be a moment behind the stream leader, so a Direct Get right after your own acknowledged
+The replica that answers can be a moment behind the stream leader, so a Direct Get right after your own acknowledged
 publish can still miss the message (404), or answer with an older message of the subject. The NATS
 specification says so (ADR-31), and it holds for every call that reads this way: the methods here,
 `counterValue()`, KeyValue `get()` and `getAll()`, Object Store `info()`, `get()`, `getToCallback()` and
