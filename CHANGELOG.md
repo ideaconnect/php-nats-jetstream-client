@@ -35,6 +35,13 @@ of the next release that names the release and the entry it corrects.
   10164 pauses before it tries again, longer after each refused write, so it can take up to 0.9 s longer when others
   write the same name.
 
+### Testing & CI
+
+- `[docs]` `TestResourceScopeTest::testTheDeadlineIsSharedAndFiresWithNothingElseOnTheLoop` could miss its 0.55 s
+  bound on a busy machine or CI runner (#432). The class of the failure that `close()` throws is now loaded before the
+  time is taken, the scope gets 1.0 s instead of 0.3 s, and the test accepts 0.98 to 1.5 s: one shared deadline ends at
+  1.0 s, two would end at 2.0 s. The client is unchanged.
+
 ## [2.52.5] - 2026-12-27
 
 ### Fixed
