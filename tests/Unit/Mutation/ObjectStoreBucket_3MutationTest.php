@@ -72,6 +72,12 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
         return '{"error":{"code":404,"description":"message not found"}}';
     }
 
+    /** STREAM.MSG.GET reply frame carrying the JSON $body, as updateMeta() reads a name. */
+    private function leaderReply(string $body): string
+    {
+        return sprintf("MSG _INBOX.x 1 %d\r\n%s\r\n", strlen($body), $body);
+    }
+
     /** Direct Get reply (HMSG) whose body is the raw meta JSON, as info()/get() read it. */
     private function directMetaReply(string $envelope, int $sid, int $seq = 2): string
     {
@@ -358,7 +364,7 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
     {
         $client = $this->connectedClient([]);
         $this->muxServer($this->requireTransport(), [
-            ['DIRECT.GET', $this->directStatusReply(1, 404, 'Message Not Found')], // info() -> not found
+            ['STREAM.MSG.GET', $this->leaderReply($this->notFound())], // the leader -> not found
         ]);
 
         try {
@@ -381,7 +387,7 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
 
         $client = $this->connectedClient([]);
         $this->muxServer($this->requireTransport(), [
-            ['DIRECT.GET', $this->directMetaReply($meta, 1)], // info('logo.txt') -> exists
+            ['STREAM.MSG.GET', $this->leaderReply($meta)], // logo.txt -> exists
         ]);
 
         // kills MethodCallRemoval @ 802
@@ -407,7 +413,7 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
 
         $client = $this->connectedClient([]);
         $this->muxServer($this->requireTransport(), [
-            ['DIRECT.GET', $this->directMetaReply($meta, 1)],                                                                                        // info('logo.txt')
+            ['STREAM.MSG.GET', $this->leaderReply($meta)],                                                                                                  // logo.txt
             ['$O.assets.M.' . $this->encodeName('logo.txt'), sprintf("MSG _INBOX.c 2 %d\r\n%s\r\n", strlen($this->pubAck(8)), $this->pubAck(8))], // publishMeta ack
         ]);
 
@@ -437,8 +443,8 @@ final class ObjectStoreBucket_3MutationTest extends TestCase
 
         $client = $this->connectedClient([]);
         $this->muxServer($this->requireTransport(), [
-            ['DIRECT.GET', $this->directMetaReply($meta, 1)],                      // info('logo.txt') -> exists (first Direct Get)
-            ['DIRECT.GET', $this->directStatusReply(2, 404, 'Message Not Found')], // info('brand.txt') clash -> free (second Direct Get)
+            ['STREAM.MSG.GET', $this->leaderReply($meta)],                      // logo.txt -> exists (first read)
+            ['STREAM.MSG.GET', $this->leaderReply($this->notFound())], // brand.txt clash -> free (second read)
             ['$O.assets.M.' . $this->encodeName('brand.txt'), sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($this->pubAck(8)), $this->pubAck(8))], // publishMeta('brand.txt') ack
             ['$O.assets.M.' . $this->encodeName('logo.txt'), sprintf("MSG _INBOX.d 4 %d\r\n%s\r\n", strlen($this->pubAck(9)), $this->pubAck(9))],  // publishMeta(old tombstone) ack
         ]);

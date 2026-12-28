@@ -1028,8 +1028,8 @@ final class ObjectStoreBucketTest extends TestCase
         $this->muxReplies($transport, [
             // Name-free check (STREAM.MSG.GET): no existing object under "shortcut".
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
-            // Target check (Direct Get): "real.bin" exists and is a live stored object.
-            $this->directMetaReply('real.bin', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')], 2),
+            // Target check (STREAM.MSG.GET): "real.bin" exists and is a live stored object.
+            $this->jsonReply($this->metaGetResponse('real.bin', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')])),
             sprintf("MSG _INBOX.b 3 %d\r\n%s\r\n", strlen($this->pubAck(3)), $this->pubAck(3)),
         ]);
 
@@ -1096,7 +1096,7 @@ final class ObjectStoreBucketTest extends TestCase
             // Name check: "latest" currently holds a LINK -> allowed to re-point.
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($existingLink), $existingLink),
             // Target check: v2.bin is a live stored object.
-            $this->directMetaReply('v2.bin', ['nuid' => 'n2', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('two')], 2),
+            $this->jsonReply($this->metaGetResponse('v2.bin', ['nuid' => 'n2', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('two')])),
             sprintf("MSG _INBOX.b 3 %d\r\n%s\r\n", strlen($this->pubAck(9)), $this->pubAck(9)),
         ]);
 
@@ -1292,7 +1292,7 @@ final class ObjectStoreBucketTest extends TestCase
         $lookup = $stored === null
             ? $this->notFound()
             : json_encode(['message' => ['seq' => 2, 'data' => base64_encode($stored)]], JSON_THROW_ON_ERROR);
-        $target = $this->directMetaReply('real.bin', ['nuid' => self::TARGET_NUID, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')], 1);
+        $target = $this->jsonReply($this->metaGetResponse('real.bin', ['nuid' => self::TARGET_NUID, 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')]));
 
         return [$this->jsonReply($lookup), ...($method === 'addLink' ? [$target] : []), $this->jsonReply($this->pubAck(3))];
     }
@@ -1334,12 +1334,12 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            // Case 1: name free (STREAM.MSG.GET 404), target deleted (Direct Get).
+            // Case 1: name free (STREAM.MSG.GET 404), target deleted.
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
-            $this->directMetaReply('gone.bin', ['nuid' => 'n1', 'deleted' => true], 2),
+            $this->jsonReply($this->metaGetResponse('gone.bin', ['nuid' => 'n1', 'deleted' => true])),
             // Case 2: name free, target is itself a link.
             sprintf("MSG _INBOX.b 3 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
-            $this->directMetaReply('alias.bin', ['nuid' => '', 'options' => ['link' => ['bucket' => 'assets', 'name' => 'real.bin']]], 4),
+            $this->jsonReply($this->metaGetResponse('alias.bin', ['nuid' => '', 'options' => ['link' => ['bucket' => 'assets', 'name' => 'real.bin']]])),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -1379,7 +1379,7 @@ final class ObjectStoreBucketTest extends TestCase
         // so it replies with a 503 no-responders status (echoed on the captured mux reply-to).
         $this->muxReplies($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($this->notFound()), $this->notFound()),
-            $this->directMetaReply('real.bin', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')], 2),
+            $this->jsonReply($this->metaGetResponse('real.bin', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('abc')])),
             'HMSG _INBOX.b 3 ' . strlen($status) . ' ' . strlen($status) . "\r\n" . $status . "\r\n",
         ]);
 
@@ -1446,10 +1446,10 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            // info('logo.txt') Direct Get -> existing object on nuid n1.
-            $this->directMetaReply('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old'), 'metadata' => ['team' => 'design']], 1),
-            // info('brand.txt') clash check Direct Get -> 404 (target free).
-            $this->directStatusReply(2, 404, 'Message Not Found'),
+            // logo.txt at the leader -> existing object on nuid n1.
+            $this->jsonReply($this->metaGetResponse('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old'), 'metadata' => ['team' => 'design']])),
+            // brand.txt clash check at the leader -> 404 (target free).
+            $this->jsonReply($this->notFound()),
             // publishMeta('brand.txt') ack.
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($this->pubAck(8)), $this->pubAck(8)),
             // publishMeta('logo.txt' tombstone) ack.
@@ -1484,7 +1484,7 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            $this->directMetaReply('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old'), 'metadata' => ['team' => 'design']], 1),
+            $this->jsonReply($this->metaGetResponse('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old'), 'metadata' => ['team' => 'design']])),
             sprintf("MSG _INBOX.c 2 %d\r\n%s\r\n", strlen($this->pubAck(8)), $this->pubAck(8)),
         ]);
 
@@ -1516,19 +1516,19 @@ final class ObjectStoreBucketTest extends TestCase
         . '"bucket":"assets","nuid":"n1","size":3,"chunks":1,"mtime":"0001-01-01T00:00:00Z","digest":"SHA-256=abc",'
         . '"x_unknown":{"tier":1,"tags":["a"]}}';
 
-    /** @return iterable<string, array{bool}> */
+    /** @return iterable<string, array{bool}> whether the leader refuses updateMeta()'s reads */
     public static function metaRecordReads(): iterable
     {
-        yield 'Direct Get' => [false];
-        yield '503, then STREAM.MSG.GET' => [true];
+        yield 'the leader' => [false];
+        yield 'the leader refuses, then Direct Get' => [true];
     }
 
     /** @return iterable<string, array{string, array<string,string>, bool}> */
     public static function linkRecords(): iterable
     {
-        foreach (self::metaRecordReads() as $read => [$leaderRead]) {
-            yield 'object link, ' . $read => [self::STORED_LINK, ['bucket' => 'assets', 'name' => 'real.bin'], $leaderRead];
-            yield 'bucket link, ' . $read => [self::STORED_BUCKET_LINK, ['bucket' => 'other-bucket'], $leaderRead];
+        foreach (self::metaRecordReads() as $read => [$leaderRefused]) {
+            yield 'object link, ' . $read => [self::STORED_LINK, ['bucket' => 'assets', 'name' => 'real.bin'], $leaderRefused];
+            yield 'bucket link, ' . $read => [self::STORED_BUCKET_LINK, ['bucket' => 'other-bucket'], $leaderRefused];
         }
     }
 
@@ -1544,10 +1544,10 @@ final class ObjectStoreBucketTest extends TestCase
      * options.link and every other field, and gets no chunk size.
      */
     #[DataProvider('metaRecordReads')]
-    public function testUpdateMetaOfALinkKeepsItsRecord(bool $leaderRead): void
+    public function testUpdateMetaOfALinkKeepsItsRecord(bool $leaderRefused): void
     {
         $since = time();
-        [$info, $published] = $this->updateStoredMeta(self::STORED_LINK, 'shortcut', null, ['team' => 'brand'], $leaderRead);
+        [$info, $published] = $this->updateStoredMeta(self::STORED_LINK, 'shortcut', null, ['team' => 'brand'], $leaderRefused);
 
         self::assertSame(['shortcut'], array_keys($published));
         self::assertPublishedRecord(self::STORED_LINK, ['metadata' => ['team' => 'brand']], $published['shortcut'], $since);
@@ -1560,10 +1560,10 @@ final class ObjectStoreBucketTest extends TestCase
      * @param array<string,string> $link
      */
     #[DataProvider('linkRecords')]
-    public function testUpdateMetaRenamesALinkAsALink(string $stored, array $link, bool $leaderRead): void
+    public function testUpdateMetaRenamesALinkAsALink(string $stored, array $link, bool $leaderRefused): void
     {
         $since = time();
-        [$info, $published] = $this->updateStoredMeta($stored, 'shortcut', 'alias', null, $leaderRead);
+        [$info, $published] = $this->updateStoredMeta($stored, 'shortcut', 'alias', null, $leaderRefused);
 
         self::assertSame(['alias', 'shortcut'], array_keys($published));
         self::assertPublishedRecord($stored, ['name' => 'alias'], $published['alias'], $since);
@@ -1575,10 +1575,10 @@ final class ObjectStoreBucketTest extends TestCase
      * handle's is another one) and an unknown field go back as they were (#404).
      */
     #[DataProvider('metaRecordReads')]
-    public function testUpdateMetaRenameChangesOnlyTheNameAndTheTime(bool $leaderRead): void
+    public function testUpdateMetaRenameChangesOnlyTheNameAndTheTime(bool $leaderRefused): void
     {
         $since = time();
-        [$info, $published] = $this->updateStoredMeta(self::STORED_OBJECT, 'logo.txt', 'brand.txt', null, $leaderRead);
+        [$info, $published] = $this->updateStoredMeta(self::STORED_OBJECT, 'logo.txt', 'brand.txt', null, $leaderRefused);
 
         self::assertPublishedRecord(self::STORED_OBJECT, ['name' => 'brand.txt'], $published['brand.txt'], $since);
         self::assertSame('The company logo', $info->description);
@@ -1588,10 +1588,10 @@ final class ObjectStoreBucketTest extends TestCase
      * New metadata replaces the whole bag, and nothing else of the record (#404).
      */
     #[DataProvider('metaRecordReads')]
-    public function testUpdateMetaReplacesTheMetadataBagAndNothingElse(bool $leaderRead): void
+    public function testUpdateMetaReplacesTheMetadataBagAndNothingElse(bool $leaderRefused): void
     {
         $since = time();
-        [, $published] = $this->updateStoredMeta(self::STORED_OBJECT, 'logo.txt', null, ['owner' => 'brand'], $leaderRead);
+        [, $published] = $this->updateStoredMeta(self::STORED_OBJECT, 'logo.txt', null, ['owner' => 'brand'], $leaderRefused);
 
         self::assertPublishedRecord(self::STORED_OBJECT, ['metadata' => ['owner' => 'brand']], $published['logo.txt'], $since);
     }
@@ -1675,7 +1675,7 @@ final class ObjectStoreBucketTest extends TestCase
 
     /**
      * Runs updateMeta() of $name, on a handle with a chunk size of 4096, against a store that holds the JSON text
-     * $stored as the record of $name: read with a Direct Get, or with $leaderRead with STREAM.MSG.GET after a 503. A
+     * $stored as the record of $name: read with STREAM.MSG.GET, or with $leaderRefused with a Direct Get after a 503. A
      * new name has no record, and every publish is acked. The replies go out in request order, so a second read of
      * the record would take the place of an ack.
      *
@@ -1687,17 +1687,17 @@ final class ObjectStoreBucketTest extends TestCase
         string $name,
         ?string $newName = null,
         ?array $metadata = null,
-        bool $leaderRead = false,
+        bool $leaderRefused = false,
     ): array {
         $reply = static fn(string $body): string => sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($body), $body);
         $envelope = json_encode(['message' => ['seq' => 2, 'data' => base64_encode($stored)]], JSON_THROW_ON_ERROR);
         $unavailable = $this->directStatusReply(1, 503, 'No Responders');
 
-        $replies = $leaderRead ? [$unavailable, $reply($envelope)] : [$this->directReplyFromEnvelope($envelope, 1)];
+        $replies = $leaderRefused ? [$unavailable, $this->directReplyFromEnvelope($envelope, 1)] : [$reply($envelope)];
         if ($newName !== null && $newName !== $name) {
-            $free = $leaderRead
-                ? [$unavailable, $reply($this->notFound())]
-                : [$this->directStatusReply(1, 404, 'Message Not Found')];
+            $free = $leaderRefused
+                ? [$unavailable, $this->directStatusReply(1, 404, 'Message Not Found')]
+                : [$reply($this->notFound())];
             $replies = [...$replies, ...$free];
         }
 
@@ -4393,7 +4393,7 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            $this->directReplyFromEnvelope($meta, 1), // info('gone.txt') -> deleted tombstone
+            $this->jsonReply($meta), // the leader: deleted tombstone
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -4414,7 +4414,7 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            $this->directStatusReply(1, 404, 'Message Not Found'), // info() -> 404 (null)
+            $this->jsonReply($this->notFound()), // the leader -> 404
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -4435,10 +4435,10 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            // info('logo.txt') -> found
-            $this->directMetaReply('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')], 1),
-            // info('brand.txt') clash check -> found and not deleted
-            $this->directMetaReply('brand.txt', ['nuid' => 'n2', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')], 2),
+            // logo.txt at the leader -> found
+            $this->jsonReply($this->metaGetResponse('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])),
+            // brand.txt clash check -> found and not deleted
+            $this->jsonReply($this->metaGetResponse('brand.txt', ['nuid' => 'n2', 'size' => 5, 'chunks' => 1, 'digest' => $this->digestOf('hello')])),
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
@@ -4748,10 +4748,10 @@ final class ObjectStoreBucketTest extends TestCase
             "PONG\r\n",
         ]);
         $this->muxReplies($transport, [
-            // info('logo.txt') -> found
-            $this->directMetaReply('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')], 1),
-            // info('brand.txt') clash check -> found but DELETED
-            $this->directMetaReply('brand.txt', ['nuid' => '', 'size' => 0, 'chunks' => 0, 'digest' => '', 'deleted' => true], 2),
+            // logo.txt at the leader -> found
+            $this->jsonReply($this->metaGetResponse('logo.txt', ['nuid' => 'n1', 'size' => 3, 'chunks' => 1, 'digest' => $this->digestOf('old')])),
+            // brand.txt clash check -> found but DELETED
+            $this->jsonReply($this->metaGetResponse('brand.txt', ['nuid' => '', 'size' => 0, 'chunks' => 0, 'digest' => '', 'deleted' => true])),
             // publishMeta('brand.txt') ack
             sprintf("MSG _INBOX.c 3 %d\r\n%s\r\n", strlen($this->pubAck(8)), $this->pubAck(8)),
             // publishMeta('logo.txt' tombstone) ack
@@ -5041,9 +5041,16 @@ final class ObjectStoreBucketTest extends TestCase
             self::assertSame(500, $e->getCode());
         }
 
-        $writes = implode('', $transport->writes);
-        self::assertStringNotContainsString('DIRECT.GET', $writes, 'the target lookup must never run after the failed guard');
-        self::assertStringNotContainsString('HPUB $O.assets.M.', $writes, 'no link meta may be published after the failed guard');
+        self::assertSame(
+            ['$JS.API.STREAM.MSG.GET.OBJ_assets'],
+            self::jetStreamApiRequestSubjects($transport),
+            'the target lookup must never run after the failed guard',
+        );
+        self::assertStringNotContainsString(
+            'HPUB $O.assets.M.',
+            implode('', $transport->writes),
+            'no link meta may be published after the failed guard',
+        );
     }
 
     /**
@@ -7054,11 +7061,11 @@ final class ObjectStoreBucketTest extends TestCase
      * The meta write of updateMeta() expects the revision that was read, with either read, and keeps its rollup.
      */
     #[DataProvider('metaRecordReads')]
-    public function testUpdateMetaWritesOverTheRevisionItRead(bool $leaderRead): void
+    public function testUpdateMetaWritesOverTheRevisionItRead(bool $leaderRefused): void
     {
         $log = [];
         [$store, $transport] = $this->metaStore(
-            self::reads('logo.txt', $leaderRead, 4, self::metaOf('logo.txt')) + ['write logo.txt' => [$this->pubAck(8)]],
+            self::reads('logo.txt', $leaderRefused, 4, self::metaOf('logo.txt')) + ['write logo.txt' => [$this->pubAck(8)]],
             $log,
         );
 
@@ -7076,23 +7083,24 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
-     * A refused write is answered by a read from the leader, and the change goes onto the newer record: its NUID, size
-     * and digest, with the new metadata in place of its bag. The Direct Get goes on answering with the old record.
+     * A refused write is answered by another read from the leader, and the change goes onto the newer record: its NUID,
+     * size and digest, with the new metadata in place of its bag. A Direct Get would go on answering with the old record.
      */
     #[DataProvider('wrongLastSequence')]
     public function testUpdateMetaAppliesTheChangeToTheNewerRecordAfterARefusedWrite(string $refusal): void
     {
         $newer = self::metaOf('logo.txt', ['nuid' => 'n2', 'size' => 6, 'digest' => 'SHA-256=new', 'metadata' => ['by' => 'put']]);
+        $old = self::metaOf('logo.txt', ['metadata' => ['team' => 'design']]);
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt', ['metadata' => ['team' => 'design']]))],
-            'leader logo.txt' => [self::leaderAt(9, $newer)],
+            'direct logo.txt' => [self::directAt(4, $old)],
+            'leader logo.txt' => [self::leaderAt(4, $old), self::leaderAt(9, $newer)],
             'write logo.txt' => [$refusal, $this->pubAck(10)],
         ], $log);
 
         $info = $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
 
-        self::assertSame(['direct logo.txt', 'write logo.txt', 'leader logo.txt', 'write logo.txt'], $log);
+        self::assertSame(['leader logo.txt', 'write logo.txt', 'leader logo.txt', 'write logo.txt'], $log);
         self::assertSame(['logo.txt over 4: n1', 'logo.txt over 9: n2'], $this->metaWrites($transport));
         $written = json_decode($this->publishedMeta($transport)[1][1], true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($written);
@@ -7118,8 +7126,7 @@ final class ObjectStoreBucketTest extends TestCase
     {
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
-            'leader logo.txt' => [$leader],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt')), $leader],
             'write logo.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(10)],
         ], $log);
 
@@ -7190,7 +7197,7 @@ final class ObjectStoreBucketTest extends TestCase
     {
         $log = [];
         [$store] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
             'write logo.txt' => [self::MAXIMUM_BYTES, $this->pubAck(10)],
         ], $log);
 
@@ -7201,7 +7208,7 @@ final class ObjectStoreBucketTest extends TestCase
             self::assertSame(10077, $e->getErrCode());
         }
 
-        self::assertSame(['direct logo.txt', 'write logo.txt'], $log);
+        self::assertSame(['leader logo.txt', 'write logo.txt'], $log);
     }
 
     /**
@@ -7209,12 +7216,12 @@ final class ObjectStoreBucketTest extends TestCase
      * revision of the record that was renamed.
      */
     #[DataProvider('metaRecordReads')]
-    public function testUpdateMetaRenameExpectsNoMessageUnderAFreeName(bool $leaderRead): void
+    public function testUpdateMetaRenameExpectsNoMessageUnderAFreeName(bool $leaderRefused): void
     {
         $log = [];
         [$store, $transport] = $this->metaStore(
-            self::reads('logo.txt', $leaderRead, 4, self::metaOf('logo.txt'))
-            + self::reads('brand.txt', $leaderRead)
+            self::reads('logo.txt', $leaderRefused, 4, self::metaOf('logo.txt'))
+            + self::reads('brand.txt', $leaderRefused)
             + ['write brand.txt' => [$this->pubAck(20)], 'write logo.txt' => [$this->pubAck(21)]],
             $log,
         );
@@ -7230,10 +7237,10 @@ final class ObjectStoreBucketTest extends TestCase
      */
     public static function lastMessagesOfAFreeName(): iterable
     {
-        foreach (self::metaRecordReads() as $read => [$leaderRead]) {
-            yield 'a tombstone, ' . $read => [$leaderRead, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]), ''];
-            yield "the server's delete marker, " . $read => [$leaderRead, '', "Nats-Marker-Reason: MaxAge\r\n"];
-            yield 'a message that is no record, ' . $read => [$leaderRead, 'not a record', ''];
+        foreach (self::metaRecordReads() as $read => [$leaderRefused]) {
+            yield 'a tombstone, ' . $read => [$leaderRefused, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]), ''];
+            yield "the server's delete marker, " . $read => [$leaderRefused, '', "Nats-Marker-Reason: MaxAge\r\n"];
+            yield 'a message that is no record, ' . $read => [$leaderRefused, 'not a record', ''];
         }
     }
 
@@ -7243,12 +7250,12 @@ final class ObjectStoreBucketTest extends TestCase
      * @param array<string,mixed>|string $body
      */
     #[DataProvider('lastMessagesOfAFreeName')]
-    public function testUpdateMetaRenameExpectsTheLastMessageUnderAFreeName(bool $leaderRead, array|string $body, string $headers): void
+    public function testUpdateMetaRenameExpectsTheLastMessageUnderAFreeName(bool $leaderRefused, array|string $body, string $headers): void
     {
         $log = [];
         [$store, $transport] = $this->metaStore(
-            self::reads('logo.txt', $leaderRead, 4, self::metaOf('logo.txt'))
-            + self::reads('brand.txt', $leaderRead, 7, $body, $headers)
+            self::reads('logo.txt', $leaderRefused, 4, self::metaOf('logo.txt'))
+            + self::reads('brand.txt', $leaderRefused, 7, $body, $headers)
             + ['write brand.txt' => [$this->pubAck(20)], 'write logo.txt' => [$this->pubAck(21)]],
             $log,
         );
@@ -7266,10 +7273,8 @@ final class ObjectStoreBucketTest extends TestCase
     {
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
-            'direct brand.txt' => [self::directAt(7, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]))],
             'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
-            'leader brand.txt' => ['{"error":{"code":404,"err_code":10037,"description":"no message found"}}'],
+            'leader brand.txt' => [self::leaderAt(7, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true])), self::NO_MESSAGE],
             'write brand.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(20)],
             'write logo.txt' => [$this->pubAck(21)],
         ], $log);
@@ -7290,10 +7295,9 @@ final class ObjectStoreBucketTest extends TestCase
     {
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
             'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
             'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
-            'leader brand.txt' => [self::leaderAt(12, self::metaOf('brand.txt', ['nuid' => 'n2']))],
+            'leader brand.txt' => [self::NO_MESSAGE, self::leaderAt(12, self::metaOf('brand.txt', ['nuid' => 'n2']))],
             'write brand.txt' => [self::WRONG_LAST_SEQUENCE, $this->pubAck(20)],
             'write logo.txt' => [$this->pubAck(21)],
         ], $log);
@@ -7309,17 +7313,15 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
-     * Both names change before the write and the new one stays free: the second try reads both from the leader, and
+     * Both names change before the write and the new one stays free: the second try reads both again, and
      * the newer record of the old name is the one renamed.
      */
     public function testUpdateMetaRenameTakesTheNewerRecordOfTheOldName(): void
     {
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
-            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
-            'leader logo.txt' => [self::leaderAt(9, self::metaOf('logo.txt', ['nuid' => 'n2', 'metadata' => ['by' => 'put']]))],
-            'leader brand.txt' => [self::leaderAt(12, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt')), self::leaderAt(9, self::metaOf('logo.txt', ['nuid' => 'n2', 'metadata' => ['by' => 'put']]))],
+            'leader brand.txt' => [self::NO_MESSAGE, self::leaderAt(12, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]))],
             'write brand.txt' => [self::WRONG_LAST_SEQUENCE_CONSTANT, $this->pubAck(20)],
             'write logo.txt' => [$this->pubAck(21)],
         ], $log);
@@ -7327,7 +7329,7 @@ final class ObjectStoreBucketTest extends TestCase
         $info = $store->updateMeta('logo.txt', 'brand.txt')->await();
 
         self::assertSame(
-            ['direct logo.txt', 'direct brand.txt', 'write brand.txt', 'leader logo.txt', 'leader brand.txt', 'write brand.txt', 'write logo.txt'],
+            ['leader logo.txt', 'leader brand.txt', 'write brand.txt', 'leader logo.txt', 'leader brand.txt', 'write brand.txt', 'write logo.txt'],
             $log,
         );
         self::assertSame(
@@ -7355,10 +7357,9 @@ final class ObjectStoreBucketTest extends TestCase
     {
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
-            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
-            // What a delete() of the new name would look up before it purges.
-            'leader brand.txt' => [self::leaderAt(20, self::metaOf('brand.txt'))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            // Free at the first read. Then what a delete() of the new name would look up before it purges.
+            'leader brand.txt' => [self::NO_MESSAGE, self::leaderAt(20, self::metaOf('brand.txt'))],
             'write brand.txt' => [$this->pubAck(20), $this->pubAck(22)],
             'write logo.txt' => [$refusal],
         ], $log);
@@ -7375,7 +7376,7 @@ final class ObjectStoreBucketTest extends TestCase
             $this->metaWrites($transport),
         );
         self::assertSame([], $this->purgedNuids($transport));
-        self::assertSame(['direct logo.txt', 'direct brand.txt', 'write brand.txt', 'write logo.txt', 'write brand.txt'], $log);
+        self::assertSame(['leader logo.txt', 'leader brand.txt', 'write brand.txt', 'write logo.txt', 'write brand.txt'], $log);
     }
 
     /**
@@ -7387,8 +7388,8 @@ final class ObjectStoreBucketTest extends TestCase
         $subject = '$O.assets.M.' . $this->encodeName('logo.txt');
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
-            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => [self::NO_MESSAGE],
             'write brand.txt' => [$this->pubAck(20), $this->pubAck(22)],
             'write logo.txt' => ["-ERR 'Permissions Violation for Publish to \"{$subject}\"'\r\n"],
         ], $log);
@@ -7424,8 +7425,8 @@ final class ObjectStoreBucketTest extends TestCase
     {
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
-            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => [self::NO_MESSAGE],
             'write brand.txt' => [$this->pubAck(20), $takeBack],
             'write logo.txt' => [self::WRONG_LAST_SEQUENCE],
         ], $log);
@@ -7452,8 +7453,8 @@ final class ObjectStoreBucketTest extends TestCase
     {
         $log = [];
         [$store, $transport] = $this->metaStore([
-            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
-            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => [self::NO_MESSAGE],
             'write brand.txt' => [$this->pubAck(20)],
             'write logo.txt' => [null],
         ], $log);
@@ -7509,7 +7510,7 @@ final class ObjectStoreBucketTest extends TestCase
                 str_starts_with($subject, '$O.assets.M.') => 'write',
                 default => null,
             };
-            if ($kind === null || preg_match('/\$O\.assets\.M\.([A-Za-z0-9_=-]+)/', $kind === 'write' ? $subject : $rest, $match) !== 1) {
+            if ($kind === null || preg_match('/\$O\.(?:assets|other)\.M\.([A-Za-z0-9_=-]+)/', $kind === 'write' ? $subject : $rest, $match) !== 1) {
                 return [];
             }
 
@@ -7585,29 +7586,27 @@ final class ObjectStoreBucketTest extends TestCase
     }
 
     /**
-     * The queues of metaStore() for the first read of $name, by Direct Get or, with $leaderRead, by STREAM.MSG.GET
-     * after a 503: the message at $sequence, or none.
+     * The queues of metaStore() for updateMeta()'s read of $name, by STREAM.MSG.GET or, with $leaderRefused, by Direct
+     * Get after a 503 from the leader: the message at $sequence, or none.
      *
      * @param array<string,mixed>|string $body
      * @return array<string, list<string>>
      */
-    private static function reads(string $name, bool $leaderRead, ?int $sequence = null, array|string $body = '', string $moreHeaders = ''): array
+    private static function reads(string $name, bool $leaderRefused, ?int $sequence = null, array|string $body = '', string $moreHeaders = ''): array
     {
+        if (!$leaderRefused) {
+            return ['leader ' . $name => [$sequence === null ? self::NO_MESSAGE : self::leaderAt($sequence, $body)]];
+        }
+
         $status = static function (int $code, string $description): string {
             $headers = "NATS/1.0 {$code} {$description}\r\n\r\n";
 
             return sprintf("HMSG _INBOX.x 1 %d %d\r\n%s\r\n", strlen($headers), strlen($headers), $headers);
         };
 
-        if (!$leaderRead) {
-            return ['direct ' . $name => [$sequence === null ? $status(404, 'Message Not Found') : self::directAt($sequence, $body, $moreHeaders)]];
-        }
-
         return [
-            'direct ' . $name => [$status(503, 'No Responders')],
-            'leader ' . $name => [$sequence === null
-                ? '{"error":{"code":404,"err_code":10037,"description":"no message found"}}'
-                : self::leaderAt($sequence, $body)],
+            'leader ' . $name => [$status(503, 'No Responders')],
+            'direct ' . $name => [$sequence === null ? $status(404, 'Message Not Found') : self::directAt($sequence, $body, $moreHeaders)],
         ];
     }
 
@@ -8030,7 +8029,7 @@ final class ObjectStoreBucketTest extends TestCase
     private function linkStore(array $checks, array $writes, array &$log): array
     {
         return $this->metaStore([
-            'direct real.bin' => [self::directAt(2, self::metaOf('real.bin'))],
+            'leader real.bin' => [self::leaderAt(2, self::metaOf('real.bin'))],
             'leader shortcut' => $checks,
             'write shortcut' => $writes,
         ], $log);
@@ -8049,5 +8048,310 @@ final class ObjectStoreBucketTest extends TestCase
             static fn(string $write): string => (string) preg_replace('/\A.* over (\S+): .*\z/', '$1', $write),
             $this->metaWrites($transport),
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // #434: updateMeta() and addLink() read from the leader, and by Direct Get when that is refused
+    // ---------------------------------------------------------------------------------------------
+
+    /** The server's answer to a request nobody takes: an account that does not import the subject gets it. */
+    private const NO_RESPONDERS = "HMSG _INBOX.x 1 16 16\r\nNATS/1.0 503\r\n\r\n\r\n";
+
+    /** @return iterable<string, array{string}> the two forms of a refused read of the leader */
+    public static function refusedLeaderReads(): iterable
+    {
+        yield '-ERR' => [self::LOOKUP_NOT_PERMITTED];
+        yield '503' => [self::NO_RESPONDERS];
+    }
+
+    /**
+     * A re-tag right after a put(): the replica that answers a Direct Get does not have the object yet.
+     */
+    public function testUpdateMetaRetagsAnObjectThatDirectGetDoesNotHaveYet(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'write logo.txt' => [$this->pubAck(8)],
+        ], $log);
+
+        self::assertSame(['tag' => 'x'], $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await()->metadata);
+
+        self::assertSame(['leader logo.txt', 'write logo.txt'], $log);
+        self::assertSame(['logo.txt over 4: n1'], $this->metaWrites($transport));
+    }
+
+    /**
+     * A rename onto a name that was just freed: Direct Get still has the object that was there, and the leader has its
+     * tombstone.
+     */
+    public function testUpdateMetaRenamesOntoANameThatDirectGetStillHasAnObjectUnder(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [self::directAt(5, self::metaOf('brand.txt', ['nuid' => 'n2']))],
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => [self::leaderAt(7, self::metaOf('brand.txt', ['nuid' => '', 'deleted' => true]))],
+            'write brand.txt' => [$this->pubAck(20)],
+            'write logo.txt' => [$this->pubAck(21)],
+        ], $log);
+
+        $store->updateMeta('logo.txt', 'brand.txt')->await();
+
+        self::assertSame(['leader logo.txt', 'leader brand.txt', 'write brand.txt', 'write logo.txt'], $log);
+        self::assertSame(['brand.txt over 7: n1', 'logo.txt over 4: deleted'], $this->metaWrites($transport));
+    }
+
+    /** @return iterable<string, array{string, bool}> the refusal, and whether the first write is refused as well */
+    public static function refusedLeaderReadsOfARename(): iterable
+    {
+        foreach (self::refusedLeaderReads() as $form => [$refusal]) {
+            yield $form => [$refusal, false];
+            yield $form . ', and a refused write' => [$refusal, true];
+        }
+    }
+
+    /**
+     * A user who may not ask the leader renames with Direct Get reads of both names, in every attempt.
+     */
+    #[DataProvider('refusedLeaderReadsOfARename')]
+    public function testUpdateMetaRenameReadsWithDirectGetWhenTheLeaderRefuses(string $refusal, bool $writeRefused): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader logo.txt' => [$refusal],
+            'leader brand.txt' => [$refusal],
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'direct brand.txt' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'write brand.txt' => $writeRefused ? [self::WRONG_LAST_SEQUENCE, $this->pubAck(20)] : [$this->pubAck(20)],
+            'write logo.txt' => [$this->pubAck(21)],
+        ], $log);
+
+        $store->updateMeta('logo.txt', 'brand.txt')->await();
+
+        $attempt = ['leader logo.txt', 'direct logo.txt', 'leader brand.txt', 'direct brand.txt', 'write brand.txt'];
+        self::assertSame([...($writeRefused ? [...$attempt, ...$attempt] : $attempt), 'write logo.txt'], $log);
+        self::assertSame('logo.txt over 4: deleted', $this->metaWrites($transport)[$writeRefused ? 2 : 1]);
+    }
+
+    /** @return iterable<string, array{string|null, class-string<\Throwable>}> a failed read that is no refusal */
+    public static function otherFailuresOfALeaderRead(): iterable
+    {
+        yield 'an API error' => ['{"error":{"code":500,"err_code":10000,"description":"internal error"}}', JetStreamException::class];
+        yield 'no stream' => ['{"error":{"code":404,"err_code":10059,"description":"stream not found"}}', JetStreamException::class];
+        yield 'no answer' => [null, TimeoutException::class];
+    }
+
+    /**
+     * @param class-string<\Throwable> $exception
+     */
+    #[DataProvider('otherFailuresOfALeaderRead')]
+    public function testUpdateMetaThrowsAnyOtherFailureOfTheLeaderReadWithoutADirectGet(?string $answer, string $exception): void
+    {
+        $log = [];
+        [$store] = $this->metaStore([
+            'direct logo.txt' => [self::directAt(4, self::metaOf('logo.txt'))],
+            'leader logo.txt' => [$answer],
+            'write logo.txt' => [$this->pubAck(8)],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
+            self::fail('Expected ' . $exception);
+        } catch (JetStreamException|TimeoutException $e) {
+            self::assertInstanceOf($exception, $e);
+        }
+
+        self::assertSame(['leader logo.txt'], $log);
+    }
+
+    /**
+     * @param class-string<\Throwable> $exception
+     */
+    #[DataProvider('otherFailuresOfALeaderRead')]
+    public function testAddLinkThrowsAnyOtherFailureOfTheTargetReadWithoutADirectGet(?string $answer, string $exception): void
+    {
+        $log = [];
+        [$store] = $this->metaStore([
+            'leader shortcut' => [self::NO_MESSAGE],
+            'direct real.bin' => [self::directAt(2, self::metaOf('real.bin'))],
+            'leader real.bin' => [$answer],
+            'write shortcut' => [$this->pubAck(3)],
+        ], $log);
+
+        try {
+            $store->addLink('shortcut', 'real.bin')->await();
+            self::fail('Expected ' . $exception);
+        } catch (JetStreamException|TimeoutException $e) {
+            self::assertInstanceOf($exception, $e);
+        }
+
+        self::assertSame(['leader shortcut', 'leader real.bin'], $log);
+    }
+
+    /** @return iterable<string, array{array<string,mixed>}> a meta record that a Direct Get takes for no object */
+    public static function recordsWithoutAName(): iterable
+    {
+        $record = self::metaOf('logo.txt');
+        unset($record['name']);
+
+        yield 'no name' => [$record];
+        yield 'an empty name' => [self::metaOf('')];
+    }
+
+    /**
+     * @param array<string,mixed> $record
+     */
+    #[DataProvider('recordsWithoutAName')]
+    public function testUpdateMetaTakesARecordWithoutANameForNoObject(array $record): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader logo.txt' => [self::leaderAt(4, $record)],
+            'write logo.txt' => [$this->pubAck(8)],
+        ], $log);
+
+        try {
+            $store->updateMeta('logo.txt', null, ['tag' => 'x'])->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame(404, $e->getCode());
+            self::assertSame('Object not found: logo.txt', $e->getMessage());
+        }
+
+        self::assertSame([], $this->metaWrites($transport));
+    }
+
+    /**
+     * @param array<string,mixed> $record
+     */
+    #[DataProvider('recordsWithoutAName')]
+    public function testAddLinkRefusesATargetWhoseRecordHasNoName(array $record): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader shortcut' => [self::NO_MESSAGE],
+            'leader real.bin' => [self::leaderAt(2, $record)],
+            'write shortcut' => [$this->pubAck(3)],
+        ], $log);
+
+        try {
+            $store->addLink('shortcut', 'real.bin')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Cannot link to "real.bin": the target object does not exist or is deleted', $e->getMessage());
+        }
+
+        self::assertSame([], $this->metaWrites($transport));
+    }
+
+    /**
+     * The name of such a record is free, and the rename expects its sequence.
+     *
+     * @param array<string,mixed> $record
+     */
+    #[DataProvider('recordsWithoutAName')]
+    public function testUpdateMetaRenamesOntoARecordWithoutAName(array $record): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader logo.txt' => [self::leaderAt(4, self::metaOf('logo.txt'))],
+            'leader brand.txt' => [self::leaderAt(7, $record)],
+            'write brand.txt' => [$this->pubAck(20)],
+            'write logo.txt' => [$this->pubAck(21)],
+        ], $log);
+
+        $store->updateMeta('logo.txt', 'brand.txt')->await();
+
+        self::assertSame(['brand.txt over 7: n1', 'logo.txt over 4: deleted'], $this->metaWrites($transport));
+    }
+
+    public function testAddLinkFindsATargetThatDirectGetDoesNotHaveYet(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader shortcut' => [self::NO_MESSAGE],
+            'direct real.bin' => [$this->directStatusReply(1, 404, 'Message Not Found')],
+            'leader real.bin' => [self::leaderAt(2, self::metaOf('real.bin'))],
+            'write shortcut' => [$this->pubAck(3)],
+        ], $log);
+
+        self::assertTrue($store->addLink('shortcut', 'real.bin')->await()->isLink());
+
+        self::assertSame(['leader shortcut', 'leader real.bin', 'write shortcut'], $log);
+        self::assertSame(['0'], $this->expectedRevisions($transport));
+    }
+
+    /**
+     * A target that was just deleted or renamed away: a replica can still have its record, and a link to it would
+     * dangle.
+     */
+    public function testAddLinkRefusesADeletedTargetThatDirectGetStillHas(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader shortcut' => [self::NO_MESSAGE],
+            'direct real.bin' => [self::directAt(2, self::metaOf('real.bin'))],
+            'leader real.bin' => [self::leaderAt(3, self::metaOf('real.bin', ['nuid' => '', 'deleted' => true]))],
+            'write shortcut' => [$this->pubAck(4)],
+        ], $log);
+
+        try {
+            $store->addLink('shortcut', 'real.bin')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Cannot link to "real.bin": the target object does not exist or is deleted', $e->getMessage());
+        }
+
+        self::assertSame(['leader shortcut', 'leader real.bin'], $log);
+        self::assertSame([], $this->metaWrites($transport));
+    }
+
+    /** @return iterable<string, array{string}> a refused read of the leader of the bucket `other` */
+    public static function refusedLeaderReadsOfAnotherBucket(): iterable
+    {
+        yield '-ERR' => ["-ERR 'Permissions Violation for Publish to \"\$JS.API.STREAM.MSG.GET.OBJ_other\"'\r\n"];
+        yield '503' => [self::NO_RESPONDERS];
+    }
+
+    /**
+     * A target in a bucket the user reads by Direct Get only: the leader of that bucket is asked, and then any replica.
+     */
+    #[DataProvider('refusedLeaderReadsOfAnotherBucket')]
+    public function testAddLinkReadsTheTargetWithDirectGetWhenTheLeaderRefuses(string $refusal): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore([
+            'leader shortcut' => [self::NO_MESSAGE],
+            'leader real.bin' => [$refusal],
+            'direct real.bin' => [self::directAt(2, self::metaOf('real.bin', ['bucket' => 'other']))],
+            'write shortcut' => [$this->pubAck(3)],
+        ], $log);
+
+        $link = $store->addLink('shortcut', 'real.bin', 'other')->await();
+
+        self::assertSame(['bucket' => 'other', 'name' => 'real.bin'], $link->link);
+        self::assertSame(['leader shortcut', 'leader real.bin', 'direct real.bin', 'write shortcut'], $log);
+        self::assertSame(
+            ['$JS.API.STREAM.MSG.GET.OBJ_assets', '$JS.API.STREAM.MSG.GET.OBJ_other', '$JS.API.DIRECT.GET.OBJ_other'],
+            self::jetStreamApiRequestSubjects($transport),
+        );
+    }
+
+    public function testAddLinkRejectsAnEmptyTargetNameBeforeReadingIt(): void
+    {
+        $log = [];
+        [$store, $transport] = $this->metaStore(['leader shortcut' => [self::NO_MESSAGE]], $log);
+
+        try {
+            $store->addLink('shortcut', '')->await();
+            self::fail('Expected a JetStreamException');
+        } catch (JetStreamException $e) {
+            self::assertSame('Invalid object name', $e->getMessage());
+        }
+
+        self::assertSame(['$JS.API.STREAM.MSG.GET.OBJ_assets'], self::jetStreamApiRequestSubjects($transport));
     }
 }

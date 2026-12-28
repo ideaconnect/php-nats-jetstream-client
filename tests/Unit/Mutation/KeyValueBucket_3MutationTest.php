@@ -142,15 +142,6 @@ final class KeyValueBucket_3MutationTest extends TestCase
         return sprintf("MSG _INBOX.x %d %d\r\n%s\r\n", $sid, strlen($payload), $payload);
     }
 
-    /** Builds a Direct Get status-only HMSG reply (e.g. a 404 miss). */
-    private function directStatus(int $sid, int $code, string $description): string
-    {
-        $hdrs = "NATS/1.0 {$code} {$description}\r\nStatus: {$code}\r\n\r\n";
-        $h = strlen($hdrs);
-
-        return sprintf("HMSG _INBOX.x %d %d %d\r\n%s\r\n", $sid, $h, $h, $hdrs);
-    }
-
     // ─── line 698: STREAM.INFO error code default + coalesce ─────────────────
 
     /**
@@ -355,7 +346,7 @@ final class KeyValueBucket_3MutationTest extends TestCase
     /**
      * createKey() detects an existing key via the server's "wrong last sequence" error code 10071.
      * Here the error carries code 10071 but a description WITHOUT the "wrong last sequence" phrase,
-     * so only the `=== 10071` branch can recognise it. Real code proceeds to get()/recreate and
+     * so only the `=== 10071` branch can recognise it. Real code proceeds to read/recreate and
      * succeeds; shifting the constant to 10070/10072 makes createKey re-throw instead.
      */
     public function testCreateKeyRecognisesWrongLastSequenceByErrCode10071(): void
@@ -366,7 +357,7 @@ final class KeyValueBucket_3MutationTest extends TestCase
 
         $transport = new FakeTransport($this->queue(
             $this->msg(1, $firstPutErr),                          // exclusive create rejected with code 10071
-            $this->directStatus(2, 404, 'Message Not Found'),     // get() -> key gone -> revision 0
+            $this->msg(2, '{"error":{"code":404,"err_code":10037,"description":"no message found"}}'), // key gone -> revision 0
             $this->msg(3, $secondPutAck),                          // recreate against revision 0 -> success
         ));
 
