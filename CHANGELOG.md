@@ -18,6 +18,24 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.18] - 2026-12-29
+
+### Fixed
+
+- `[bugfix]` A `watch()` with default options, and any ordered consumer with `deliver_policy: new`, lost updates
+  without an error when the server lost its consumer before the first one was handed over, at a server restart for
+  example (#462). The consumer was made again as `new`, which skips what was published since. It now starts where
+  the first one began.
+- `[bugfix]` When an ordered consumer or a watch was made again while messages of the old consumer were still
+  arriving, it could hand messages over twice (an updates-only one could lose them instead), and call the handler
+  while the previous call still ran (#462). The new consumer is now made once the handler has returned, and starts
+  behind what was handed over.
+- `[bugfix]` The handler could still be called after `stopOrderedConsumer()` when the stop came while the consumer
+  was being made again (#462).
+- Known limit: a stream that is deleted and made again under the same name is not noticed (#464). With nats-server
+  2.11 and later this now also holds for a `new` consumer that has handed nothing over, which recovered before
+  because it asked for `new` again.
+
 ## [2.52.17] - 2026-12-29
 
 ### Fixed

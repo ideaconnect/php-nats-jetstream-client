@@ -1520,8 +1520,9 @@ _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`te
 options it delivers only updates published after the watch starts; pass an `ObjectStoreWatchOptions`
 to replay the current metadata of every existing object first, take full history, or go
 updates-only. Like the KV watch it rides an ordered consumer, so a reconnect window or a reaped
-consumer is replayed rather than lost, and it requests an idle heartbeat by default (tune it with
-`ObjectStoreWatchOptions::$idleHeartbeat`). Stop it with `stopOrderedConsumer()`:
+consumer is replayed rather than lost, also before the first update, and it requests an idle heartbeat
+by default (tune it with `ObjectStoreWatchOptions::$idleHeartbeat`). Stop it with
+`stopOrderedConsumer()`:
 
 ```php
 $store = $js->objectStore('assets');
@@ -2215,9 +2216,10 @@ $client->disconnect()->await();
 ```
 
 `subscribeOrderedConsumer()` takes two further optional arguments. `consumerOverrides` merges extra
-consumer configuration into the created instance, for example a deliver policy; a recreate before the
-first delivery re-applies that same initial policy, so a `new` or `last_per_subject` consumer never
-replays the whole stream. `onConsumerCreated` is invoked once with the INITIAL instance's
+consumer configuration into the created instance, for example a deliver policy. When the consumer is
+made again before its first delivery, a `new` consumer starts where its first consumer began, and any
+other policy is applied again, so a `last_per_subject` consumer never replays the whole stream.
+`onConsumerCreated` is invoked once with the INITIAL instance's
 `ConsumerInfo` (not on recreates), which is how a watch inspects `num_pending` (with `numPending()`)
 to tell that it started with nothing pending:
 
@@ -3575,11 +3577,11 @@ A reset of the ordered consumer's consumer by another client (ADR-60 `$JS.API.CO
 
 A separate idle-heartbeat watchdog covers the case the sequence-gap logic cannot: because the gap check only runs when a frame arrives, a consumer that is reaped (for example after an `inactive_threshold` lapse or a server-side ordered-consumer restart) and then stops delivering entirely would otherwise leave a live subscription to a deliver inbox nothing will ever publish to again - no data, no heartbeat, no error, forever. The ordered consumer requests a periodic `idle_heartbeat`, and if no frame (data, heartbeat, or flow-control) arrives for two intervals the watchdog transparently recreates it from the last in-order point - the same recovery the gap path uses - firing at most once per silence episode. Tune the interval with the optional `idleHeartbeatNs` argument to `subscribeOrderedConsumer()`. If the recreate collides with a connection drop it is deferred rather than treated as terminal: the watchdog retries it with a fresh attempt budget once the connection is open again, so a reconnect blip does not kill the consumer.
 
-A slow handler is not a silent consumer. While your handler runs, the watchdog leaves the consumer alone and the next message waits for the call to return. A consumer that died meanwhile is noticed two to three intervals after the handler returned, 10 to 15 s by default. A handler that never returns holds its consumer for good, and nothing reports it, so give the waits inside it a limit. An application that wants to go on meanwhile puts the message into a queue and works on it in a fiber of its own. The watchdog only knows what has been read: when the handler of another subscription holds your only reading loop that long, the consumer is still made again, and messages on their way at that moment can be handed over twice.
+A slow handler is not a silent consumer. While your handler runs, the watchdog leaves the consumer alone and the next message waits for the call to return. A consumer that died meanwhile is noticed two to three intervals after the handler returned, 10 to 15 s by default. A handler that never returns holds its consumer for good, and nothing reports it, so give the waits inside it a limit. An application that wants to go on meanwhile puts the message into a queue and works on it in a fiber of its own. The watchdog only knows what has been read: when the handler of another subscription holds your only reading loop that long, the consumer is still made again.
 
 A caller-owned push consumer created with `idle_heartbeat` is watched too, but because the library cannot recreate a consumer it does not own, a stall there surfaces a descriptive "not active" error through the `errorListener` instead. The same rule holds for its handler: no "not active" report is made while it runs, and a consumer that went silent meanwhile is reported two to three intervals after it returned. When the handler of another subscription holds your only reading loop that long, the "not active" report can still be wrong. Those consumers also get the ADR-9 heartbeat gap check: each idle heartbeat's `Nats-Last-Consumer` is compared against the sequence delivered locally, and a mismatch (including a consumer replaced server-side or reset by another client, which restarts the sequence at 1) is reported once per episode through the `errorListener` and the logger; delivery goes on, and the check follows the new numbering.
 
-The same watchdog protects KV **and Object Store** watches, which both ride ordered consumers and request a default `idle_heartbeat` (tunable via `KeyWatchOptions::$idleHeartbeat` and `ObjectStoreWatchOptions::$idleHeartbeat`), so a reconnect window or a reaped watch consumer is replayed from the last seen revision instead of becoming a silent permanent gap. Stop a watch (or any ordered consumer) with `JetStreamContext::stopOrderedConsumer($sid)`, which resolves the current subscription even after recreates rotated it; a plain `unsubscribe()` only works until the first recreate.
+The same watchdog protects KV **and Object Store** watches, which both ride ordered consumers and request a default `idle_heartbeat` (tunable via `KeyWatchOptions::$idleHeartbeat` and `ObjectStoreWatchOptions::$idleHeartbeat`), so a reconnect window or a reaped watch consumer is replayed from the last seen revision instead of becoming a silent permanent gap. This includes the time before the first update: an updates-only watch then starts again where it began. Stop a watch (or any ordered consumer) with `JetStreamContext::stopOrderedConsumer($sid)`, which resolves the current subscription even after recreates rotated it; a plain `unsubscribe()` only works until the first recreate.
 
 ## Production Notes and Limitations
 

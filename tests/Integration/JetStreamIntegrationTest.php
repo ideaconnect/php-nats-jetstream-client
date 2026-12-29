@@ -1803,6 +1803,59 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * An updates-only watch whose consumer is lost before its first update: the consumer made again starts where the
+     * lost one began, so the updates published meanwhile arrive, in order, and the value from before the watch does
+     * not (#462).
+     */
+    public function testJetStreamKeyValueUpdatesOnlyWatchKeepsTheUpdatesPublishedAfterItsConsumerWasLostUnused(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'lost' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(
+            servers: [$this->integrationServerUrl()],
+        ));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $kv = $js->keyValue($bucket);
+        $kv->create()->await();
+        $kv->put('before', 'v0')->await();
+
+        $seen = [];
+        $sid = $kv->watch(
+            static function (KeyValueEntry $entry) use (&$seen): void {
+                $seen[] = $entry->value;
+            },
+            '>',
+            new KeyWatchOptions(updatesOnly: true, idleHeartbeat: 150_000_000),
+        )->await();
+
+        // No read has run since the watch started, so its consumer has handed nothing over when it goes.
+        $names = $js->consumerNames($kv->streamName())->await();
+        self::assertCount(1, $names, 'the watch consumer must be the only consumer on the KV stream');
+        $js->deleteConsumer($kv->streamName(), $names[0])->await();
+
+        foreach (['v1', 'v2', 'v3'] as $value) {
+            $kv->put($value, $value)->await();
+        }
+
+        $cancellation = new TimeoutCancellation(10.0);
+        try {
+            while (count($seen) < 3) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame(['v1', 'v2', 'v3'], $seen);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies the idle-heartbeat watchdog (#113) surfaces a "not active" error when a KV watch's
      * server-side consumer disappears. The default KV watch previously requested no idle heartbeat, so
      * total silence was indistinguishable from an idle stream and a reaped watch consumer hung forever;

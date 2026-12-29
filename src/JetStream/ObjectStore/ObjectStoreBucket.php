@@ -1587,8 +1587,9 @@ final class ObjectStoreBucket
             // its stream sequence (the ObjectInfo revision), and the ordered machinery provides
             // consumer-sequence gap detection with recreate-from-lastStreamSeq+1 (once a delivery
             // has fixed a resume point, a reconnect window is REPLAYED instead of becoming a
-            // silent permanent gap; a recreate BEFORE the first delivery re-applies the initial
-            // policy), flow control, and watchdog-driven recreation of a silent/reaped consumer (#113).
+            // silent permanent gap; a recreate BEFORE the first delivery starts an updates-only watch
+            // where it began and applies any other initial policy again), flow control, and
+            // watchdog-driven recreation of a silent/reaped consumer (#113).
             // Default (no options) keeps live-updates-only semantics (deliver_policy=new); supplying
             // options selects the reference snapshot-then-follow default (last_per_subject), full
             // history (all), or explicit updates-only (new). Stop a watch with
