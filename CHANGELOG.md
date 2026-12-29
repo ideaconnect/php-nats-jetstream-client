@@ -28,9 +28,6 @@ of the next release that names the release and the entry it corrects.
   the running call. The watchdog now does nothing while the handler runs and counts the silence from the end of the
   call, so a consumer that died meanwhile is made again two to three intervals after the handler returned. A push
   consumer you own, created with `idle_heartbeat`, was reported "not active" for the same reason.
-- `[bugfix]` Ordered consumers and watches: making the consumer again could hand a message to the handler twice (#454).
-  A message of the old consumer that was read while its delete was waited for was handed over, and the new consumer
-  sent it again. It is now dropped, and the new consumer delivers it.
 
 ### Upgrade notes
 

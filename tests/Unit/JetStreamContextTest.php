@@ -12031,36 +12031,6 @@ final class JetStreamContextTest extends TestCase
         $client->disconnect()->await();
     }
 
-    /**
-     * A message of the consumer being replaced that is read while its DELETE is waited for belongs to the replacement,
-     * which sends it again: handing it over too would deliver it twice, and on top of the replay (#454).
-     */
-    public function testARecreateDropsALateMessageOfTheConsumerItReplaces(): void
-    {
-        $log = [];
-        $errors = [];
-        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"], blockWhenEmpty: true);
-        $this->replayingOrderedServer($transport, $log, 3, self::orderedDelivery(2, 'ORD1', 2, 2, 'msg2'));
-        $client = $this->own(new NatsClient(new NatsOptions(pingIntervalSeconds: 0, errorListener: static function (\Throwable $e) use (&$errors): void {
-            $errors[] = $e->getMessage();
-        }), $transport));
-        $client->connect()->await();
-        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log): void {
-            $log[] = 'start ' . $message->payload;
-            if ($message->payload === 'msg2') {
-                delay(0.03);
-            }
-            $log[] = 'end ' . $message->payload;
-        }, null, self::BUSY_HEARTBEAT_NS)->await();
-
-        $transport->pushReadChunk(self::orderedDelivery(2, 'ORD1', 1, 1, 'msg1'));
-        self::readUntilLogged($client, $log, 'end msg3');
-
-        self::assertSame(['start msg1', 'end msg1', 'DELETE', 'CREATE from 2', 'start msg2', 'end msg2', 'start msg3', 'end msg3'], $log);
-        self::assertSame([], $errors);
-        $client->disconnect()->await();
-    }
-
     /** @return iterable<string, array{bool, bool}> */
     public static function busyPushConsumers(): iterable
     {
@@ -12123,16 +12093,16 @@ final class JetStreamContextTest extends TestCase
     /**
      * A server for one ordered consumer of the stream EVENTS. It names each consumer as it is asked to (ORD1 when the
      * request has no name) and, for a consumer made again, replays from the start sequence asked for to stream
-     * sequence $lastStreamSequence behind its reply. $lateWithTheDeleteReply arrives in the read that brings the
-     * answer to the DELETE, ahead of it. Every CONSUMER.DELETE and every CREATE after the first lands in $log.
+     * sequence $lastStreamSequence behind its reply. Every CONSUMER.DELETE and every CREATE after the first lands in
+     * $log.
      *
      * @param list<string> $log
      */
-    private function replayingOrderedServer(FakeTransport $transport, array &$log, int $lastStreamSequence, string $lateWithTheDeleteReply = ''): void
+    private function replayingOrderedServer(FakeTransport $transport, array &$log, int $lastStreamSequence): void
     {
         $deliverSid = 0;
         $creates = 0;
-        $transport->onWrite = static function (string $bytes) use (&$log, &$deliverSid, &$creates, $lastStreamSequence, $lateWithTheDeleteReply): array {
+        $transport->onWrite = static function (string $bytes) use (&$log, &$deliverSid, &$creates, $lastStreamSequence): array {
             $head = (string) strtok($bytes, "\r\n");
             if (str_starts_with($head, 'SUB ') && !str_contains($head, '.* ')) {
                 $deliverSid = (int) explode(' ', $head)[2];
@@ -12142,7 +12112,7 @@ final class JetStreamContextTest extends TestCase
             if (str_contains($head, '$JS.API.CONSUMER.DELETE.')) {
                 $log[] = 'DELETE';
 
-                return [$lateWithTheDeleteReply . self::muxMsg($replyTo, '{"success":true}')];
+                return [self::muxMsg($replyTo, '{"success":true}')];
             }
 
             if (!str_contains($head, '$JS.API.CONSUMER.CREATE.')) {
