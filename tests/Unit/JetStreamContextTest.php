@@ -12308,7 +12308,8 @@ final class JetStreamContextTest extends TestCase
     public function testARecreateGoesOnAfterTheCallItWaitsForThrows(): void
     {
         $server = new OrderedRecreateServer(4);
-        $server->inFrontOfTheDeleteReply = [2, 3];
+        // One message only: a call behind the throwing one would wake the recreate as it returns.
+        $server->inFrontOfTheDeleteReply = [2];
         $client = $this->clientReadingInALoop($server);
         $log = [];
         $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log): void {
