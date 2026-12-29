@@ -41,8 +41,10 @@ final class KeyWatchOptions
      *                                          or flow control) the watch RECREATES its consumer and
      *                                          resumes just after the last delivered revision, so a silent
      *                                          or reaped consumer recovers on its own instead of hanging
-     *                                          forever (#113). An error reaches the client only if every
-     *                                          recreate attempt fails. A shorter interval detects the
+     *                                          forever (#113). While the watch handler runs the consumer
+     *                                          is left alone, and the two intervals are counted from the
+     *                                          end of the call (#454). An error reaches the client only if
+     *                                          every recreate attempt fails. A shorter interval detects the
      *                                          silence sooner at the cost of more heartbeat traffic.
      *                                          Null uses {@see KeyValueBucket::WATCH_IDLE_HEARTBEAT_NS}.
      *                                          Must be a positive integer.
