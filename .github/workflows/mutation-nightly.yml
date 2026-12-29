@@ -12,7 +12,7 @@ on:
 
 jobs:
   mutation-nightly:
-    # Mutation testing runs only on PHP 8.3+ (Infection 0.33 requires it). Infection is NOT in
+    # Mutation testing runs only on PHP 8.3+ (Infection 0.35 requires it). Infection is NOT in
     # require-dev - that would block `composer install` on PHP 8.2, which the library still
     # supports - so this job installs it on the fly into the ephemeral CI checkout (same as the
     # per-push mutation job in ci.yml).
@@ -27,7 +27,7 @@ jobs:
           coverage: xdebug
       - uses: ramsey/composer-install@v3
       - name: Install Infection (PHP 8.3+ only; not in require-dev)
-        run: composer require --dev "infection/infection:^0.33" -W --no-interaction
+        run: composer require --dev "infection/infection:^0.35.9" -W --no-interaction
       - name: Mutation Tests (strict, >= 90% MSI)
         run: composer infection
       - name: Upload mutation logs
