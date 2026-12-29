@@ -837,6 +837,9 @@ final class NatsClient
     /**
      * Creates a services-framework runtime bound to this client.
      *
+     * @param string $version Service version exposed by discovery and stats endpoints: a SemVer 2.0.0 string
+     *        (ADR-32), pre-release and build part allowed, no leading zeros in the version core or in a numeric
+     *        pre-release identifier.
      * @param array<string,string> $metadata
      * @param ?string $queueGroup Queue group of the service's endpoints and groups that set none (ADR-32): `q` by
      *        default, `null` or `''` for no queue group; see {@see Service::__construct()}.

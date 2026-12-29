@@ -100,7 +100,9 @@ final class Service
      *
      * @param NatsClient $client Connected NATS client used for endpoint subscriptions and replies.
      * @param string $name Logical service name exposed in `$SRV.*` discovery responses.
-     * @param string $version Service semantic version exposed by discovery and stats endpoints.
+     * @param string $version Service version exposed by discovery and stats endpoints: a SemVer 2.0.0 string
+     *        (ADR-32), pre-release and build part allowed, no leading zeros in the version core or in a numeric
+     *        pre-release identifier.
      * @param ?string $description Optional human-readable description returned by INFO responses.
      * @param array<string,string> $metadata
      * @param ?string $queueGroup Queue group of the endpoints and groups that set none (ADR-32): `q` by default (also
@@ -119,11 +121,14 @@ final class Service
         // The name is interpolated into discovery subjects ($SRV.PING.<name>, $SRV.INFO.<name>, ...),
         // so a dot/space/wildcard would crash start() mid-loop or over-subscribe to unrelated
         // services. Validate it (and require a semantic version, per the NATS micro spec) up front.
-        if (preg_match('/^[A-Za-z0-9_-]+$/', $name) !== 1) {
+        // The patterns are anchored with \A and \z: in PCRE `$` also matches before a trailing newline,
+        // and so does \Z (capital Z).
+        if (preg_match('/\A[A-Za-z0-9_-]+\z/', $name) !== 1) {
             throw new \InvalidArgumentException('Service name must be non-empty and match ^[A-Za-z0-9_-]+$');
         }
 
-        if (preg_match('/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/', $version) !== 1) {
+        // The official SemVer 2.0.0 pattern (semver.org), which ADR-32 asks for.
+        if (preg_match('/\A(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\z/', $version) !== 1) {
             throw new \InvalidArgumentException('Service version must be a semantic version, e.g. "1.2.3"');
         }
 
@@ -166,7 +171,7 @@ final class Service
         // ADR-32 requires endpoint names to satisfy the same token rules as the service name
         // (nats.go micro rejects invalid names at registration); an invalid name would otherwise
         // be advertised verbatim in $SRV.INFO/$SRV.STATS to conformant tooling.
-        if (preg_match('/^[A-Za-z0-9_-]+$/', $name) !== 1) {
+        if (preg_match('/\A[A-Za-z0-9_-]+\z/', $name) !== 1) {
             throw new \InvalidArgumentException('Service endpoint name must be non-empty and match ^[A-Za-z0-9_-]+$ (ADR-32)');
         }
 
