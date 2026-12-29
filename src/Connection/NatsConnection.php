@@ -3625,17 +3625,38 @@ final class NatsConnection
      */
     public function drainSubscription(int $sid): Future
     {
+        return $this->drainSubscriptions([$sid]);
+    }
+
+    /**
+     * {@see drainSubscription()} for several subscriptions, with one budget and one flush for all of them: every UNSUB
+     * is written before the flush's PING, so its PONG says that the server sends nothing more on any of them, and a
+     * flush that fails is reported once. They go out in one write, so that a peer that has stopped reading cannot take
+     * the first and leave the others unwritten once the budget has run out: the server would go on sending to sids
+     * nothing handles any more. The subscriptions are then delivered and removed one after the other, in the order
+     * given; one whose delivery is under way elsewhere is left to that delivery, and does not hold up the next.
+     *
+     * @internal For the service framework's drain(); not part of the supported API.
+     *
+     * @param array<int, int> $sids
+     * @return Future<void>
+     */
+    public function drainSubscriptions(array $sids): Future
+    {
         $issuedDuringRecovery = $this->operationIsIssuedDuringRecovery();
 
-        return async(function () use ($sid, $issuedDuringRecovery): void {
-            if (!isset($this->subscriptionMeta[$sid])) {
+        return async(function () use ($sids, $issuedDuringRecovery): void {
+            $sids = array_filter($sids, fn(int $sid): bool => isset($this->subscriptionMeta[$sid]));
+            if ($sids === []) {
                 return;
             }
 
-            // From here on no reconnect may re-subscribe this sid: the server would go on delivering to a
+            // From here on no reconnect may re-subscribe these sids: the server would go on delivering to a
             // sid nothing handles any more - for a queue group, taking a share of the group's messages.
-            // The handler and the queue stay until the end, so the flush below still delivers.
-            unset($this->subscriptionMeta[$sid]);
+            // The handlers and the queues stay until the end, so the flush below still delivers.
+            foreach ($sids as $sid) {
+                unset($this->subscriptionMeta[$sid]);
+            }
 
             // One budget for the whole call, like flush(): the reconnect wait, the UNSUB and the flush.
             $deadline = $this->monotonicSeconds() + max(0.1, $this->options->requestTimeoutMs / 1000);
@@ -3654,18 +3675,19 @@ final class NatsConnection
 
             if ($this->state === ConnectionState::Open) {
                 try {
-                    // Stop new deliveries for this sid, then flush so in-flight messages are received...
+                    // Stop new deliveries for these sids, then flush so in-flight messages are received...
                     // The UNSUB's wait is bounded like drain()'s writes (#149): a peer that stopped reading
                     // must not hold this call past its budget.
                     try {
-                        $this->writeBounded($this->codec->encodeUnsubscribe($sid), $this->remainingBudgetCancellation($deadline));
+                        $unsubscribes = implode('', array_map(fn(int $sid): string => $this->codec->encodeUnsubscribe($sid), $sids));
+                        $this->writeBounded($unsubscribes, $this->remainingBudgetCancellation($deadline));
                     } catch (CancelledException) {
                         throw new TimeoutException('drainSubscription timed out writing UNSUB (transport backpressure)');
                     }
 
                     // Neither a full queue, a throwing handler nor an -ERR the server keeps the connection open
-                    // for ends the flush early: the messages still in flight for this subscription would arrive
-                    // after it is removed, and be dropped.
+                    // for ends the flush early: the messages still in flight for these subscriptions would arrive
+                    // after they are removed, and be dropped.
                     $this->flushWithin(
                         $deadline,
                         $issuedDuringRecovery,
@@ -3675,57 +3697,68 @@ final class NatsConnection
                     );
                 } catch (\Throwable $flushError) {
                     // A failed UNSUB or flush (a dead socket, a timeout, a frame's failure that ends the
-                    // connection) is reported the way drain() reports it (#150). Removing the subscription
-                    // below is still safe: a lost connection takes the server-side one with it.
+                    // connection) is reported the way drain() reports it (#150). Removing the subscriptions
+                    // below is still safe: a lost connection takes the server-side ones with it.
                     $this->emitErrorSafely($flushError);
                 }
             }
 
-            if ($this->state === ConnectionState::Draining) {
-                // drain() has unsubscribed every subscription, and its flush may still bring messages for
-                // this one: removing it now would drop them. The drain delivers them, and what is queued,
-                // within its budget, reports what it cannot deliver, and then removes every subscription.
-                return;
+            foreach ($sids as $sid) {
+                $this->deliverAndRemoveDrained($sid);
             }
+        });
+    }
 
-            if (isset($this->dispatchingSids[$sid])) {
-                // A delivery for this sid is under way - on another fiber, or it is the very handler that
-                // called this. Waiting for it could mean waiting on itself, and removing the subscription
-                // now would drop what is queued behind the current message: hand both over to that
-                // delivery instead (drainPendingForSid() removes the subscription once its queue is empty).
-                $this->removeAfterDelivery[$sid] = true;
+    /**
+     * The end of {@see drainSubscriptions()} for one of its sids, once the flush is over: delivers what is queued for it
+     * and removes the subscription, or leaves both to the drain() or the delivery that has them already.
+     */
+    private function deliverAndRemoveDrained(int $sid): void
+    {
+        if ($this->state === ConnectionState::Draining) {
+            // drain() has unsubscribed every subscription, and its flush may still bring messages for
+            // this one: removing it now would drop them. The drain delivers them, and what is queued,
+            // within its budget, reports what it cannot deliver, and then removes every subscription.
+            return;
+        }
 
-                return;
-            }
+        if (isset($this->dispatchingSids[$sid])) {
+            // A delivery for this sid is under way - on another fiber, or it is the very handler that
+            // called this. Waiting for it could mean waiting on itself, and removing the subscription
+            // now would drop what is queued behind the current message: hand both over to that
+            // delivery instead (drainPendingForSid() removes the subscription once its queue is empty).
+            $this->removeAfterDelivery[$sid] = true;
 
-            // ...deliver whatever arrived for it. A handler that throws is reported and delivery goes on
-            // with the next message, as in drain() (#150); past the budget of a drain() that winds down
-            // without a connection it ends there instead, like that drain's own delivery.
-            while (true) {
-                try {
-                    $this->drainPendingForSid($sid);
+            return;
+        }
 
+        // ...deliver whatever arrived for it. A handler that throws is reported and delivery goes on
+        // with the next message, as in drain() (#150); past the budget of a drain() that winds down
+        // without a connection it ends there instead, like that drain's own delivery.
+        while (true) {
+            try {
+                $this->drainPendingForSid($sid);
+
+                break;
+            } catch (\Throwable $handlerError) {
+                $this->emitErrorSafely($handlerError);
+                if ($this->drainDeadline !== null && $this->monotonicSeconds() >= $this->drainDeadline) {
                     break;
-                } catch (\Throwable $handlerError) {
-                    $this->emitErrorSafely($handlerError);
-                    if ($this->drainDeadline !== null && $this->monotonicSeconds() >= $this->drainDeadline) {
-                        break;
-                    }
                 }
             }
+        }
 
-            // ...then remove the handler and local state, reporting what could not be delivered.
-            $undelivered = isset($this->pendingMessages[$sid]) ? $this->pendingMessages[$sid]->count() : 0;
-            if ($undelivered > 0) {
-                $this->emitErrorSafely(new NatsException(sprintf(
-                    'drainSubscription: %d buffered message(s) for sid %d were discarded undelivered',
-                    $undelivered,
-                    $sid,
-                )));
-            }
+        // ...then remove the handler and local state, reporting what could not be delivered.
+        $undelivered = isset($this->pendingMessages[$sid]) ? $this->pendingMessages[$sid]->count() : 0;
+        if ($undelivered > 0) {
+            $this->emitErrorSafely(new NatsException(sprintf(
+                'drainSubscription: %d buffered message(s) for sid %d were discarded undelivered',
+                $undelivered,
+                $sid,
+            )));
+        }
 
-            $this->dropSubscriptionState($sid);
-        });
+        $this->dropSubscriptionState($sid);
     }
 
     /**
@@ -4043,35 +4076,10 @@ final class NatsConnection
     }
 
     /**
-     * {@see flush()} for a caller that would only swallow what the flush's reads meet: a full subscription
-     * queue, a handler that throws while they deliver and an -ERR the server keeps the connection open for are
-     * reported through the error listener, and the flush reads on to its PONG, as drainSubscription()'s does.
-     * A failure that ends the connection, and the timeout, still fail it.
-     *
-     * @internal For the service framework's drain(); not part of the supported API.
-     *
-     * @return Future<void>
-     */
-    public function flushReportingFailures(): Future
-    {
-        $issuedDuringRecovery = $this->operationIsIssuedDuringRecovery();
-
-        return async(function () use ($issuedDuringRecovery): void {
-            $this->flushWithin(
-                $this->monotonicSeconds() + max(0.1, $this->options->requestTimeoutMs / 1000),
-                $issuedDuringRecovery,
-                reportOverflows: true,
-                reportHandlerFailures: true,
-                reportFailuresKeepingTheConnection: true,
-            );
-        });
-    }
-
-    /**
-     * Body of {@see flush()}, {@see flushReportingFailures()} and {@see rtt()}, and the flush of
-     * {@see drainSubscription()}. One monotonic deadline bounds every phase - the wait for an in-flight
-     * reconnect, the PING write and the PONG wait - so the flush honours the single request-timeout bound it
-     * documents (the write and read phases used to get a full budget each).
+     * Body of {@see flush()} and {@see rtt()}, and the flush of {@see drainSubscriptions()}. One monotonic
+     * deadline bounds every phase - the wait for an in-flight reconnect, the PING write and the PONG wait - so
+     * the flush honours the single request-timeout bound it documents (the write and read phases used to get a
+     * full budget each).
      *
      * @param bool $issuedDuringRecovery Whether the operation was issued inside the active recovery fiber.
      * @param bool $reportOverflows Report a full queue of a subscription that one of the flush's reads runs
@@ -4080,13 +4088,12 @@ final class NatsConnection
      *        for drainSubscription(), which needs the messages still in flight before the PONG.
      * @param bool $reportHandlerFailures Report a handler that throws while the flush delivers, and read on,
      *        instead of ending the flush with it: for flush() and rtt(), as for any operation that waits for a
-     *        result of its own, unless {@see NatsOptions::$handlerErrorsFailOperations}; for
-     *        drainSubscription(), for the same reason as above; and for flushReportingFailures(), whose
-     *        caller would only swallow it.
+     *        result of its own, unless {@see NatsOptions::$handlerErrorsFailOperations}; and for
+     *        drainSubscription(), for the same reason as above.
      * @param bool $reportFailuresKeepingTheConnection Report a frame's failure that leaves the connection open,
      *        such as an -ERR the server keeps it open for, and read on, instead of ending the flush with it: for
-     *        drainSubscription() and flushReportingFailures(), for the same reasons. flush() and rtt() still fail
-     *        with it: the server rejected something their caller sent, and they are to confirm what was sent.
+     *        drainSubscription(), for the same reason. flush() and rtt() still fail with it: the server rejected
+     *        something their caller sent, and they are to confirm what was sent.
      */
     private function flushWithin(
         float $deadline,

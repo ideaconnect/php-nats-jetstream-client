@@ -1810,10 +1810,10 @@ $service->start()->await();
 // - $SRV.SCHEMA.echo
 // - svc.echo
 
-$service->stop()->await();
+$service->drain()->await();
 $serviceClient->disconnect()->await();
 
-// Optional runtime helper: start + process loop + auto-stop on timeout.
+// Optional runtime helper: start + process loop + drain on timeout.
 // $service->run(timeoutSeconds: 30.0)->await();
 ```
 
@@ -1892,7 +1892,7 @@ echo $stats['endpoints'][0]['num_requests'] . PHP_EOL;
 // Zero the runtime statistics.
 $service->reset();
 
-$service->stop()->await();
+$service->drain()->await();
 $client->disconnect()->await();
 ```
 
@@ -1910,6 +1910,23 @@ another fiber's delivery, or the rest of a subscription whose handler threw in y
 the close's to discard. A read that receives anything during the close, the loop's or any other, still
 delivers it with what it received. `drain()` reports such a handler as well, and its flush reads on to the
 `PONG` that confirms the server has processed the `UNSUB`s.
+
+A service can end in three ways:
+
+- `drain()` is the graceful one. It unsubscribes everything, answers every request the client has already received,
+  the ones queued behind a running handler included, then calls the `onDone()` handler and returns. That takes at most
+  one request timeout (`requestTimeoutMs`, 10 s by default).
+- `run()` ends with a `drain()` when its timeout or cancellation ends the loop, so a worker that cancels it on `SIGTERM`
+  loses no request. It can therefore return up to one request timeout later than it was told to, while requests are
+  waiting or the server does not answer: leave room for that in a supervisor's kill timeout.
+- `stop()` ends at once. The requests already received and not yet handed to a handler are discarded, and their senders
+  time out.
+
+If your handlers can outlast the request timeout, call `$client->drain()` next: it gives what is left another request
+timeout, while `disconnect()` discards it. An endpoint handler may await the `drain()` of its own service: that call
+does not wait for the requests queued behind the handler, which are answered once it has returned.
+
+_Verified by: [ServiceDrainTest](tests/Unit/ServiceDrainTest.php); [NatsClientIntegrationTest::testAnInstanceStoppedDuringABurstAnswersWhatItHasReceived](tests/Integration/NatsClientIntegrationTest.php)._
 
 The read of an operation - a `request()`, a JetStream call, a polling queue - reports another
 subscription's handler that throws in the same way, delivers the rest and completes (see
@@ -1986,7 +2003,7 @@ $service->start()->await();
 // Invalid request payloads receive a structured envelope:
 // {"type":"io.nats.micro.v1.error","code":"VALIDATION_ERROR","message":"...","error":"...","correlation_id":"..."}
 
-$service->stop()->await();
+$service->drain()->await();
 $client->disconnect()->await();
 ```
 

@@ -126,6 +126,20 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * Answers the flush of the drain that ends a run() (#447), as every server does: the PING written after its UNSUBs,
+     * and not the handshake's, whose PONG the read queue holds.
+     */
+    private static function answerTheDrainsPing(FakeTransport $transport): void
+    {
+        $unsubscribed = false;
+        $transport->onWrite = static function (string $bytes) use (&$unsubscribed): array {
+            $unsubscribed = $unsubscribed || str_contains($bytes, 'UNSUB ');
+
+            return $unsubscribed && $bytes === "PING\r\n" ? ["PONG\r\n"] : [];
+        };
+    }
+
+    /**
      * Verifies the done handler fires once when the service stops, and re-arms on restart (#57).
      */
     public function testDoneHandlerFiresOnceOnStop(): void
@@ -1674,6 +1688,7 @@ final class ServiceTest extends TestCase
     public function testRunAfterAStartNobodyAwaitedLeavesNothingSubscribed(\Closure $run): void
     {
         $transport = new FakeTransport($this->infoAndPong());
+        self::answerTheDrainsPing($transport);
         $service = $this->serviceWithAnEarlyEndpoint($transport);
 
         $notAwaited = $service->start();
@@ -1726,8 +1741,7 @@ final class ServiceTest extends TestCase
 
     /**
      * A drain() called while a start() is still subscribing flushes the UNSUBs of what that start() subscribed: its
-     * PING is written after the last of them, svc.early's `UNSUB 13` (#355). The drain reads whether the service was
-     * started before it waits for the start().
+     * PING is written after the last of them, svc.early's `UNSUB 13` (#355).
      */
     public function testADrainCalledWhileAStartSubscribesFlushesTheUnsubsOfThatStart(): void
     {
@@ -1743,7 +1757,7 @@ final class ServiceTest extends TestCase
         $draining->await();
 
         $written = array_slice($transport->writes, $writtenBefore);
-        $lastUnsub = array_search("UNSUB 13\r\n", $written, true);
+        $lastUnsub = array_key_last(array_filter($written, static fn(string $bytes): bool => str_contains($bytes, "UNSUB 13\r\n")));
         $flush = array_search("PING\r\n", $written, true);
         self::assertIsInt($lastUnsub, 'drain() released svc.early');
         self::assertIsInt($flush, 'drain() flushed');
@@ -2979,6 +2993,7 @@ final class ServiceTest extends TestCase
             "PONG\r\n",
             "MSG svc.echo 13 _INBOX.req 5\r\nhello\r\n",
         ]);
+        self::answerTheDrainsPing($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
@@ -3003,6 +3018,7 @@ final class ServiceTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ]);
+        self::answerTheDrainsPing($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
@@ -3469,6 +3485,7 @@ final class ServiceTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
@@ -3491,6 +3508,7 @@ final class ServiceTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
@@ -3893,6 +3911,7 @@ final class ServiceTest extends TestCase
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
 
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
@@ -3939,6 +3958,7 @@ final class ServiceTest extends TestCase
     public function testRunBreaksImmediatelyWhenCancellationAlreadyRequested(): void
     {
         $transport = new FakeTransport($this->infoAndPong());
+        self::answerTheDrainsPing($transport);
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
 
@@ -3992,9 +4012,9 @@ final class ServiceTest extends TestCase
     }
 
     /**
-     * A drain() whose every UNSUB write fails completes and clears its state: the connection swallows the failed
-     * write and releases the sid locally (NatsConnection::unsubscribe(), since 2.10.0), so the drain goes on to the
-     * next sid (#355). The Service has no catch of its own around unsubscribe(): it never throws there.
+     * A drain() whose UNSUB write fails completes and clears its state: the connection reports the failed write and
+     * releases the sids locally (NatsConnection::drainSubscriptions(), #447). The Service has no catch of its own for
+     * it: drainSubscriptions() does not throw there.
      */
     public function testDrainCompletesWhenTheConnectionSwallowsAFailedUnsubWrite(): void
     {
@@ -4006,7 +4026,7 @@ final class ServiceTest extends TestCase
             ->addEndpoint('echo', 'svc.echo', static fn(NatsMessage $m): string => $m->payload);
         $service->start()->await();
 
-        // Every UNSUB write of the drain fails; the connection swallows each failure.
+        // The UNSUB write of the drain fails; the connection does not throw the failure.
         $transport->throwOnWriteContaining = 'UNSUB';
 
         // drain() must complete without throwing.
@@ -4018,17 +4038,15 @@ final class ServiceTest extends TestCase
     }
 
     /**
-     * Verifies drain() silently swallows flush failures when the connection is already gone
-     * (catch block around flush() inside drain()).
-     *
-     * This path is reached when $this->started is true and flush() throws (e.g. closed connection).
+     * Verifies drain() completes and clears its state when the connection is already gone: there is nothing to
+     * unsubscribe or flush.
      */
     public function testDrainToleratesFlushFailureOnClosedConnection(): void
     {
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            // No second PONG: flush will timeout/fail because there is no PONG response queued.
+            // No second PONG: a drain() that flushed all the same would wait for it.
         ]);
 
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
@@ -4038,10 +4056,10 @@ final class ServiceTest extends TestCase
             ->addEndpoint('echo', 'svc.echo', static fn(NatsMessage $m): string => $m->payload);
         $service->start()->await();
 
-        // Close connection; now flush() inside drain() will throw (the catch around flush() fires).
+        // Close the connection: the disconnect() has removed every subscription.
         $client->disconnect()->await();
 
-        // drain() must complete without rethrowing the flush exception; state must be cleared.
+        // drain() must complete without throwing; state must be cleared.
         $service->drain()->await();
 
         self::assertFalse((new \ReflectionProperty($service, 'started'))->getValue($service));
@@ -4055,6 +4073,7 @@ final class ServiceTest extends TestCase
     public function testRunWithBothTimeoutAndExternalCancellationUsesCompositeCancellation(): void
     {
         $transport = new FakeTransport($this->infoAndPong(), blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
 
@@ -4172,6 +4191,7 @@ final class ServiceTest extends TestCase
             // One frame for the poisoned subscription (sid 1, subscribed before the service).
             "MSG px.poison 1 4\r\nboom\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->clientRecordingErrors($transport, $errors);
 
         $thrown = 0;
@@ -4215,6 +4235,7 @@ final class ServiceTest extends TestCase
             // The poisoned subscription is sid 1, so the endpoint is sid 14, after the twelve discovery sids.
             "MSG px.poison 1 4\r\nboom\r\nMSG svc.echo 14 _INBOX.req 5\r\nhello\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->clientRecordingErrors($transport, $errors);
         $client->subscribe('px.poison', static function (): void {
             throw new \RuntimeException('poison handler');
@@ -4239,6 +4260,7 @@ final class ServiceTest extends TestCase
             ...$this->infoAndPong(),
             "MSG px.mixed 1 4\r\nboom\r\nMSG px.mixed 1 2\r\nok\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->clientRecordingErrors($transport, $errors);
         $seen = [];
         $client->subscribe('px.mixed', static function (NatsMessage $m) use (&$seen): void {
@@ -4269,6 +4291,7 @@ final class ServiceTest extends TestCase
             ...$this->infoAndPong(),
             "-ERR 'maximum subscriptions exceeded'\r\nMSG px.poison 1 4\r\nboom\r\nMSG svc.echo 14 _INBOX.req 5\r\nhello\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->clientRecordingErrors($transport, $errors);
         $client->subscribe('px.poison', static function (): void {
             throw new \RuntimeException('poison handler');
@@ -4296,6 +4319,7 @@ final class ServiceTest extends TestCase
             "MSG px.slow 1 1\r\nx\r\n",
             "MSG svc.echo 14 _INBOX.req 5\r\nhello\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->own(new NatsClient(new NatsOptions(
             pingIntervalSeconds: 0,
             errorListener: static function (\Throwable $error) use (&$errors): void {
@@ -4330,6 +4354,7 @@ final class ServiceTest extends TestCase
             "MSG px.poison 1 4\r\nboom\r\nMSG svc.echo 14 _INBOX.req 5\r\nhello\r\nBOGUS\r\n",
             ...$this->infoAndPong(), // the reconnect after the corrupt stream
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->clientRecordingErrors($transport, $errors);
         $client->subscribe('px.poison', static function (): void {
             throw new \RuntimeException('poison handler');
@@ -4358,6 +4383,7 @@ final class ServiceTest extends TestCase
             "-ERR 'maximum subscriptions exceeded'\r\n",
             "MSG svc.echo 13 _INBOX.req 5\r\nhello\r\n",
         ]);
+        self::answerTheDrainsPing($transport);
         $client = $this->own(new NatsClient(new NatsOptions(
             pingIntervalSeconds: 0,
             errorListener: static function (\Throwable $error) use (&$errors): void {
@@ -4389,6 +4415,7 @@ final class ServiceTest extends TestCase
             ...array_fill(0, 25, "MSG px.poison 1 4\r\nboom\r\n"),
             "MSG svc.echo 14 _INBOX.req 5\r\nhello\r\n",
         ], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->clientRecordingErrors($transport, $errors);
         $thrown = 0;
         $client->subscribe('px.poison', static function () use (&$thrown): void {
@@ -4625,6 +4652,7 @@ final class ServiceTest extends TestCase
     {
         $errors = [];
         $transport = new FakeTransport([...$this->infoAndPong(), "MSG px.work 1 1\r\nx\r\n"], blockWhenEmpty: true);
+        self::answerTheDrainsPing($transport);
         $client = $this->own(new NatsClient(new NatsOptions(
             pingIntervalSeconds: 0,
             errorListener: static function (\Throwable $error) use (&$errors): void {

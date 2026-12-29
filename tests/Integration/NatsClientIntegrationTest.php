@@ -29,6 +29,7 @@ use PHPUnit\Framework\TestCase;
 
 use function Amp\async;
 use function Amp\delay;
+use function Amp\Future\awaitAll;
 
 final class NatsClientIntegrationTest extends TestCase
 {
@@ -1043,6 +1044,82 @@ final class NatsClientIntegrationTest extends TestCase
 
         $service->stop()->await();
         $serviceClient->disconnect()->await();
+    }
+
+    /**
+     * Stopping one of two instances loses no request (#447): 100 requests are sent at once, the first instance's run()
+     * is cancelled as soon as it has answered one of the 50 or so the server gave it, and its client is disconnected
+     * when run() has returned. Every requester gets a reply. The requests queued in the first instance used to be
+     * discarded: 42 to 65 of the 100 timed out.
+     */
+    public function testAnInstanceStoppedDuringABurstAnswersWhatItHasReceived(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $suffix = bin2hex(random_bytes(3));
+        $subject = 'svc.' . $suffix . '.burst';
+        $answered = new class {
+            public int $first = 0;
+            public int $second = 0;
+        };
+
+        $firstClient = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $secondClient = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $requester = new NatsClient(new NatsOptions(servers: [$this->integrationServerUrl()]));
+        $firstClient->connect()->await();
+        $secondClient->connect()->await();
+        $requester->connect()->await();
+
+        $firstService = $firstClient->service('burst-' . $suffix, '1.0.0')
+            ->addEndpoint('work', $subject, static function () use ($answered): string {
+                delay(0.002);
+                $answered->first++;
+
+                return 'first';
+            });
+        $secondService = $secondClient->service('burst-' . $suffix, '1.0.0')
+            ->addEndpoint('work', $subject, static function () use ($answered): string {
+                delay(0.002);
+                $answered->second++;
+
+                return 'second';
+            });
+        // Both are in the queue group on the server before the first request.
+        $firstService->start()->await();
+        $secondService->start()->await();
+        $firstClient->flush()->await();
+        $secondClient->flush()->await();
+        $stopFirst = new DeferredCancellation();
+        $stopSecond = new DeferredCancellation();
+        $firstRun = $firstService->run(cancellation: $stopFirst->getCancellation());
+        $secondRun = $secondService->run(cancellation: $stopSecond->getCancellation());
+
+        $requests = [];
+        for ($i = 0; $i < 100; $i++) {
+            $requests[] = $requester->request($subject, (string) $i, 3_000);
+        }
+
+        $deadline = hrtime(true) + 3_000_000_000;
+        while ($answered->first === 0 && hrtime(true) < $deadline) {
+            delay(0.001);
+        }
+        $atTheStop = $answered->first;
+        $stopFirst->cancel();
+        $firstRun->await();
+        $firstClient->disconnect()->await();
+        $atTheEnd = $answered->first;
+
+        [$failures, $replies] = awaitAll($requests);
+        $stopSecond->cancel();
+        $secondRun->await();
+        $secondClient->disconnect()->await();
+        $requester->disconnect()->await();
+
+        self::assertSame([], array_map(static fn(\Throwable $failure): string => $failure->getMessage(), $failures));
+        self::assertCount(100, $replies);
+        self::assertGreaterThan(0, $atTheStop);
+        self::assertGreaterThan($atTheStop, $atTheEnd, 'requests were waiting in the first instance when it was stopped');
+        self::assertSame(100, $atTheEnd + $answered->second);
     }
 
     /**

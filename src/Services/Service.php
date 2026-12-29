@@ -7,6 +7,7 @@ namespace IDCT\NATS\Services;
 use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\CompositeCancellation;
+use Amp\DeferredCancellation;
 use Amp\Future;
 use Amp\TimeoutCancellation;
 use IDCT\NATS\Connection\Enum\ConnectionState;
@@ -14,6 +15,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Core\Subject;
+use Revolt\EventLoop;
 
 use function Amp\async;
 use function Amp\delay;
@@ -60,6 +62,14 @@ final class Service
      * @var Future<void>|null
      */
     private ?Future $starting = null;
+
+    /**
+     * The fibers in which one of this service's endpoint handlers is running, by object id: a drain() called from one
+     * of them does not wait for the requests queued behind that handler, since it would wait for itself (#447).
+     *
+     * @var array<int, true>
+     */
+    private array $handlerFibers = [];
 
     /** @var array<string, ServiceEndpoint> */
     private array $endpoints = [];
@@ -243,6 +253,10 @@ final class Service
      * Registers a callback invoked once when the service stops (via {@see stop()}, {@see drain()}, or
      * {@see run()} exiting). Mirrors nats.go micro `DoneHandler` (#57).
      *
+     * A drain(), the one that ends run() included, calls it once the requests already received are answered, or its
+     * limit has run out, so what the endpoint handlers use can be closed here. After a stop(), or a drain() that an
+     * endpoint handler called, a handler can still be running (#447).
+     *
      * @param callable(Service):void $handler
      */
     public function onDone(callable $handler): self
@@ -399,7 +413,7 @@ final class Service
 
         return $this->client->subscribe(
             $subject,
-            function (NatsMessage $message) use ($subject, $endpoint): void {
+            $this->recordingItsFiber(function (NatsMessage $message) use ($subject, $endpoint): void {
                 $endpoint->requests++;
                 $started = hrtime(true);
 
@@ -579,13 +593,43 @@ final class Service
                         ]);
                     }
                 }
-            },
+            }),
             $endpoint->queueGroup,
         )->await();
     }
 
     /**
-     * Stops service subscriptions.
+     * An endpoint's subscription handler that is listed in {@see $handlerFibers} while it runs.
+     *
+     * @param \Closure(NatsMessage): void $serve
+     * @return \Closure(NatsMessage): void
+     */
+    private function recordingItsFiber(\Closure $serve): \Closure
+    {
+        return function (NatsMessage $message) use ($serve): void {
+            $fiber = self::currentFiber();
+            $this->handlerFibers[$fiber] = true;
+            try {
+                $serve($message);
+            } finally {
+                unset($this->handlerFibers[$fiber]);
+            }
+        };
+    }
+
+    /** The object id of the current fiber, or 0 outside of any, where no handler ever runs. */
+    private static function currentFiber(): int
+    {
+        $fiber = \Fiber::getCurrent();
+
+        return $fiber === null ? 0 : spl_object_id($fiber);
+    }
+
+    /**
+     * Stops the service at once: unsubscribes everything, without waiting for a handler that is running.
+     *
+     * The requests the client has already received and not yet handed to a handler are discarded: their senders get no
+     * reply and time out. {@see drain()} answers them first, and so does {@see run()} when it ends.
      *
      * Called while a {@see start()} is subscribing, it first waits for that start()'s `SUB` writes, then releases
      * everything: once both have ended, the service is stopped and nothing of it is subscribed (#355). A failure of
@@ -657,9 +701,21 @@ final class Service
     }
 
     /**
-     * Gracefully drains the service: unsubscribes every endpoint and flushes so the server stops
-     * delivering new requests, while in-flight handlers (already dispatched on the event loop) run to
-     * completion, then clears state. Mirrors nats.go / nats.java micro `Stop()` drain semantics (#51).
+     * Gracefully drains the service: unsubscribes every endpoint, flushes so the server stops delivering new
+     * requests, and returns once every request the client has received by then is answered, the ones queued behind a
+     * running handler included. Then the done handler runs. Mirrors nats.go / nats.java micro `Stop()` drain
+     * semantics (#51).
+     *
+     * One limit covers the unsubscribe, the flush and the handlers: the client's request timeout, at least 0.1 s
+     * ({@see \IDCT\NATS\Connection\NatsOptions::$requestTimeoutMs}). When the handlers take longer, drain() returns at
+     * the limit and they go on with the requests that are left as long as the connection stays open. The client's own
+     * {@see NatsClient::drain()} gives them another request timeout; {@see NatsClient::disconnect()} discards them.
+     *
+     * An endpoint handler may await the drain() of its own service. That call does not wait for the requests queued
+     * behind the handler, since it would wait for itself: it returns after the flush, and they are answered once the
+     * handler has returned.
+     *
+     * A stop() called meanwhile does not cut the drain short.
      *
      * The flush reads the client's shared connection: a handler of another subscription that throws while
      * it delivers, a full subscription queue or an -ERR the server keeps the connection open for is reported
@@ -673,9 +729,11 @@ final class Service
      */
     public function drain(): Future
     {
-        return async(function (): void {
+        // Taken here, in the caller's fiber: the drain itself runs in one of its own.
+        $calledByAHandler = isset($this->handlerFibers[self::currentFiber()]);
+
+        return async(function () use ($calledByAHandler): void {
             // As in stop(), before the first await.
-            $wasStarted = $this->started;
             $this->started = false;
             $this->runGeneration++;
             $this->stopsRunning++;
@@ -683,25 +741,27 @@ final class Service
             try {
                 if ($this->starting !== null) {
                     self::awaitTheStart($this->starting);
-                    // What that start() subscribed is released below, and its UNSUBs need the flush as well.
-                    $wasStarted = $wasStarted || $this->subscriptionSids !== [];
                 }
 
-                foreach ($this->subscriptionSids as $sid) {
-                    // unsubscribe() does not throw: on a closed or broken connection it only releases the local state.
-                    $this->client->unsubscribe($sid)->await();
-                }
-
-                if ($wasStarted) {
-                    try {
-                        // Flush so the UNSUBs are processed server-side before we consider the drain
-                        // complete (no new request will be delivered after this resolves). What its reads
-                        // meet, such as another subscription's handler that throws, is reported and does not
-                        // end it before its PONG: the catch below would only swallow it.
-                        $this->client->flushReportingFailures()->await();
-                    } catch (\Throwable) {
-                        // Best effort: a closed connection needs no flush.
+                $sids = $this->subscriptionSids; // a stop() meanwhile empties the property
+                // Referenced, unlike a TimeoutCancellation's timer: a handler that waits for something no watcher of
+                // the event loop stands for must not end the loop under the drain, whose limit still has to come.
+                $limit = new DeferredCancellation();
+                $timer = EventLoop::delay(max(0.1, $this->client->options()->requestTimeoutMs / 1000), static function () use ($limit): void {
+                    $limit->cancel();
+                });
+                $budget = $limit->getCancellation();
+                try {
+                    $this->client->drainSubscriptions($sids)->await($budget);
+                    // A subscription whose delivery was under way in another fiber is removed by that delivery, once
+                    // its queue is empty.
+                    while (!$calledByAHandler && array_filter($sids, $this->client->isSubscriptionActive(...)) !== []) {
+                        delay(0.001, cancellation: $budget);
                     }
+                } catch (CancelledException) {
+                    // The budget ran out: the deliveries under way go on with what is left.
+                } finally {
+                    EventLoop::cancel($timer);
                 }
             } finally {
                 $this->subscriptionSids = [];
@@ -715,8 +775,9 @@ final class Service
     /**
      * Starts the service and continuously processes incoming messages.
      *
-     * The loop exits when timeout/cancellation is requested, then the service
-     * is unsubscribed automatically.
+     * The loop exits when timeout/cancellation is requested, then the service is drained ({@see drain()}): the requests
+     * the client has already received are answered before run() returns. So run() can end up to one request timeout after
+     * its timeout or cancellation, while requests are waiting or the server does not answer (#447).
      *
      * The loop reads the client's shared connection, so it delivers the messages of every subscription on it.
      * What such a read meets is reported through the error listener and the loop serves on: a handler that
@@ -778,7 +839,7 @@ final class Service
                     }
                 }
             } finally {
-                $this->stop()->await();
+                $this->drain()->await();
             }
         });
     }

@@ -79,10 +79,10 @@ try {
         is_array($pingPayload) ? (string) ($pingPayload['type'] ?? '?') : '?',
     ) . PHP_EOL;
 } finally {
-    // Best-effort cleanup so re-running is safe: stop the service subscriptions, then disconnect.
+    // Best-effort cleanup so re-running is safe: drain the service, then disconnect.
     if ($service !== null) {
         try {
-            $service->stop()->await();
+            $service->drain()->await();
         } catch (\Throwable) {
             // Ignore cleanup failures.
         }
