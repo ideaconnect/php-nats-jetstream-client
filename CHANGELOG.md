@@ -33,6 +33,13 @@ of the next release that names the release and the entry it corrects.
 - `[bugfix]` A handler could wait forever, and with it the read that delivered its message, when a request it made read
   a heartbeat that had its consumer made again. 2.52.18 brought this.
 
+### Testing & CI
+
+- `[docs]` Two unit tests of `diagnoseNoResponders()` could fail on a busy machine (#465). The reconnect polls 5 ms
+  for the server's answers, and the diagnosis looks at the connection every 20 ms, so the look could come before the
+  question was written on the new connection. The tests now end that poll with an empty read. The client is
+  unchanged.
+
 ## [2.52.18] - 2026-12-29
 
 ### Fixed

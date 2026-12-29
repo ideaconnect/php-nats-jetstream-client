@@ -174,6 +174,7 @@ final class DiagnoseNoRespondersTest extends TestCase
         $client = $this->client($transport, reconnect: true);
         $transport->responder = self::answering($transport, [1 => self::CONSUMER]);
         $transport->failNextWriteContaining(self::QUESTION);
+        self::endTheReplayPollAtOnce($transport);
 
         self::assertSame(NoRespondersCause::ServerGoingAway, $client->jetStream()->diagnoseNoResponders('ORDERS', 'worker', self::BUDGET_MS)->await());
         self::assertSame([0, 1], self::questionsPerSession($transport, 2), 'the question went out on the new connection and was answered there');
@@ -198,9 +199,11 @@ final class DiagnoseNoRespondersTest extends TestCase
         });
         $transport->responder = self::answering($transport, []);
         $transport->failNextWriteContaining(self::QUESTION);
+        self::endTheReplayPollAtOnce($transport);
 
         self::assertSame(NoRespondersCause::ServerGoingAway, $client->jetStream()->diagnoseNoResponders('ORDERS', 'worker', self::BUDGET_MS)->await());
-        self::assertTrue($armed, 'the client reconnected and its write of the question failed again');
+        self::assertSame(1, $transport->epoch(), 'one reconnect');
+        self::assertFalse($transport->sessionLive(), 'the question was written on the new connection, and that write failed too');
     }
 
     /** @return iterable<string, array{bool}> */
@@ -727,6 +730,21 @@ final class DiagnoseNoRespondersTest extends TestCase
         $transport->afterWrite = static function (string $bytes) use ($transport, $epoch): void {
             if ($transport->epoch() === $epoch && str_contains($bytes, ' ' . self::QUESTION . ' ')) {
                 $transport->dropConnection();
+            }
+        };
+    }
+
+    /**
+     * The reconnect polls 5 ms for the server's answers after it has replayed the reply inbox, and the diagnosis looks
+     * at the connection every 20 ms: in a process held up long enough in between, the look comes first and cancels the
+     * question before it is written on the new connection. An empty read ends that poll at once, so the reconnect
+     * waits on no timer and the question is written again before the look can run.
+     */
+    private static function endTheReplayPollAtOnce(ReconnectingTransport $transport): void
+    {
+        $transport->afterWrite = static function (string $bytes) use ($transport): void {
+            if ($transport->epoch() === 1 && str_starts_with($bytes, 'SUB ')) {
+                $transport->pushFrame('');
             }
         };
     }
