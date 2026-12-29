@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\NATS\Tests\Unit;
 
 use Amp\CancelledException;
+use Amp\DeferredCancellation;
 use Amp\Future;
 use Amp\TimeoutCancellation;
 use DateTimeImmutable;
@@ -29,12 +30,14 @@ use IDCT\NATS\JetStream\KeyValue\KeyValueBucket;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 use IDCT\NATS\JetStream\Schedule;
 use IDCT\NATS\Tests\Support\FakeTransport;
+use IDCT\NATS\Tests\Support\OrderedRecreateServer;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 use Revolt\EventLoop\CallbackType;
 
+use function Amp\async;
 use function Amp\delay;
 
 final class JetStreamContextTest extends TestCase
@@ -6064,7 +6067,7 @@ final class JetStreamContextTest extends TestCase
             onCreate: [static fn(string $replyTo): array => [self::muxMsg($replyTo, $create)]],
             deliverEpochs: [static fn(int $sid): array => [implode('', array_map(
                 static fn(int $sequence): string => self::orderedDelivery($sid, 'ORD1', $sequence, $sequence, 'm-' . $sequence),
-                range(1, 5),
+                range(1, 20),
             ))]],
         );
 
@@ -6086,7 +6089,7 @@ final class JetStreamContextTest extends TestCase
 
         $client->processIncoming()->await();
 
-        self::assertSame(['m-1', 'm-2', 'm-3', 'm-4', 'm-5'], $received);
+        self::assertSame(array_map(static fn(int $sequence): string => 'm-' . $sequence, range(1, 20)), $received);
         self::assertSame([], $errors);
         self::assertSame(1, substr_count(implode('', $transport->writes), '$JS.API.CONSUMER.CREATE.EVENTS'));
     }
@@ -12081,7 +12084,7 @@ final class JetStreamContextTest extends TestCase
             self::assertSame(['start msg1', 'end msg1'], $log);
         } else {
             self::readUntilLogged($client, $log, 'not active');
-            // Two more intervals: one report per silence.
+            // Four more intervals: one report per silence.
             delay(4 * self::BUSY_HEARTBEAT_NS / 1_000_000_000);
             self::assertSame(['start msg1', 'end msg1', 'not active'], $log);
             self::assertGreaterThanOrEqual(2 * self::BUSY_HEARTBEAT_NS, $reportNs - $endNs, 'two whole intervals of silence after the call');
@@ -12163,6 +12166,238 @@ final class JetStreamContextTest extends TestCase
             } catch (\DomainException) {
                 // Thrown by a handler under test: your own read rethrows it.
             }
+        }
+    }
+
+    // ─── A consumer made again starts where the lost one stood (#462) ───
+
+    /**
+     * The caller's policy, `delivered.stream_seq` of the first CREATE reply, and the start point a consumer made
+     * again before any delivery asks for.
+     *
+     * @return iterable<string, array{array<string, mixed>, int|null, array<string, mixed>}>
+     */
+    public static function recreatesBeforeTheFirstMessage(): iterable
+    {
+        yield 'new' => [['deliver_policy' => 'new'], 7, ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 8]];
+        yield 'new, empty stream' => [['deliver_policy' => 'new'], 0, ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 1]];
+        yield 'new, reply without delivered' => [['deliver_policy' => 'new'], null, ['deliver_policy' => 'new']];
+        yield 'last' => [['deliver_policy' => 'last'], 7, ['deliver_policy' => 'last']];
+        yield 'last_per_subject' => [['deliver_policy' => 'last_per_subject'], 7, ['deliver_policy' => 'last_per_subject']];
+        yield 'all' => [['deliver_policy' => 'all'], 7, ['deliver_policy' => 'all']];
+        $byTime = ['deliver_policy' => 'by_start_time', 'opt_start_time' => '2026-01-01T00:00:00Z'];
+        yield 'by_start_time' => [$byTime, 7, $byTime];
+        $bySequence = ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 3];
+        yield 'by_start_sequence' => [$bySequence, 7, $bySequence];
+    }
+
+    /**
+     * A `new` consumer lost before its first message is made again behind where it began, since `new` would skip what
+     * was published meanwhile. Every other policy is applied again as it is.
+     *
+     * @param array<string, mixed> $options
+     * @param array<string, mixed> $startPoint
+     */
+    #[DataProvider('recreatesBeforeTheFirstMessage')]
+    public function testAnOrderedConsumerLostBeforeItsFirstMessageIsMadeAgainWhereItBegan(array $options, ?int $delivered, array $startPoint): void
+    {
+        $server = new OrderedRecreateServer(0);
+        $server->firstDelivered = $delivered;
+        $client = $this->clientReadingInALoop($server);
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message): void {}, null, self::BUSY_HEARTBEAT_NS, $options)->await();
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 3);
+
+        $askedFor = static fn(array $config): array => array_intersect_key($config, ['deliver_policy' => true, 'opt_start_seq' => true, 'opt_start_time' => true]);
+        self::assertEquals([$startPoint, $startPoint], array_map($askedFor, array_slice($server->creates, 1, 2)));
+        $client->disconnect()->await();
+    }
+
+    /**
+     * The caller's policy, whether the lost consumer had handed a first message over, and what the handler gets.
+     *
+     * @return iterable<string, array{array<string, mixed>, bool, list<string>}>
+     */
+    public static function oldMessagesInFrontOfTheDeleteReply(): iterable
+    {
+        $inOrder = static fn(int ...$sequences): array => array_merge(...array_map(
+            static fn(int $sequence): array => ['start msg' . $sequence, 'end msg' . $sequence],
+            $sequences,
+        ));
+        yield 'after a first message' => [['deliver_policy' => 'all'], true, $inOrder(1, 2, 3, 4)];
+        yield 'as the first messages of a new consumer' => [['deliver_policy' => 'new'], false, $inOrder(2, 3, 4)];
+    }
+
+    /**
+     * Messages of the consumer being replaced can still arrive while the recreate waits for the answer to its DELETE.
+     * The new consumer starts behind them, and is made only once the handler has returned from them, so each message
+     * is handed over once and one call ends before the next begins.
+     *
+     * @param array<string, mixed> $options
+     * @param list<string> $expected
+     */
+    #[DataProvider('oldMessagesInFrontOfTheDeleteReply')]
+    public function testMessagesOfTheReplacedConsumerAreHandedOverOnceAndOneAtATime(array $options, bool $afterAFirstMessage, array $expected): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->firstDelivered = $afterAFirstMessage ? 0 : 1;
+        $server->inFrontOfTheDeleteReply = [2, 3];
+        $client = $this->clientReadingInALoop($server);
+        $log = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log): void {
+            $log[] = 'start ' . $message->payload;
+            // msg3 is queued behind msg2 and starts as soon as msg2 returns, before the recreate goes on.
+            delay(match ($message->payload) {
+                'msg2' => self::BUSY_HANDLER_S,
+                'msg3' => 0.05,
+                default => 0.0,
+            });
+            $log[] = 'end ' . $message->payload;
+        }, null, self::BUSY_HEARTBEAT_NS, $options)->await();
+        if ($afterAFirstMessage) {
+            $server->deliver(1);
+        }
+
+        self::waitUntil(static function () use (&$log): bool {
+            return in_array('end msg4', $log, true);
+        });
+
+        self::assertSame($expected, $log);
+        self::assertSame(4, $server->creates[1]['opt_start_seq'] ?? null, 'the new consumer starts behind what was handed over');
+        $client->disconnect()->await();
+    }
+
+    /**
+     * A handler that makes a request reads the socket itself, so a new consumer made while it runs could deliver into
+     * that read, behind the very call that waits for the reply. The handler comes back.
+     *
+     * @param array<string, mixed> $options
+     * @param list<string> $expected
+     */
+    #[DataProvider('oldMessagesInFrontOfTheDeleteReply')]
+    public function testAHandlerThatMakesARequestWhileItsConsumerIsMadeAgainComesBack(array $options, bool $afterAFirstMessage, array $expected): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->firstDelivered = $afterAFirstMessage ? 0 : 1;
+        $server->inFrontOfTheDeleteReply = [2, 3];
+        $server->askSubject = 'svc.ask';
+        $client = $this->clientReadingInALoop($server);
+        $log = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use ($client, &$log): void {
+            $log[] = 'start ' . $message->payload;
+            if ($message->payload === 'msg2') {
+                delay(self::BUSY_HANDLER_S);
+                $client->request('svc.ask', 'question')->await();
+            }
+            $log[] = 'end ' . $message->payload;
+        }, null, self::BUSY_HEARTBEAT_NS, $options)->await();
+        if ($afterAFirstMessage) {
+            $server->deliver(1);
+        }
+
+        self::waitUntil(static function () use (&$log): bool {
+            return in_array('end msg4', $log, true);
+        });
+
+        self::assertSame($expected, $log);
+        self::assertSame(4, $server->creates[1]['opt_start_seq'] ?? null, 'the new consumer starts behind what was handed over');
+        $client->disconnect()->await();
+    }
+
+    /**
+     * An attempt whose CREATE reply is lost can have handed messages over, and can still be handing them over when
+     * the next attempt is due. That attempt starts behind them.
+     */
+    public function testAReplayWhoseCreateReplyWasLostIsNotHandedOverAgain(): void
+    {
+        $server = new OrderedRecreateServer(3);
+        $server->firstDelivered = 1;
+        $server->lostReply = 2;
+        // The handler outlasts the request of the lost attempt and the pause before the next one.
+        $client = $this->clientReadingInALoop($server, requestTimeoutMs: 150);
+        $log = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log): void {
+            $log[] = 'start ' . $message->payload;
+            delay($message->payload === 'msg2' ? self::BUSY_HANDLER_S : 0.05);
+            $log[] = 'end ' . $message->payload;
+        }, null, self::BUSY_HEARTBEAT_NS, ['deliver_policy' => 'new'])->await();
+
+        self::waitUntil(static function () use ($server, &$log): bool {
+            return count($server->creates) >= 3 && in_array('end msg3', $log, true);
+        });
+        // What the third CREATE replays comes with its reply: give it the time to be handed over.
+        delay(0.1);
+
+        self::assertSame(['start msg2', 'end msg2', 'start msg3', 'end msg3'], $log);
+        self::assertSame(4, $server->creates[2]['opt_start_seq'] ?? null, 'behind what the lost attempt handed over');
+        $client->disconnect()->await();
+    }
+
+    /**
+     * A stop that comes while the recreate waits for the handler ends the consumer: nothing is handed over after it,
+     * and nothing is left subscribed or on the server.
+     */
+    public function testNothingIsHandedOverAfterAStopThatComesWhileARecreateWaitsForTheHandler(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->inFrontOfTheDeleteReply = [2, 3];
+        $client = $this->clientReadingInALoop($server);
+        $js = $client->jetStream();
+        $log = [];
+        $sid = $js->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log): void {
+            $log[] = 'start ' . $message->payload;
+            delay($message->payload === 'msg2' ? self::BUSY_HANDLER_S : 0.0);
+            $log[] = 'end ' . $message->payload;
+        }, null, self::BUSY_HEARTBEAT_NS)->await();
+        $server->deliver(1);
+        $inboxes = static fn(): array => $server->transport->controlLinesStartingWith('SUB _INBOX.JS.ORD.');
+
+        // The recreate has subscribed the new consumer's inbox, and msg2 is still being handled.
+        self::waitUntil(static function () use ($inboxes, &$log): bool {
+            return count($inboxes()) === 2 && in_array('start msg2', $log, true);
+        });
+        delay(0.05);
+        self::assertNotContains('end msg2', $log, 'precondition: the stop comes during the call');
+        $js->stopOrderedConsumer($sid)->await();
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2 && array_diff($server->consumers, $server->deleted) === []);
+        delay(0.05);
+
+        self::assertSame(['start msg1', 'end msg1', 'start msg2', 'end msg2'], $log);
+        foreach ($inboxes() as $line) {
+            $inboxSid = explode(' ', $line)[2];
+            self::assertContains('UNSUB ' . $inboxSid, $server->transport->controlLines(), $line);
+        }
+        self::assertSame([], array_values(array_diff($server->consumers, $server->deleted)), 'no consumer is left on the server');
+        self::assertCount(2, $server->creates);
+        $client->disconnect()->await();
+    }
+
+    /** A client of $server that reads in a loop of its own, as an application's does. */
+    private function clientReadingInALoop(OrderedRecreateServer $server, int $requestTimeoutMs = 1000): NatsClient
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: $requestTimeoutMs, pingIntervalSeconds: 0), $server->transport));
+        $client->connect()->await();
+
+        $stop = new DeferredCancellation();
+        $this->resources()->ownOperation(async(static function () use ($client, $stop): void {
+            while (!$stop->isCancelled()) {
+                $client->processIncoming($stop->getCancellation())->await();
+            }
+        }), $stop->cancel(...), 'reading loop');
+
+        return $client;
+    }
+
+    /**
+     * Waits until $condition holds. Gives up after 3 s, so that the assertion behind it says what is missing.
+     *
+     * @param \Closure(): bool $condition
+     */
+    private static function waitUntil(\Closure $condition): void
+    {
+        $deadlineNs = hrtime(true) + 3_000_000_000;
+        while (!$condition() && hrtime(true) < $deadlineNs) {
+            delay(0.005);
         }
     }
 }

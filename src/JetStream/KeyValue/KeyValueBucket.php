@@ -925,10 +925,10 @@ final class KeyValueBucket
             // detection with recreate-from-lastStreamSeq+1 (once a delivery has fixed a resume
             // point, a reconnect window is REPLAYED instead of becoming a
             // silent permanent gap - ack-none deliveries are never redelivered on their own; a
-            // recreate BEFORE the first delivery re-applies the initial policy, matching nats.go's
-            // no-cursor reset), flow control, and watchdog-driven recreation of a silent/reaped
-            // consumer. Stop a watch with stopOrderedConsumer($sid): recreates rotate the internal
-            // sid, so a plain unsubscribe() only works until the first recreate.
+            // recreate BEFORE the first delivery starts an updates-only watch where it began and
+            // applies any other initial policy again), flow control, and watchdog-driven recreation
+            // of a silent/reaped consumer. Stop a watch with stopOrderedConsumer($sid): recreates
+            // rotate the internal sid, so a plain unsubscribe() only works until the first recreate.
             $idleHeartbeat = $consumerOptions['idle_heartbeat'];
             unset($consumerOptions['idle_heartbeat']);
 

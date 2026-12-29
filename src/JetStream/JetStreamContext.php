@@ -1650,9 +1650,10 @@ final class JetStreamContext
      *        instance (e.g. a watch's `deliver_policy` of new/last_per_subject/all, `headers_only`,
      *        `opt_start_seq`, `opt_start_time`). The ordered invariants (ack none, max_deliver 1, flow control,
      *        heartbeat, mem_storage, R1) always win on conflict, and a recreate that has already
-     *        delivered resumes from `by_start_sequence` regardless of the initial policy; a recreate
-     *        BEFORE any delivery re-applies the initial policy, so a `new`/`last_per_subject` watch
-     *        never replays from stream sequence 1.
+     *        delivered resumes from `by_start_sequence` regardless of the initial policy. A recreate
+     *        BEFORE any delivery starts a `new` consumer behind where its first instance began, so
+     *        what was published since is not skipped, and re-applies any other initial policy, so a
+     *        `last_per_subject` watch never replays from stream sequence 1.
      * @param (callable(ConsumerInfo):void)|null $onConsumerCreated Invoked once with the INITIAL
      *        instance's create response (not on recreates) - e.g. a watch's caught-up probe.
      * @return Future<int> The deliver sid of the initial instance. Recreates rotate to fresh sids
@@ -1701,9 +1702,9 @@ final class JetStreamContext
                 // replica count would be inherited by the ephemeral consumer.
                 'num_replicas' => 1,
             ]);
-            // Snapshot for pre-first-delivery recreates: with lastStreamSeq still 0 a
-            // by_start_sequence restart would replay from sequence 1, which a 'new'/
-            // 'last_per_subject' initial policy must never do.
+            // Snapshot for pre-first-delivery recreates: with lastStreamSeq still 0 a restart behind
+            // it would replay from sequence 1, which a 'new'/'last_per_subject' initial policy must
+            // never do.
             $initialConsumerOptions = $consumerOptions;
             /** @var int|null $initialSid The initial deliver sid, once subscribed - the stable public
              *       handle this ordered consumer is registered under for stopOrderedConsumer(); the
@@ -1712,6 +1713,15 @@ final class JetStreamContext
 
             $consumer = $this->createEphemeralPushConsumer($stream, $deliver, $filterSubject, $consumerOptions)->await();
             $consumerName = $consumer->name;
+
+            // Asking for 'new' again skips what was published since the consumer was lost. The first reply says
+            // behind which stream sequence it began, so a recreate before the first delivery starts there (#462).
+            $delivered = $consumer->raw['delivered'] ?? null;
+            $beganBehind = is_array($delivered) ? ($delivered['stream_seq'] ?? null) : null;
+            if (($initialConsumerOptions['deliver_policy'] ?? null) === 'new' && is_int($beganBehind)) {
+                $initialConsumerOptions['deliver_policy'] = 'by_start_sequence';
+                $initialConsumerOptions['opt_start_seq'] = $beganBehind + 1;
+            }
 
             if ($onConsumerCreated !== null) {
                 try {
@@ -1754,18 +1764,6 @@ final class JetStreamContext
                     return;
                 }
                 $state->recreateInFlight = true;
-
-                if ($lastStreamSeq > 0) {
-                    $consumerOptions['deliver_policy'] = 'by_start_sequence';
-                    $consumerOptions['opt_start_seq'] = $lastStreamSeq + 1;
-                    // A by_start_time caller's time: the server refuses it beside a start sequence.
-                    unset($consumerOptions['opt_start_time']);
-                } else {
-                    // Nothing delivered yet: re-apply the INITIAL policy. A by_start_sequence restart
-                    // from sequence 1 here would replay the whole stream into a consumer whose caller
-                    // asked for 'new' (updates only) or 'last_per_subject' (snapshot-then-follow).
-                    $consumerOptions = $initialConsumerOptions;
-                }
 
                 // Rotate the deliver inbox on every recreate (nats.go ordered.go parity). A fresh inbox
                 // means any consumer bound to the PREVIOUS inbox - the instance being replaced, or an
@@ -1827,6 +1825,27 @@ final class JetStreamContext
                     // ever deliver a message or heartbeat on the inbox again, so a transient failure
                     // (timeout, leadership change) must not end recovery permanently (#114).
                     for ($attempt = 1; ; $attempt++) {
+                        // Until the new name is taken below, the consumer being replaced (or that of an attempt
+                        // whose reply was lost) still hands messages over. So the start point is read at every
+                        // attempt, once no call of the handler runs, with no await from here to the name: a message
+                        // handed over in between would come again. The wait is here and not in front of a call,
+                        // where a handler making a request could read the new consumer's first message and then
+                        // wait for itself (#462).
+                        $state->awaitHandlerReturn();
+
+                        if ($lastStreamSeq > 0) {
+                            $consumerOptions['deliver_policy'] = 'by_start_sequence';
+                            $consumerOptions['opt_start_seq'] = $lastStreamSeq + 1;
+                            // A by_start_time caller's time: the server refuses it beside a start sequence.
+                            unset($consumerOptions['opt_start_time']);
+                        } else {
+                            // Nothing delivered yet: re-apply the INITIAL policy, which for a 'new' consumer is the
+                            // start behind where it began. A by_start_sequence restart from sequence 1 here would
+                            // replay the whole stream into a consumer whose caller asked for 'new' (updates only)
+                            // or 'last_per_subject' (snapshot-then-follow).
+                            $consumerOptions = $initialConsumerOptions;
+                        }
+
                         // A FRESH client-chosen name per attempt (the server honours config.name and
                         // echoes it). Each attempt therefore uses a DISTINCT name, so a create whose
                         // reply is lost spawns a DISTINCT server-side consumer - not an idempotent

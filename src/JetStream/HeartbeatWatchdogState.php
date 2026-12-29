@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\JetStream;
 
+use Amp\DeferredFuture;
 use IDCT\NATS\Core\NatsMessage;
 
 /**
@@ -39,6 +40,13 @@ final class HeartbeatWatchdogState
      * (#454).
      */
     public bool $handlerRunning = false;
+
+    /**
+     * Completed when the running call ends; null while nothing waits for that ({@see awaitHandlerReturn()}).
+     *
+     * @var DeferredFuture<null>|null
+     */
+    private ?DeferredFuture $callEnded = null;
 
     /**
      * True while a recreate is in flight, serializing the two fibers that can trigger one for an ordered
@@ -108,12 +116,17 @@ final class HeartbeatWatchdogState
     }
 
     /**
-     * Calls the user's handler and counts the silence again from the end of the call, also when it throws.
+     * Calls the user's handler and counts the silence again from the end of the call, also when it throws. Nothing is
+     * handed over once the consumer is stopped: a recreate under way at the stop can still bring messages (#462).
      *
      * @param callable(NatsMessage):void $handler
      */
     public function callHandler(callable $handler, NatsMessage $message): void
     {
+        if ($this->stopped) {
+            return;
+        }
+
         $this->handlerRunning = true;
 
         try {
@@ -121,6 +134,20 @@ final class HeartbeatWatchdogState
         } finally {
             $this->handlerRunning = false;
             $this->touch();
+            $this->callEnded?->complete();
+            $this->callEnded = null;
+        }
+    }
+
+    /**
+     * Returns once no call of the handler runs. The next queued message can start another call before the waiting
+     * fiber goes on, so it looks again after each wake-up (#462).
+     */
+    public function awaitHandlerReturn(): void
+    {
+        while ($this->handlerRunning) {
+            $this->callEnded ??= new DeferredFuture();
+            $this->callEnded->getFuture()->await();
         }
     }
 }
