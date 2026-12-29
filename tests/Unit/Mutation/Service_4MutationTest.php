@@ -46,7 +46,7 @@ final class Service_4ThrowingIsRequestedCancellation implements Cancellation
 /**
  * Feeds INFO+PONG for connect(), then on the FIRST run-loop read throws a bare CancelledException
  * (a bounded socket read whose deadline fired; {@see NatsConnection::readIncoming()} re-throws it
- * verbatim). A second read would hand back a real endpoint request frame, and any later read is EOF
+ * verbatim). The second read hands back a real endpoint request frame, and any later read is EOF
  * so a loop that failed to break still terminates (Closed) instead of hanging the test.
  */
 final class Service_4CancelThenServeTransport implements TlsAwareTransportInterface
@@ -56,6 +56,9 @@ final class Service_4CancelThenServeTransport implements TlsAwareTransportInterf
 
     /** Number of readLine() calls made AFTER the connect handshake (INFO+PONG) was consumed. */
     public int $runLoopReads = 0;
+
+    /** Whether the service had written its UNSUBs when the second of those reads was made; null before it. */
+    public ?bool $unsubscribedAtTheSecondRead = null;
 
     /** @var list<string> */
     private array $handshake;
@@ -105,7 +108,10 @@ final class Service_4CancelThenServeTransport implements TlsAwareTransportInterf
             }
 
             if ($this->runLoopReads === 2) {
-                // A live request. Only a loop that did NOT break on the cancellation reaches this.
+                // A live request, for the flush of the drain that ends run() - or for a loop that did NOT break on the
+                // cancellation, which reads on with nothing unsubscribed.
+                $this->unsubscribedAtTheSecondRead = str_contains(implode('', $this->writes), 'UNSUB ');
+
                 return "MSG svc.echo 13 _INBOX.mut14 5\r\nhello\r\n";
             }
 
@@ -144,13 +150,13 @@ final class Service_4MutationTest extends TestCase
     /**
      * kills UnwrapFinally @ line 471.
      *
-     * The run() loop is wrapped in try { while (...) } finally { $this->stop()->await(); }. The
+     * The run() loop is wrapped in try { while (...) } finally { $this->drain()->await(); }. The
      * loop-top isRequested() check is OUTSIDE the inner read try/catch, so an error thrown there
      * escapes the whole while loop. The finally guarantees the service is still torn down
      * (unsubscribed, started=false) before that error propagates out of run().
      *
-     * The mutant replaces the finally with a plain trailing $this->stop()->await(): when the loop
-     * throws, that trailing statement is skipped, so stop() never runs - no UNSUB is sent and the
+     * The mutant replaces the finally with a plain trailing $this->drain()->await(): when the loop
+     * throws, that trailing statement is skipped, so drain() never runs - no UNSUB is sent and the
      * service stays marked started. Asserting the teardown happened despite the escaping error is
      * what pins the finally.
      */
@@ -159,6 +165,8 @@ final class Service_4MutationTest extends TestCase
         $transport = new FakeTransport($this->infoAndPong());
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
         $client->connect()->await();
+        // Answers the drain's flush.
+        $transport->enqueueOnWriteContaining["PING\r\n"] = ["PONG\r\n"];
 
         $service = $client->service('echo', '1.0.0')
             ->addEndpoint('echo', 'svc.echo', static fn(NatsMessage $message): string => $message->payload);
@@ -174,12 +182,12 @@ final class Service_4MutationTest extends TestCase
 
         self::assertSame('mut13-boom-isRequested', $caught->getMessage());
 
-        // The finally ran stop(): the discovery + endpoint subscriptions were unsubscribed.
+        // The finally ran drain(): the discovery + endpoint subscriptions were unsubscribed.
         $writes = implode('', $transport->writes);
         self::assertStringContainsString("UNSUB 1\r\n", $writes);
         self::assertStringContainsString("UNSUB 13\r\n", $writes);
 
-        // ...and stop() cleared the runtime state, so a retried start() is not silently a no-op.
+        // ...and drain() cleared the runtime state, so a retried start() is not silently a no-op.
         self::assertFalse((new \ReflectionProperty($service, 'started'))->getValue($service));
         self::assertSame([], (new \ReflectionProperty($service, 'subscriptionSids'))->getValue($service));
     }
@@ -192,11 +200,11 @@ final class Service_4MutationTest extends TestCase
      * such read. The mutant removes that catch, so the CancelledException is caught by the generic
      * `catch (\Throwable)` instead: the connection is still Open (not Closed), so it falls through to
      * delay(0.02, cancellation: null) - which, with a null run cancellation, does NOT re-throw - and
-     * the loop keeps going, reading and SERVING the next request that should never have been handled.
+     * the loop keeps going, reading and serving with every endpoint still subscribed.
      *
-     * Pinned observably: exactly ONE run-loop read happens (the loop broke on it) and the queued
-     * request is never answered. On the mutant the loop reads again, so runLoopReads climbs and the
-     * request gets a reply.
+     * Pinned observably: the read after it is the flush of the drain that ends run() (#447), made once the UNSUBs
+     * are written, and the request that read brings is answered by the drain. On the mutant it is the
+     * loop's own, with nothing unsubscribed yet.
      */
     public function testCancelledReadBreaksLoopImmediatelyWithoutServingMore(): void
     {
@@ -218,12 +226,9 @@ final class Service_4MutationTest extends TestCase
         );
         self::assertSame([null], $result);
 
-        // Real code: the first CancelledException read broke the loop -> exactly one run-loop read,
-        // and the request behind it was never read, so no reply was published.
-        self::assertSame(1, $transport->runLoopReads);
-
-        $writes = implode('', $transport->writes);
-        self::assertStringNotContainsString('DELIVERED', $writes);
-        self::assertStringNotContainsString('_INBOX.mut14', $writes);
+        // Real code: the first CancelledException read broke the loop, so the service was being drained by the
+        // time of the second.
+        self::assertTrue($transport->unsubscribedAtTheSecondRead);
+        self::assertStringContainsString("PUB _INBOX.mut14 9\r\nDELIVERED\r\n", implode('', $transport->writes));
     }
 }

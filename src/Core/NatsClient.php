@@ -501,6 +501,20 @@ final class NatsClient
     }
 
     /**
+     * {@see drainSubscription()} for several subscriptions, with one budget and one flush for all of them
+     * ({@see NatsConnection::drainSubscriptions()}).
+     *
+     * @internal For the service framework's drain(); not part of the supported API.
+     *
+     * @param array<int, int> $sids
+     * @return Future<void>
+     */
+    public function drainSubscriptions(array $sids): Future
+    {
+        return $this->connection->drainSubscriptions($sids);
+    }
+
+    /**
      * Processes a single incoming transport chunk and dispatches parsed frames. While a reconnect is in
      * flight it first waits for it, bounded by the cancellation ({@see NatsOptions::$waitForReconnect}).
      * When another fiber is reading the socket (a request waiting for its reply, the heartbeat), it waits
@@ -592,20 +606,6 @@ final class NatsClient
     public function flush(): Future
     {
         return $this->connection->flush();
-    }
-
-    /**
-     * {@see flush()} that reports what its reads meet - a full subscription queue, a handler that throws, an
-     * -ERR the server keeps the connection open for - through the error listener and reads on to its PONG,
-     * instead of failing with it.
-     *
-     * @internal For the service framework's drain(); not part of the supported API.
-     *
-     * @return Future<void>
-     */
-    public function flushReportingFailures(): Future
-    {
-        return $this->connection->flushReportingFailures();
     }
 
     /**
