@@ -610,6 +610,7 @@ final class ServiceDrainTest extends TestCase
         yield 'requests that are queued' => ['queued', false];
         yield "requests that arrive during the drain's flush" => ['late', false];
         yield "requests that arrive during the drain's flush, another subscription's handler running" => ['busy', false];
+        yield "requests that arrive during the drain's flush, another subscription's handler running since before it" => ['busy before', false];
         yield "requests that arrive during the drain's flush, on the client's second connection" => ['late', true];
     }
 
@@ -649,6 +650,11 @@ final class ServiceDrainTest extends TestCase
             $stop->cancel();
             $draining = $client->drain();
         } else {
+            if ($when === 'busy before') {
+                // Some handler is running when run() calls drain(), but run() is not called by it.
+                $transport->pushFrame($other);
+                $hold->began->getFuture()->await(new TimeoutCancellation(2));
+            }
             $transport->answerPings = false;
             $stop->cancel();
             $draining = $client->drain();
