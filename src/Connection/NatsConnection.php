@@ -8623,6 +8623,8 @@ final class NatsConnection
             // it). Memory is bounded by outstanding request concurrency: one read cycle enqueues at most
             // a chunk's worth of replies, all drained before the next read, so the queue does not grow
             // across reads; a pinned reply is strictly better than a lost one (#159 caveat).
+            // An ordered consumer's deliver inbox comes here too (#446). Its queue can grow across reads, while its
+            // handler makes requests, up to the server's flow-control window ({@see markSubscriptionUnbounded()}).
             $queue->enqueue($message);
             $this->pendingDirty[$sid] = true;
 

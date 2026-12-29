@@ -33,8 +33,16 @@ of the next release that names the release and the entry it corrects.
 
 - A `maxPendingMessagesPerSubscription` or a `slowConsumerPolicy` set on purpose no longer applies to ordered
   consumers and watches. What they can hold instead is what the server's flow control sends ahead of the handler, at
-  most 32 MiB: in PHP about 40 MB for messages of 10 KB and about 100 MB for 250,000 messages of one byte. Leave room
-  in `memory_limit` when the handler is slower than the server.
+  most 32 MiB: in PHP about 40 MB for messages of 10 KB and about 100 MB for 250,000 messages of one byte. The server
+  does not count the subject, so long keys come on top.
+- Check `memory_limit` where a `watch()` or an ordered consumer replays a large stream and its handler makes requests
+  on the same client, or another fiber reads from it meanwhile. Such a replay used to hold at most 1024 messages.
+  With `memory_limit=128M`, a replay of several hundred thousand very small messages can now end the process with
+  PHP's "Allowed memory size of 134217728 bytes exhausted", also where 2.52.14 got through or only crawled. Leave
+  about 120 MB for it on top of what the application needs itself.
+- With such a handler, one `processIncoming()` call can now take as long as the whole replay (100,000 keys with
+  `$kv->get()`: 47 s), also when its cancellation has run out. `stopOrderedConsumer()` inside the handler ends it at
+  once.
 
 ### Testing & CI
 
