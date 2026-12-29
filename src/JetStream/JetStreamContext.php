@@ -1807,6 +1807,10 @@ final class JetStreamContext
                 // its create reply (#122).
                 $orphanCandidates = [];
 
+                // The old consumer is let go of before anything is waited for. What it still sends while its DELETE is
+                // on the way is dropped by name, and the new consumer sends it again (#454).
+                $consumerName = self::generateOrderedConsumerName();
+
                 try {
                     try {
                         $this->deleteConsumer($stream, $oldConsumerName)->await();
@@ -1989,8 +1993,9 @@ final class JetStreamContext
                         // effect server-side the OLD consumer may still be live - its post-reconnect
                         // frames must pass the name filter and resume in-order delivery immediately,
                         // not touch() the watchdog while being silently dropped until the first idle
-                        // heartbeat exposes the tail gap (2nd-round review). A no-op when the episode
-                        // died before the attempt loop adopted anything.
+                        // heartbeat exposes the tail gap (2nd-round review). An episode that died before
+                        // the attempt loop adopted anything has still given up the old name ahead of its
+                        // DELETE: this takes it back.
                         //
                         // ONLY when the episode delivered nothing (3rd-round review): a candidate
                         // whose create succeeded with a lost reply can have replayed frames to the
