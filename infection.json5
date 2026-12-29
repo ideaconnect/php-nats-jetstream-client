@@ -1,8 +1,9 @@
 {
-    // Mutation testing config. Run against the fast `unit` testsuite only (the `integration` suite needs a
-    // live dockerized NATS server, which is impractical to re-run per mutant). `--only-covered` (passed on
-    // the CLI / via the composer script) keeps the score meaningful by mutating only unit-covered code, so
-    // integration-only paths (TLS upgrade, socket transport, ObjectStore download) don't dilute the MSI.
+    // Mutation testing config of the full run. The diff run reads infection-diff.json5, which has the same settings
+    // except for "timeout": a change to any other setting goes into both files.
+    // Only the fast `unit` testsuite runs (the `integration` suite needs a live dockerized NATS server, which is
+    // impractical to re-run per mutant). Infection mutates only covered code by default, so code that only the
+    // integration suite reaches is not mutated and does not dilute the MSI.
     "$schema": "vendor/infection/infection/resources/schema.json",
     "source": {
         "directories": ["src"]

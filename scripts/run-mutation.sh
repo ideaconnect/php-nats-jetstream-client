@@ -12,8 +12,8 @@
 #     a skipped mutant was not tested.
 #
 # Why unit-only: the `integration` suite needs a live dockerized NATS server, far too slow to re-run per
-# mutant. Infection mutates only covered code by default, so integration-only paths (TLS upgrade, socket
-# transport, ObjectStore download) are not mutated here and do not dilute the score. No Docker needed.
+# mutant. Infection mutates only covered code by default, so code that only the integration suite reaches is
+# not mutated here and does not dilute the score. No Docker needed.
 #
 # Env (all overridable):
 #   INFECTION_MIN_MSI          overall MSI floor (killed / total mutants). Build fails below it.

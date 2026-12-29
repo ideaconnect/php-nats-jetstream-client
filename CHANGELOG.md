@@ -18,6 +18,13 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` The comments in `infection.json5` and `scripts/run-mutation.sh` named an option that nothing passes and
+  Infection no longer has (`--only-covered`), and called code that has unit tests integration-only (#456).
+
 ## [2.52.15] - 2026-12-29
 
 ### Fixed
