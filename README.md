@@ -1817,6 +1817,9 @@ $serviceClient->disconnect()->await();
 // $service->run(timeoutSeconds: 30.0)->await();
 ```
 
+The version of a service is a SemVer 2.0.0 string (ADR-32), so a calendar version is written without leading zeros:
+`2026.1.5`, not `2026.01.05`.
+
 By default every endpoint subscribes in a queue group, so the instances of a service share its requests: each request
 goes to one instance. The default queue group is `q`, as in the NATS micro spec; `null` or `''` means no queue group, so
 every instance answers every request (fan-out, for example a cache-invalidation or a status service). As in ADR-32, a
