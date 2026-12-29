@@ -12446,6 +12446,11 @@ final class JetStreamContextTest extends TestCase
         $madeLater = static function (OrderedRecreateServer $server): void {
             $server->makeStreamAgain(10);
         };
+        // Half a second after the first consumer. The server leaves trailing zeros out, so as text this sorts first.
+        $madeInTheSameSecond = static function (OrderedRecreateServer $server): void {
+            $server->makeStreamAgain(10);
+            $server->streamCreated = '2026-01-01T00:00:10.5Z';
+        };
         $unchanged = static function (OrderedRecreateServer $server): void {};
         $aMirrorWithBothSigns = static function (OrderedRecreateServer $server): void {
             $server->makeStreamAgain(2);
@@ -12461,6 +12466,7 @@ final class JetStreamContextTest extends TestCase
 
         yield 'ends below what was read, created the same' => [$all, 4, $endsEarlier, $behindTheLast];
         yield 'made later, ends past what was read' => [$all, 4, $madeLater, $behindTheLast];
+        yield 'made later within the same second, which only a parsed time shows' => [$all, 4, $madeInTheSameSecond, $behindTheLast];
         yield 'new, nothing handed over, ends below where it began' => [$new, 0, $endsEarlier, $sinceTheConsumer];
         yield 'new, nothing handed over, made later' => [$new, 0, $madeLater, $sinceTheConsumer];
         yield "caller's start sequence, nothing handed over, made later" => [$beyondTheEnd, 0, $madeLater, $sinceTheConsumer];
