@@ -18,6 +18,24 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.16] - 2026-12-29
+
+### Fixed
+
+- `[bugfix]` Ordered consumers and Key/Value and Object Store watches: a handler was called again while its last call
+  still ran (#454). When one call took longer than two to three idle heartbeats (10 to 15 s with the default of 5 s),
+  the watchdog took the consumer for a silent one, made it again and handed the next messages to the handler on top of
+  the running call. The watchdog now does nothing while the handler runs and counts the silence from the end of the
+  call, so a consumer that died meanwhile is made again two to three intervals after the handler returned. A push
+  consumer you own, created with `idle_heartbeat`, was reported "not active" for the same reason.
+
+### Upgrade notes
+
+- A slow handler now holds back the next message. An application whose handler was called in parallel without knowing
+  it gets through its messages later.
+- A handler that never returns now stops its ordered consumer or watch, and nothing reports it: give the waits inside a
+  handler a limit. `stopOrderedConsumer()` from another fiber and `disconnect()` still end it.
+
 ## [2.52.15] - 2026-12-29
 
 ### Fixed

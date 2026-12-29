@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use Amp\CancelledException;
 use Amp\Future;
+use Amp\TimeoutCancellation;
 use DateTimeImmutable;
 use DateTimeZone;
 use IDCT\NATS\Connection\Enum\ConnectionState;
@@ -40,6 +42,12 @@ final class JetStreamContextTest extends TestCase
     use OwnsTestResources;
 
     private const INFO_2_12 = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
+
+    /** Idle heartbeat of the busy-handler tests (#454): the watchdog fires after two intervals of silence. */
+    private const BUSY_HEARTBEAT_NS = 50_000_000;
+
+    /** A handler call of six intervals: far past the miss threshold. */
+    private const BUSY_HANDLER_S = 0.3;
 
     /**
      * Every client a test makes is registered as it is constructed (#183), and closed and checked here; what is left
@@ -11932,5 +11940,229 @@ final class JetStreamContextTest extends TestCase
 
         self::assertSame(['msg1'], $received, 'a defunct consumer must never resurrect and deliver');
         self::assertSame(2, substr_count($written, '$JS.API.CONSUMER.CREATE.EVENTS'), 'no further recreate may run after the defunct stop');
+    }
+
+    // ─── A busy handler is not a silent consumer (#454) ──────────────────
+
+    /** @return iterable<string, array{bool}> */
+    public static function orderedDeliveryForms(): iterable
+    {
+        yield 'with ACK metadata' => [true];
+        yield 'without ACK metadata' => [false];
+    }
+
+    /**
+     * Frames behind a running handler wait unread, so their silence says nothing about the consumer: it must not be
+     * made again while the call runs, and the next message waits for it (#454).
+     */
+    #[DataProvider('orderedDeliveryForms')]
+    public function testABusyOrderedHandlerIsNotTakenForASilentConsumer(bool $withAckMetadata): void
+    {
+        $log = [];
+        $errors = [];
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"], blockWhenEmpty: true);
+        $this->replayingOrderedServer($transport, $log, 2);
+        $client = $this->own(new NatsClient(new NatsOptions(pingIntervalSeconds: 0, errorListener: static function (\Throwable $e) use (&$errors): void {
+            $errors[] = $e->getMessage();
+        }), $transport));
+        $client->connect()->await();
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log): void {
+            $log[] = 'start ' . $message->payload;
+            if ($message->payload === 'msg1') {
+                delay(self::BUSY_HANDLER_S);
+            }
+            $log[] = 'end ' . $message->payload;
+        }, null, self::BUSY_HEARTBEAT_NS)->await();
+
+        $transport->pushReadChunk($withAckMetadata
+            ? self::orderedDelivery(2, 'ORD1', 1, 1, 'msg1') . self::orderedDelivery(2, 'ORD1', 2, 2, 'msg2')
+            : "MSG deliver.ord 2 4\r\nmsg1\r\nMSG deliver.ord 2 4\r\nmsg2\r\n");
+        self::readUntilLogged($client, $log, 'end msg2');
+
+        self::assertSame(['start msg1', 'end msg1', 'start msg2', 'end msg2'], $log);
+        self::assertSame([], $errors);
+        $client->disconnect()->await();
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function busyHandlerOutcomes(): iterable
+    {
+        yield 'the handler returns' => [false];
+        yield 'the handler throws' => [true];
+    }
+
+    /** The silence is counted from the end of the call, so a consumer that died meanwhile is made again (#454). */
+    #[DataProvider('busyHandlerOutcomes')]
+    public function testAnOrderedConsumerThatDiesBehindABusyHandlerIsMadeAgainAfterIt(bool $handlerThrows): void
+    {
+        $log = [];
+        $errors = [];
+        $endOfFirstNs = 0;
+        $startOfSecondNs = 0;
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"], blockWhenEmpty: true);
+        $this->replayingOrderedServer($transport, $log, 2);
+        $client = $this->own(new NatsClient(new NatsOptions(pingIntervalSeconds: 0, errorListener: static function (\Throwable $e) use (&$errors): void {
+            $errors[] = $e->getMessage();
+        }), $transport));
+        $client->connect()->await();
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log, &$endOfFirstNs, &$startOfSecondNs, $handlerThrows): void {
+            $log[] = 'start ' . $message->payload;
+            if ($message->payload !== 'msg1') {
+                $startOfSecondNs = hrtime(true);
+                $log[] = 'end ' . $message->payload;
+
+                return;
+            }
+
+            self::busyHandlerCall();
+            $log[] = 'end ' . $message->payload;
+            $endOfFirstNs = hrtime(true);
+            if ($handlerThrows) {
+                throw new \DomainException('the handler gave up');
+            }
+        }, null, self::BUSY_HEARTBEAT_NS)->await();
+
+        $transport->pushReadChunk(self::orderedDelivery(2, 'ORD1', 1, 1, 'msg1'));
+        self::readUntilLogged($client, $log, 'end msg2');
+
+        self::assertSame(['start msg1', 'end msg1', 'DELETE', 'CREATE from 2', 'start msg2', 'end msg2'], $log);
+        self::assertGreaterThanOrEqual(2 * self::BUSY_HEARTBEAT_NS, $startOfSecondNs - $endOfFirstNs, 'two whole intervals of silence after the call');
+        self::assertSame([], $errors);
+        $client->disconnect()->await();
+    }
+
+    /** @return iterable<string, array{bool, bool}> */
+    public static function busyPushConsumers(): iterable
+    {
+        yield 'durable, alive' => [false, true];
+        yield 'durable, silent' => [false, false];
+        yield 'ephemeral, alive' => [true, true];
+        yield 'ephemeral, silent' => [true, false];
+    }
+
+    /**
+     * A consumer the caller owns is not reported as stalled because its handler is busy: the heartbeat of a live one
+     * waits behind the call, and a silent one is reported once, two intervals after the call (#454).
+     */
+    #[DataProvider('busyPushConsumers')]
+    public function testAPushConsumerIsNotReportedNotActiveWhileItsHandlerRuns(bool $ephemeral, bool $alive): void
+    {
+        $log = [];
+        $endNs = 0;
+        $reportNs = 0;
+        $createReply = '{"stream_name":"EVENTS","name":"PROC","config":{"deliver_subject":"deliver.push"}}';
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"], blockWhenEmpty: true);
+        $this->muxReplies($transport, [self::muxMsg('_INBOX.a', $createReply)]);
+        $client = $this->own(new NatsClient(new NatsOptions(pingIntervalSeconds: 0, errorListener: static function (\Throwable $e) use (&$log, &$reportNs): void {
+            $log[] = str_contains($e->getMessage(), 'is not active') ? 'not active' : $e->getMessage();
+            $reportNs = hrtime(true);
+        }), $transport));
+        $client->connect()->await();
+
+        $handler = static function (NatsMessage $message) use (&$log, &$endNs): void {
+            $log[] = 'start ' . $message->payload;
+            self::busyHandlerCall();
+            $log[] = 'end ' . $message->payload;
+            $endNs = hrtime(true);
+        };
+        $options = ['idle_heartbeat' => self::BUSY_HEARTBEAT_NS];
+        $ephemeral
+            ? $client->jetStream()->subscribeEphemeralPushConsumer('EVENTS', $handler, 'deliver.push', null, $options)->await()
+            : $client->jetStream()->subscribePushConsumer('EVENTS', 'PROC', $handler, 'deliver.push', null, $options)->await();
+
+        $heartbeat = NatsHeaders::toWireBlock(['Status' => '100', 'Description' => 'Idle Heartbeat', 'Nats-Last-Consumer' => '1']);
+        $transport->pushReadChunk(
+            "MSG deliver.push 2 \$JS.ACK.EVENTS.PROC.1.1.1.0.0 4\r\nmsg1\r\n"
+            . ($alive ? sprintf("HMSG deliver.push 2 %d %d\r\n%s\r\n", strlen($heartbeat), strlen($heartbeat), $heartbeat) : ''),
+        );
+        self::readUntilLogged($client, $log, 'end msg1');
+
+        if ($alive) {
+            self::assertSame(['start msg1', 'end msg1'], $log);
+        } else {
+            self::readUntilLogged($client, $log, 'not active');
+            // Two more intervals: one report per silence.
+            delay(4 * self::BUSY_HEARTBEAT_NS / 1_000_000_000);
+            self::assertSame(['start msg1', 'end msg1', 'not active'], $log);
+            self::assertGreaterThanOrEqual(2 * self::BUSY_HEARTBEAT_NS, $reportNs - $endNs, 'two whole intervals of silence after the call');
+        }
+
+        $client->disconnect()->await();
+    }
+
+    /**
+     * A server for one ordered consumer of the stream EVENTS. It names each consumer as it is asked to (ORD1 when the
+     * request has no name) and, for a consumer made again, replays from the start sequence asked for to stream
+     * sequence $lastStreamSequence behind its reply. Every CONSUMER.DELETE and every CREATE after the first lands in
+     * $log.
+     *
+     * @param list<string> $log
+     */
+    private function replayingOrderedServer(FakeTransport $transport, array &$log, int $lastStreamSequence): void
+    {
+        $deliverSid = 0;
+        $creates = 0;
+        $transport->onWrite = static function (string $bytes) use (&$log, &$deliverSid, &$creates, $lastStreamSequence): array {
+            $head = (string) strtok($bytes, "\r\n");
+            if (str_starts_with($head, 'SUB ') && !str_contains($head, '.* ')) {
+                $deliverSid = (int) explode(' ', $head)[2];
+            }
+
+            $replyTo = self::requestReplyTo($bytes);
+            if (str_contains($head, '$JS.API.CONSUMER.DELETE.')) {
+                $log[] = 'DELETE';
+
+                return [self::muxMsg($replyTo, '{"success":true}')];
+            }
+
+            if (!str_contains($head, '$JS.API.CONSUMER.CREATE.')) {
+                return [];
+            }
+
+            $config = json_decode(substr($bytes, strlen($head) + 2, -2), true, 512, JSON_THROW_ON_ERROR)['config'];
+            $name = (string) ($config['name'] ?? 'ORD1');
+            $frames = [self::muxMsg($replyTo, json_encode(['stream_name' => 'EVENTS', 'name' => $name, 'config' => ['ack_policy' => 'none']], JSON_THROW_ON_ERROR))];
+
+            if (++$creates > 1) {
+                $from = (int) ($config['opt_start_seq'] ?? 1);
+                $log[] = 'CREATE from ' . $from;
+                for ($sequence = $from; $sequence <= $lastStreamSequence; $sequence++) {
+                    $frames[] = self::orderedDelivery($deliverSid, $name, $sequence, $sequence - $from + 1, 'msg' . $sequence);
+                }
+            }
+
+            // One read, as a server's replay often arrives with the reply that announces its consumer (#446).
+            return [implode('', $frames)];
+        };
+    }
+
+    /**
+     * A busy handler call that blocks the loop for its last 60 ms, more than one interval. No watchdog tick runs then,
+     * so a clock that a tick set during the call is clearly older than one set when the call ended.
+     */
+    private static function busyHandlerCall(): void
+    {
+        delay(self::BUSY_HANDLER_S - 0.06);
+        usleep(60_000);
+    }
+
+    /**
+     * Reads in slices until $log has $entry: a read already waiting on FakeTransport is not woken by a chunk pushed
+     * after it began. Gives up after 3 s, so that the assertion on the log says what is missing.
+     *
+     * @param list<string> $log
+     */
+    private static function readUntilLogged(NatsClient $client, array &$log, string $entry): void
+    {
+        $deadlineNs = hrtime(true) + 3_000_000_000;
+        while (!in_array($entry, $log, true) && hrtime(true) < $deadlineNs) {
+            try {
+                $client->processIncoming(new TimeoutCancellation(0.005))->await();
+            } catch (CancelledException) {
+                // An idle slice that was spent waiting for another fiber's read.
+            } catch (\DomainException) {
+                // Thrown by a handler under test: your own read rethrows it.
+            }
+        }
     }
 }

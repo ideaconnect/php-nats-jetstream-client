@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\JetStream;
 
+use IDCT\NATS\Core\NatsMessage;
+
 /**
  * Mutable last-frame-arrival tracker shared between a JetStream push/ordered subscription handler and
  * its idle-heartbeat watchdog (#113).
@@ -13,6 +15,10 @@ namespace IDCT\NATS\JetStream;
  * {@see $lastActivityNs} to decide whether the consumer stopped delivering and, on a miss, invokes
  * {@see $onMiss} (recreate for an ordered consumer; an error-listener notification for a caller-owned
  * push consumer) at most once per silence episode via {@see $notified}.
+ *
+ * Frames that arrive while the user's handler runs wait behind it, which is not the consumer's silence.
+ * The handler is therefore called through {@see callHandler()}: the watchdog leaves the subscription
+ * alone meanwhile, and the silence is counted again from the end of the call (#454).
  *
  * The handler holds the only strong reference to this object, so when the subscription is dropped the
  * object becomes collectible and the weakly-referencing watchdog timer stops guarding a dead
@@ -27,6 +33,12 @@ final class HeartbeatWatchdogState
 
     /** True once the current silence episode has been surfaced; cleared by the next inbound frame. */
     public bool $notified = false;
+
+    /**
+     * True while the user's handler runs ({@see callHandler()}). The watchdog neither recreates nor reports then
+     * (#454).
+     */
+    public bool $handlerRunning = false;
 
     /**
      * True while a recreate is in flight, serializing the two fibers that can trigger one for an ordered
@@ -93,5 +105,22 @@ final class HeartbeatWatchdogState
     {
         $this->lastActivityNs = hrtime(true);
         $this->notified = false;
+    }
+
+    /**
+     * Calls the user's handler and counts the silence again from the end of the call, also when it throws.
+     *
+     * @param callable(NatsMessage):void $handler
+     */
+    public function callHandler(callable $handler, NatsMessage $message): void
+    {
+        $this->handlerRunning = true;
+
+        try {
+            $handler($message);
+        } finally {
+            $this->handlerRunning = false;
+            $this->touch();
+        }
     }
 }

@@ -1581,7 +1581,11 @@ final class JetStreamContext
                 $gapSignaled = false;
             }
 
-            $handler($message);
+            if ($state === null) {
+                $handler($message);
+            } else {
+                $state->callHandler($handler, $message);
+            }
         };
     }
 
@@ -2118,7 +2122,7 @@ final class JetStreamContext
                     }
 
                     // No JetStream ACK metadata to order on; deliver best-effort.
-                    $handler($message);
+                    $state->callHandler($handler, $message);
 
                     return;
                 }
@@ -2148,7 +2152,7 @@ final class JetStreamContext
                     // initial-policy re-application (loss on 'new', full re-replay on 'all').
                     $lastStreamSeq = $metadata->streamSequence;
                 }
-                $handler($message);
+                $state->callHandler($handler, $message);
             };
 
             $sid = $this->client->subscribe($deliver, $deliverHandler)->await();
@@ -5256,7 +5260,8 @@ final class JetStreamContext
      * the sequence-gap logic can never observe because it only runs when a frame arrives (nats.go's
      * ErrConsumerNotActive monitor). On a miss the watchdog rebases the activity clock and invokes
      * $state->onMiss (recreate for ordered; error-listener notification for a caller-owned push) once
-     * per silence episode.
+     * per silence episode. While the user's handler runs, the frames behind it wait, so the watchdog does
+     * nothing then and the two intervals are counted from the end of the call (#454).
      *
      * The repeat timer holds the client and the activity state WEAKLY (mirroring the #126 ping timer)
      * so it can never root an abandoned connection graph, and it self-cancels the moment the
@@ -5309,6 +5314,11 @@ final class JetStreamContext
                 // activity clock so the silence window restarts once the connection is Open again.
                 $state->lastActivityNs = hrtime(true);
 
+                return;
+            }
+
+            if ($state->handlerRunning) {
+                // The frames behind the running call wait unread: their silence is not the consumer's (#454).
                 return;
             }
 
