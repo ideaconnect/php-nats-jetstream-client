@@ -12161,7 +12161,8 @@ final class JetStreamContextTest extends TestCase
                 }
             }
 
-            return $frames;
+            // One read, as a server's replay often arrives with the reply that announces its consumer (#446).
+            return [implode('', $frames)];
         };
     }
 
