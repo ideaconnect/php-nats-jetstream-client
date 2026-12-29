@@ -1,0 +1,19 @@
+{
+    // Config of the diff run (INFECTION_DIFF_BASE, see scripts/run-mutation.sh). The same as infection.json5
+    // except for "timeout"; keep the other settings of the two files in step.
+    "$schema": "vendor/infection/infection/resources/schema.json",
+    "source": {
+        "directories": ["src"]
+    },
+    "mutators": {
+        "@default": true
+    },
+    // Infection adds up the times of the test classes that cover a line, and when the sum reaches "timeout" it
+    // skips the mutant without running it. The number has to be above the time of the whole unit suite (487 s,
+    // the way Infection adds it up), since no line can be covered by more than that.
+    "timeout": 600,
+    "logs": {
+        "text": "build/infection/infection.log",
+        "summary": "build/infection/summary.log"
+    }
+}

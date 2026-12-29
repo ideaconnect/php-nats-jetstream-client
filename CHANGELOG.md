@@ -18,6 +18,16 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` The diff run of Infection (`INFECTION_DIFF_BASE=origin/main composer infection`) could pass without having
+  run a single mutant (#449). Infection skips a mutant when the tests that cover its line take longer together than
+  the time budget, and leaves it out of the score. The diff run now reads `infection-diff.json5`, with a budget of
+  600 s instead of 20 s, and fails when a mutant is skipped all the same, naming each one. It takes longer than
+  before, and it can now fail on survivors that it used to skip. The full run is unchanged.
+
 ## [2.52.14] - 2026-12-29
 
 ### Fixed
