@@ -18,6 +18,7 @@ use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
 
 use function Amp\async;
 use function Amp\delay;
@@ -267,6 +268,26 @@ final class ServiceDrainTest extends TestCase
         self::assertSame([], self::answered($transport));
         $gate->complete();
         $this->waitFor(static fn(): bool => self::answered($transport) === ['a'], 'the request is answered');
+    }
+
+    /**
+     * A drain() that ends before its limit takes the limit's timer with it. The event loop waits for that timer, so one
+     * left behind would keep a worker that has nothing else to do alive for the rest of the request timeout.
+     */
+    public function testADrainThatEndsEarlyLeavesNoTimerInTheEventLoop(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport);
+        $service = $client->service('svc', '1.0.0')->addEndpoint('work', 'svc.work', static fn(): string => 'ok');
+        $service->start()->await();
+        $before = EventLoop::getIdentifiers();
+
+        $service->drain()->await();
+
+        self::assertSame([], array_values(array_filter(
+            array_diff(EventLoop::getIdentifiers(), $before),
+            static fn(string $id): bool => EventLoop::isReferenced($id),
+        )));
     }
 
     /**
