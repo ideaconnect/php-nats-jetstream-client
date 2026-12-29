@@ -307,9 +307,10 @@ final class NatsClient
     /**
      * Delivers what another read has queued for $sid and not reached, without reading
      * ({@see NatsConnection::deliverWhatIsQueuedFor()}): for a pull about to settle its refusal, whose frames can wait
-     * behind a delivery held up in an earlier subscription's handler.
+     * behind a delivery held up in an earlier subscription's handler, and for a service's drain() while the client
+     * drains (#453).
      *
-     * @internal Low-level mechanism for the JetStream pulls; not part of the supported API.
+     * @internal Low-level mechanism for the JetStream pulls and the service framework; not part of the supported API.
      */
     public function deliverWhatIsQueuedFor(int $sid): void
     {
@@ -402,6 +403,30 @@ final class NatsClient
     public function isSubscriptionActive(int $sid): bool
     {
         return $this->connection->isSubscriptionActive($sid);
+    }
+
+    /**
+     * Whether handlers of the drained $sids still have messages to come ({@see NatsConnection::isServing()}, #453).
+     *
+     * @internal For the service framework's drain(); not part of the supported API.
+     *
+     * @param array<int, int> $sids
+     * @param bool $flushToo Whether the flush of a drain() of this client counts too.
+     */
+    public function isServing(array $sids, bool $flushToo): bool
+    {
+        return $this->connection->isServing($sids, $flushToo);
+    }
+
+    /**
+     * Whether the caller is a subscription's handler, or code it calls
+     * ({@see NatsConnection::isDeliveringInThisFiber()}, #453).
+     *
+     * @internal For the service framework's drain(); not part of the supported API.
+     */
+    public function isDeliveringInThisFiber(): bool
+    {
+        return $this->connection->isDeliveringInThisFiber();
     }
 
     /**

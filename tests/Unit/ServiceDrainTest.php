@@ -27,7 +27,8 @@ use function Amp\delay;
  * How a service ends while requests wait in the client (#447), over the scripted server in {@see ReconnectingTransport}:
  * drain(), and run() when its timeout or cancellation ends it, answer every request the client has already received
  * before they return, within one request timeout. Both used to unsubscribe the endpoints and so discard what was queued
- * behind a running handler: its senders got no reply and timed out.
+ * behind a running handler: its senders got no reply and timed out. A handler may await the drain() of a service, also
+ * while the client's own drain() runs that handler (#453).
  *
  * A handler is held up with {@see HeldUpDelivery} rather than for a time, so that what must happen while it runs has
  * happened when it returns. Each request's reply subject is `_INBOX.<name>`, and {@see answered()} lists the names of the
@@ -39,6 +40,9 @@ final class ServiceDrainTest extends TestCase
 
     /** @var list<string> What the client reported to its error listener. */
     private array $errors = [];
+
+    /** @var list<string>|null The requests answered when the done handler ran ({@see recordTheAnswersAtDone()}). */
+    private ?array $answeredAtDone = null;
 
     protected function tearDown(): void
     {
@@ -433,6 +437,328 @@ final class ServiceDrainTest extends TestCase
         self::assertSame([], $this->errors);
     }
 
+    /**
+     * An endpoint handler that drains its service and then ends run(), an "admin" endpoint that shuts the instance down:
+     * its drain() does not wait for the requests queued behind another endpoint's running handler, but the drain() that
+     * ends run() does (#453). run() used to return at once, and the disconnect() after it discarded them.
+     */
+    public function testARunThatAHandlerEndsAfterADrainWaitsForTheRequestsThatDrainLeftBehind(): void
+    {
+        $transport = new ReconnectingTransport();
+        $hold = $this->hold();
+        $run = $this->runShutDownByARequest($transport, $hold, static fn(): null => null);
+
+        $this->waitFor(static fn(): bool => self::answered($transport) === ['shutdown'], 'the handler that ends run() has returned');
+        delay(0.03);
+        self::assertFalse($run->isComplete(), 'run() waits for the requests behind the held handler');
+
+        $hold->end('the test');
+        $start = hrtime(true);
+        $run->await(new TimeoutCancellation(2));
+
+        self::assertLessThan(1.5, (hrtime(true) - $start) / 1e9, 'run() did not wait out its limit of 3 s');
+        self::assertSame(['shutdown', 'a', 'b', 'c'], self::answered($transport));
+        self::assertSame([], $this->errors);
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function whoDrainedAtTheLimit(): iterable
+    {
+        yield 'the application drained' => [false];
+        yield 'an endpoint handler drained' => [true];
+    }
+
+    /**
+     * A drain() that ran into its limit has used it up for what is left: the end of run() after it does not wait for the
+     * same requests again, whoever called that drain() (#453).
+     */
+    #[DataProvider('whoDrainedAtTheLimit')]
+    public function testARunThatEndsAfterADrainAtItsLimitDoesNotWaitAgain(bool $byAHandler): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, requestTimeoutMs: 300);
+        $hold = $this->hold();
+        $service = $this->serviceHolding($client, $hold);
+        $service->addEndpoint('drain', 'svc.drain', static function () use ($service): string {
+            $service->drain()->await();
+
+            return 'drained';
+        });
+        $stop = new DeferredCancellation();
+        $run = $service->run(cancellation: $stop->getCancellation());
+        $this->waitFor(static fn(): bool => $transport->sidFor('svc.drain') !== null, 'the endpoints are subscribed');
+        $this->startReadLoop($client);
+        self::request($transport, 'svc.work', 'a', 'b');
+        $hold->began->getFuture()->await(new TimeoutCancellation(2));
+        $start = hrtime(true);
+        if ($byAHandler) {
+            // A handler's drain() waits for its flush alone, which this server does not answer.
+            $transport->answerPings = false;
+            self::request($transport, 'svc.drain', 'drain');
+            $this->waitFor(static fn(): bool => self::answered($transport) === ['drain'], "the handler's drain() has ended");
+        } else {
+            $service->drain()->await();
+        }
+        self::assertGreaterThan(0.25, (hrtime(true) - $start) / 1e9, 'the drain() took its limit of 0.3 s');
+
+        $start = hrtime(true);
+        $stop->cancel();
+        $run->await(new TimeoutCancellation(2));
+
+        self::assertLessThan(0.15, (hrtime(true) - $start) / 1e9, 'the end of run() did not take another limit');
+        self::assertTrue($hold->held, 'the handler was still running');
+    }
+
+    /**
+     * stop() waits for nobody, and so run() ends at once when a handler drained the service, stopped it and ended run():
+     * what the drain() left behind is no longer waited for (#453).
+     */
+    public function testAStopAfterAHandlersDrainLetsRunEndAtOnce(): void
+    {
+        $hold = $this->hold();
+        $run = $this->runShutDownByARequest(new ReconnectingTransport(), $hold, static function (Service $service): void {
+            $service->stop()->await();
+        });
+
+        $run->await(new TimeoutCancellation(1));
+
+        self::assertTrue($hold->held, 'the other handler was still running');
+    }
+
+    /** @return iterable<string, array{bool, bool}> */
+    public static function controlMessageDeliveries(): iterable
+    {
+        yield "the service subscribed first, the drain's flush reads" => [false, false];
+        yield "the application subscribed first, the drain's flush reads" => [true, false];
+        yield "the service subscribed first, the application's loop reads" => [false, true];
+        yield "the application subscribed first, the application's loop reads" => [true, true];
+    }
+
+    /**
+     * A control message whose handler awaits the service's drain(), delivered while the client itself drains (#453): the
+     * client's drain waits for that handler, so the handler's drain() must not wait for the client's. Both used to wait
+     * out the request timeout, and what was queued behind the control message was discarded. The service's drain() now
+     * answers the requests that are queued behind the control message itself, before the done handler runs.
+     */
+    #[DataProvider('controlMessageDeliveries')]
+    public function testAHandlerThatTheClientsDrainWaitsForMayAwaitTheServicesDrain(bool $applicationFirst, bool $loopReads): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport);
+        $service = $client->service('svc', '1.0.0')->addEndpoint('work', 'svc.work', static fn(): string => 'ok');
+        $this->recordTheAnswersAtDone($service, $transport);
+        $control = $this->drainOnControlMessages($client, $service, $applicationFirst);
+        $frames = self::frames($transport, 'svc.work', 'a', 'b') . self::frames($transport, 'app.stop', 'x', 'y');
+
+        $start = hrtime(true);
+        if ($loopReads) {
+            // The loop has the socket when the drain begins, and the drain's flush is not over before both messages are
+            // handled.
+            $this->startReadLoop($client);
+            delay(0.005);
+            $transport->answerPings = false;
+            $draining = $client->drain();
+            $this->waitFor(static fn(): bool => $transport->sidFor('svc.work') === null && $transport->sidFor('app.stop') === null, 'the client drains');
+            $transport->pushFrame($frames);
+            $this->waitFor(static fn(): bool => $control->handled === 2, 'both control messages are handled');
+            $transport->pushFrame("PONG\r\n");
+        } else {
+            $transport->pushFrame($frames);
+            $draining = $client->drain();
+        }
+        $draining->await(new TimeoutCancellation(5));
+
+        self::assertLessThan(1.5, (hrtime(true) - $start) / 1e9, 'no drain waited out its limit of 3 s');
+        self::assertSame(2, $control->handled);
+        self::assertSame(['a', 'b'], self::answered($transport));
+        self::assertSame(['a', 'b'], $this->answeredAtDone);
+        self::assertSame([], $this->errors);
+    }
+
+    /**
+     * The same when the handler was running before the client's drain() began, its service's drain() still waiting for
+     * the PONG of its own flush (#453).
+     */
+    public function testTheClientsDrainMayBeginDuringTheFlushOfAServicesDrain(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport);
+        $service = $client->service('svc', '1.0.0')->addEndpoint('work', 'svc.work', static fn(): string => 'ok');
+        $this->recordTheAnswersAtDone($service, $transport);
+        $control = $this->drainOnControlMessages($client, $service, applicationFirst: true);
+        $this->startReadLoop($client);
+        $transport->answerPings = false;
+        $pings = count($transport->controlLinesStartingWith('PING'));
+        $transport->pushFrame(self::frames($transport, 'app.stop', 'x') . self::frames($transport, 'svc.work', 'a', 'b'));
+        $this->waitFor(static fn(): bool => count($transport->controlLinesStartingWith('PING')) === $pings + 1, "the service's drain flushes");
+
+        $start = hrtime(true);
+        $draining = $client->drain();
+        $this->waitFor(static fn(): bool => count($transport->controlLinesStartingWith('PING')) === $pings + 2, "the client's drain flushes");
+        $transport->pushFrame("PONG\r\nPONG\r\n");
+        $draining->await(new TimeoutCancellation(5));
+
+        self::assertLessThan(1.5, (hrtime(true) - $start) / 1e9, 'no drain waited out its limit of 3 s');
+        self::assertSame(1, $control->handled);
+        self::assertSame(['a', 'b'], $this->answeredAtDone);
+        self::assertSame([], $this->errors);
+    }
+
+    /** @return iterable<string, array{string, bool}> */
+    public static function requestsBesideTheClientsDrain(): iterable
+    {
+        yield 'requests that are queued' => ['queued', false];
+        yield "requests that arrive during the drain's flush" => ['late', false];
+        yield "requests that arrive during the drain's flush, another subscription's handler running" => ['busy', false];
+        yield "requests that arrive during the drain's flush, on the client's second connection" => ['late', true];
+    }
+
+    /**
+     * run() is cancelled in the step in which the client's drain() is called: the done handler still runs only once
+     * every request is answered, those included that the client's flush brings, so it can close what the endpoint
+     * handlers use (#447, #453).
+     */
+    #[DataProvider('requestsBesideTheClientsDrain')]
+    public function testTheDoneHandlerOfARunCancelledBesideTheClientsDrainRunsAfterTheLastAnswer(string $when, bool $secondConnection): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport);
+        if ($secondConnection) {
+            // The end of this drain's flush says nothing about the flush of the next one.
+            $client->drain()->await();
+            $client->connect()->await();
+        }
+        $service = $client->service('svc', '1.0.0')->addEndpoint('work', 'svc.work', static function (): string {
+            delay(0.01);
+
+            return 'ok';
+        });
+        $this->recordTheAnswersAtDone($service, $transport);
+        $hold = $this->hold();
+        $client->subscribe('app.other', $hold->handler())->await();
+        $stop = new DeferredCancellation();
+        $run = $service->run(cancellation: $stop->getCancellation());
+        $this->waitFor(static fn(): bool => $transport->sidFor('svc.work') !== null, 'the endpoint is subscribed');
+        delay(0.01);
+        $requests = self::frames($transport, 'svc.work', 'a', 'b', 'c');
+        $other = self::frames($transport, 'app.other', 'other');
+
+        if ($when === 'queued') {
+            $transport->pushFrame($requests);
+            delay(0.003);
+            $stop->cancel();
+            $draining = $client->drain();
+        } else {
+            $transport->answerPings = false;
+            $stop->cancel();
+            $draining = $client->drain();
+            $this->waitFor(static fn(): bool => $transport->sidFor('svc.work') === null && $transport->sidFor('app.other') === null, 'the client drains');
+            if ($when === 'busy') {
+                $transport->pushFrame($other);
+                $hold->began->getFuture()->await(new TimeoutCancellation(2));
+            }
+            delay(0.02);
+            self::assertNull($this->answeredAtDone, 'the done handler waits for the flush');
+            $transport->pushFrame($requests);
+            $transport->pushFrame("PONG\r\n");
+            $hold->end('the test');
+        }
+        Future\await([$draining, $run], new TimeoutCancellation(5));
+
+        self::assertSame(['a', 'b', 'c'], self::answered($transport));
+        self::assertSame(['a', 'b', 'c'], $this->answeredAtDone);
+        self::assertSame([], $this->errors);
+    }
+
+    /**
+     * The limit of the service's drain() also holds for the requests it answers itself while the client drains: an
+     * endpoint handler that takes longer does not keep it, nor the control message's handler that awaits it (#453).
+     */
+    public function testTheLimitHoldsForTheRequestsAServicesDrainAnswersDuringTheClientsDrain(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, requestTimeoutMs: 300);
+        $hold = $this->hold();
+        $service = $this->serviceHolding($client, $hold);
+        $control = $this->drainOnControlMessages($client, $service, applicationFirst: true);
+        $transport->pushFrame(self::frames($transport, 'app.stop', 'x') . self::frames($transport, 'svc.work', 'a', 'b'));
+
+        $start = hrtime(true);
+        $draining = $client->drain();
+        $this->waitFor(static fn(): bool => $control->handled === 1, "the service's drain() has ended");
+        $took = (hrtime(true) - $start) / 1e9;
+
+        self::assertTrue($hold->held, 'the endpoint handler was still running');
+        self::assertGreaterThan(0.25, $took);
+        self::assertLessThan(1.5, $took);
+        $draining->await(new TimeoutCancellation(5));
+        self::assertSame(['drain deadline exceeded: 1 buffered message(s) were not delivered before close'], $this->errors, 'request b');
+    }
+
+    /**
+     * A run() whose endpoint `svc.work` is held up in the first of three requests, a to c, and which the request
+     * `shutdown` to another endpoint then ends: its handler drains the service, does $next and cancels run().
+     *
+     * @param \Closure(Service): mixed $next
+     * @return Future<void> The run().
+     */
+    private function runShutDownByARequest(ReconnectingTransport $transport, HeldUpDelivery $hold, \Closure $next): Future
+    {
+        $client = $this->client($transport);
+        $stop = new DeferredCancellation();
+        $service = $this->serviceHolding($client, $hold);
+        $service->addEndpoint('admin', 'svc.admin', static function () use ($service, $next, $stop): string {
+            $service->drain()->await();
+            $next($service);
+            $stop->cancel();
+
+            return 'bye';
+        });
+        $run = $service->run(cancellation: $stop->getCancellation());
+        $this->waitFor(static fn(): bool => $transport->sidFor('svc.admin') !== null, 'the endpoints are subscribed');
+        // run()'s own read is held up in the handler of svc.work, so this loop reads what comes next.
+        $this->startReadLoop($client);
+        self::request($transport, 'svc.work', 'a', 'b', 'c');
+        $hold->began->getFuture()->await(new TimeoutCancellation(2));
+        self::request($transport, 'svc.admin', 'shutdown');
+
+        return $run;
+    }
+
+    /**
+     * Starts $service beside a subscription of the application's own on `app.stop`, made before or after the service's,
+     * whose handler awaits the service's drain(). Messages are delivered in the order of the subscriptions.
+     *
+     * @return object{handled: int} Counts the messages whose handler has returned.
+     */
+    private function drainOnControlMessages(NatsClient $client, Service $service, bool $applicationFirst): object
+    {
+        $control = new class {
+            public int $handled = 0;
+        };
+        $drain = static function () use ($service, $control): void {
+            $service->drain()->await();
+            ++$control->handled;
+        };
+        if ($applicationFirst) {
+            $client->subscribe('app.stop', $drain)->await();
+            $service->start()->await();
+        } else {
+            $service->start()->await();
+            $client->subscribe('app.stop', $drain)->await();
+        }
+
+        return $control;
+    }
+
+    /** Has {@see $answeredAtDone} hold the names of the requests that were answered when the done handler ran. */
+    private function recordTheAnswersAtDone(Service $service, ReconnectingTransport $transport): void
+    {
+        $service->onDone(function () use ($transport): void {
+            $this->answeredAtDone = self::answered($transport);
+        });
+    }
+
     private function client(ReconnectingTransport $transport, int $requestTimeoutMs = 3_000): NatsClient
     {
         $client = $this->own(new NatsClient(new NatsOptions(
@@ -486,11 +812,22 @@ final class ServiceDrainTest extends TestCase
     /** Sends one read with a request of each name to the endpoint subscribed on $subject. */
     private static function request(ReconnectingTransport $transport, string $subject, string ...$names): void
     {
-        $sid = (int) $transport->sidFor($subject);
-        $transport->pushFrame(implode('', array_map(
+        $transport->pushFrame(self::frames($transport, $subject, ...$names));
+    }
+
+    /**
+     * The frames of a request of each name for the subscription on $subject. The transport forgets a sid at its UNSUB, so
+     * what is to arrive after that is built before.
+     */
+    private static function frames(ReconnectingTransport $transport, string $subject, string ...$names): string
+    {
+        $sid = $transport->sidFor($subject);
+        self::assertNotNull($sid, $subject . ' is subscribed');
+
+        return implode('', array_map(
             static fn(string $name): string => ReconnectingTransport::msgFrame($subject, $sid, 'x', '_INBOX.' . $name),
             $names,
-        )));
+        ));
     }
 
     /** @return list<string> The names of the requests answered so far, in the order of their replies. */
