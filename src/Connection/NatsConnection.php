@@ -3039,17 +3039,17 @@ final class NatsConnection
     }
 
     /**
-     * Whether handlers of $sids, which {@see drainSubscriptions()} has drained, still have messages to come: what a
-     * service's drain() waits for. A drained subscription is removed once its queue is empty, by the delivery that was
-     * under way, so one that is still registered has something left. Not while the client's own drain() is Draining: that
-     * one keeps every subscription until it closes the connection, which it does only after the handlers it runs have
-     * returned, so a handler waiting for the removal would wait for itself (#453). Then it is what is queued or in a
-     * handler that counts and, with $flushToo, the client's flush, which can still bring messages for $sids.
+     * Whether messages for $sids are still queued or in a handler, once {@see drainSubscriptions()} has drained them:
+     * what a service's drain() waits for. The delivery that was under way removes such a subscription when its queue is
+     * empty, so one that is still registered is not done. That does not hold while the client's own drain() is Draining:
+     * it removes the subscriptions only after every handler it runs has returned, and a handler waiting for that would
+     * wait for itself (#453). What counts then is the queue and the running handler themselves and, with $flushToo, the
+     * client's flush, which can still bring messages for $sids.
      *
      * @internal For the service framework's drain(); not part of the supported API.
      *
      * @param array<int, int> $sids
-     * @param bool $flushToo Whether to count the flush of the client's drain(): not for a caller that a delivery runs
+     * @param bool $flushToo Whether the flush of the client's drain() counts: not for a caller that a delivery runs
      *        ({@see isDeliveringInThisFiber()}), since the flush can be waiting for that very handler.
      */
     public function isServing(array $sids, bool $flushToo): bool

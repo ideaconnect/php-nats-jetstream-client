@@ -727,11 +727,11 @@ final class Service
      * {@see stop()} comes first.
      *
      * The handler of another subscription, or of a pull consumer, may await it too, also while the client's own
-     * {@see NatsClient::drain()} runs that handler (#453). It then waits for the service's requests as usual, except for
-     * one that the client's flush still brings after the drain() of a subscription's handler has returned: that request
-     * is answered by the client's drain(). One case is left: an endpoint handler makes a request of its own, and the
-     * read that waits for the reply delivers to the handler that awaits this drain(). Each then waits for the other
-     * until the limit, and the request can time out. Start the drain() there without awaiting it, or end run() instead.
+     * {@see NatsClient::drain()} runs that handler (#453). A request that the client's flush brings only after this
+     * drain() has returned is answered by the client's. One case stays: an endpoint handler makes a request of its own,
+     * and the read that waits for its reply delivers the message whose handler awaits this drain(). Each then waits for
+     * the other until the limit, and the request can time out. Start the drain() there without awaiting it, or cancel
+     * run() instead.
      *
      * A stop() called meanwhile does not cut the drain short.
      *
@@ -795,10 +795,9 @@ final class Service
     }
 
     /**
-     * Waits until every request for $sids is answered, for a {@see drain()} whose own flush is over. What is queued
-     * behind a running handler is answered by the delivery that runs it. While the client itself drains, the rest is
-     * queued for that drain, which may be standing in the very handler that awaits this one, so it is answered here
-     * (#453).
+     * Waits until every request for $sids is answered, for a {@see drain()} whose own flush is over. The delivery that
+     * runs a handler also answers what is queued behind it. While the client itself drains, the rest is left to that
+     * drain, which may be standing in the very handler that awaits this one, so it is answered here (#453).
      *
      * @param list<int> $sids
      * @param bool $flushToo Whether to wait for the flush of the client's drain() too, which can still bring requests.
