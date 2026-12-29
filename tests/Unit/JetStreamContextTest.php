@@ -46,8 +46,8 @@ final class JetStreamContextTest extends TestCase
     /** Idle heartbeat of the busy-handler tests (#454): the watchdog fires after two intervals of silence. */
     private const BUSY_HEARTBEAT_NS = 50_000_000;
 
-    /** A handler call of six and a half intervals: far past the miss threshold, and ending between two ticks. */
-    private const BUSY_HANDLER_S = 0.325;
+    /** A handler call of six intervals: far past the miss threshold. */
+    private const BUSY_HANDLER_S = 0.3;
 
     /**
      * Every client a test makes is registered as it is constructed (#183), and closed and checked here; what is left
@@ -12014,7 +12014,7 @@ final class JetStreamContextTest extends TestCase
                 return;
             }
 
-            delay(self::BUSY_HANDLER_S);
+            self::busyHandlerCall();
             $log[] = 'end ' . $message->payload;
             $endOfFirstNs = hrtime(true);
             if ($handlerThrows) {
@@ -12091,7 +12091,7 @@ final class JetStreamContextTest extends TestCase
 
         $handler = static function (NatsMessage $message) use (&$log, &$endNs): void {
             $log[] = 'start ' . $message->payload;
-            delay(self::BUSY_HANDLER_S);
+            self::busyHandlerCall();
             $log[] = 'end ' . $message->payload;
             $endNs = hrtime(true);
         };
@@ -12163,6 +12163,16 @@ final class JetStreamContextTest extends TestCase
 
             return $frames;
         };
+    }
+
+    /**
+     * A busy handler call that blocks the loop for its last 60 ms, more than one interval. No watchdog tick runs then,
+     * so a clock that a tick set during the call is clearly older than one set when the call ended.
+     */
+    private static function busyHandlerCall(): void
+    {
+        delay(self::BUSY_HANDLER_S - 0.06);
+        usleep(60_000);
     }
 
     /**
