@@ -11,9 +11,12 @@
     "mutators": {
         "@default": true
     },
-    // Generous per-mutant timeout: async / event-loop code (delays, heartbeats, reconnect backoff) is
-    // slower than typical synchronous code, and a too-low budget makes Infection skip those mutants
-    // (excluding them from the score) rather than evaluating them.
+    // The time budget of one mutant, in seconds. Infection runs the fastest test class that covers the line first
+    // and stops the mutant when the time is up. The mutant then counts as skipped when the classes that cover the
+    // line take at least that long together, and as timed out otherwise. A skipped mutant is left out of the score.
+    // Do not lower the number to make the run faster. A mutant that survives needs the most time, because every test
+    // that covers it has to run, so a shorter budget turns survivors into skipped mutants: the score rises while the
+    // run sees less. By the times of a random sample of 402 mutants (#455), 5 s would show 3 of its 12 survivors.
     "timeout": 20,
     "logs": {
         "text": "build/infection/infection.log",

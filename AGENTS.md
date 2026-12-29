@@ -112,7 +112,7 @@ Use this file as the authoritative project guide for coding agents working in th
 
 - Run mutation testing (Infection) on the lines you changed, against `origin/main`; it fails below a 90% MSI. Needs
   PHP 8.3+, a coverage driver (Xdebug or PCOV) and Infection, which is not in `require-dev`
-  (`composer require --dev infection/infection:^0.33`; do not commit the change it makes to `composer.json`):
+  (`composer require --dev infection/infection:^0.35.9`; do not commit the change it makes to `composer.json`):
   `INFECTION_DIFF_BASE=origin/main composer infection`
 
 - Run mutation testing on the whole unit-covered tree (well over an hour):
