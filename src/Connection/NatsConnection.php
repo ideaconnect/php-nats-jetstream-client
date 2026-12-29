@@ -142,8 +142,9 @@ final class NatsConnection
      * re-enter the drain for the SAME sid and deliver its next message on top of the suspended one.
      * This per-sid guard makes same-sid delivery non-reentrant (FIFO preserved - the suspended loop
      * resumes and continues), while leaving OTHER sids deliverable so nested requests still complete.
+     * Each sid maps to the object id of the fiber that delivers it ({@see isDeliveringInThisFiber()}, #453).
      *
-     * @var array<int, true>
+     * @var array<int, int>
      */
     private array $dispatchingSids = [];
     /**
@@ -503,6 +504,11 @@ final class NatsConnection
      * a drain begins.
      */
     private bool $drainDeliverySealed = false;
+    /**
+     * Whether the flush of the {@see drain()} under way is over, so that the server sends no subscription but the reply
+     * inbox anything more ({@see isServing()}, #453). Set back as the next drain enters Draining.
+     */
+    private bool $drainFlushed = false;
     /**
      * What the drain's deadline left undelivered, counted where it was when the deadline sealed the delivery phase
      * ({@see sealDrainDelivery()}, #213), for the drain's "drain deadline exceeded" report: null while nothing was
@@ -1883,6 +1889,7 @@ final class NatsConnection
         if ($connected) {
             $this->state = ConnectionState::Draining;
             $this->drainDelivers = true;
+            $this->drainFlushed = false;
         }
         // Close-intent: a recovery triggered mid-drain must not re-open the connection (#84) - and one
         // still in flight when the budget ran out stops now, its backoff cut short.
@@ -1906,6 +1913,7 @@ final class NatsConnection
         // teardown below apply.
         if ($connected) {
             $this->unsubscribeAndFlushForDrain($drainDeadline);
+            $this->drainFlushed = true;
         }
 
         // The drain's participants hold messages the connection handed them long before, which their handlers have not
@@ -3028,6 +3036,53 @@ final class NatsConnection
     public function isSubscriptionActive(int $sid): bool
     {
         return isset($this->subscriptions[$sid]);
+    }
+
+    /**
+     * Whether messages for $sids are still queued or in a handler, once {@see drainSubscriptions()} has drained them:
+     * what a service's drain() waits for. The delivery that was under way removes such a subscription when its queue is
+     * empty, so one that is still registered is not done. That does not hold while the client's own drain() is Draining:
+     * it removes the subscriptions only after every handler it runs has returned, and a handler waiting for that would
+     * wait for itself (#453). What counts then is the queue and the running handler themselves and, with $flushToo, the
+     * client's flush, which can still bring messages for $sids.
+     *
+     * @internal For the service framework's drain(); not part of the supported API.
+     *
+     * @param array<int, int> $sids
+     * @param bool $flushToo Whether the flush of the client's drain() counts: not for a caller that a delivery runs
+     *        ({@see isDeliveringInThisFiber()}), since the flush can be waiting for that very handler.
+     */
+    public function isServing(array $sids, bool $flushToo): bool
+    {
+        if ($this->state !== ConnectionState::Draining) {
+            return array_filter($sids, $this->isSubscriptionActive(...)) !== [];
+        }
+
+        foreach ($sids as $sid) {
+            if (isset($this->dispatchingSids[$sid]) || isset($this->pendingDirty[$sid])) {
+                return true;
+            }
+        }
+
+        return $flushToo && !$this->drainFlushed;
+    }
+
+    /**
+     * Whether the caller is a subscription's handler, or code it calls: its fiber is delivering a subscription's
+     * messages, and the read that delivers them, the flush of a drain() for one, goes on only once it returns. The
+     * handler of a pull consumer runs in the run's own fiber, and does not count.
+     *
+     * @internal For the service framework's drain(); not part of the supported API.
+     */
+    public function isDeliveringInThisFiber(): bool
+    {
+        return in_array($this->currentFiberId(), $this->dispatchingSids, true);
+    }
+
+    /** The object id of the current fiber, or this connection's own outside of any, for {@see $dispatchingSids}. */
+    private function currentFiberId(): int
+    {
+        return spl_object_id(\Fiber::getCurrent() ?? $this);
     }
 
     /**
@@ -5884,7 +5939,7 @@ final class NatsConnection
      * of the -ERR (review of #264). Nothing when nothing is queued for $sid, when a delivery to $sid is under way
      * further up some fiber's stack (that one delivers it), or when the queue is a disconnect()'s to discard
      * ({@see leftoversBelongToAClose()}). An overflow or a handler failure of $sid is thrown, as an operation's read
-     * throws it.
+     * throws it. A service's drain() answers its requests with it while the client drains (#453).
      *
      * @internal For the library's own operations; not part of the supported API.
      */
@@ -9640,7 +9695,7 @@ final class NatsConnection
             return 0;
         }
 
-        $this->dispatchingSids[$sid] = true;
+        $this->dispatchingSids[$sid] = $this->currentFiberId();
 
         // Deliveries made by THIS pass, for the mid-drain budget check below: the head delivery of a
         // pass is always permitted (drain()'s dedicated final pass keeps its pinned deliver-what-the-

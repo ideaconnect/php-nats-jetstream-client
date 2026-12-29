@@ -18,7 +18,19 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.52.17] - 2026-12-29
+
+### Fixed
+
+- `[bugfix]` A handler that awaited `Service::drain()` while `$client->drain()` was under way held both up for the whole
+  request timeout (10 s by default), and what was queued behind it was discarded, with a `drain deadline exceeded`
+  report (#453). 2.52.14 brought this. It affected handlers of other subscriptions, such as a control message that shuts
+  the instance down, and handlers of pull consumers. The two drains no longer wait for each other, and the service's
+  `drain()` answers the requests that are waiting before it returns.
+- `[bugfix]` `Service::run()` returned at once when an endpoint handler had awaited the service's `drain()` and then
+  cancelled `run()`, and a `disconnect()` after it discarded the requests still queued behind other handlers (#453).
+  `run()`, or whichever `drain()` comes next, now waits for them, within one request timeout. A `stop()` in between
+  still ends the service at once.
 
 ### Testing & CI
 

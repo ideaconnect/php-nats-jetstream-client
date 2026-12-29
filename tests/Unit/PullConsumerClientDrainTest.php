@@ -1282,6 +1282,44 @@ final class PullConsumerClientDrainTest extends TestCase
     }
 
     /**
+     * A handler may await the drain() of a service on the same client while the client's drain hands its pull over
+     * (#453): batch 10, depth 1, the pull holding m-1 to m-3 when the application drains the client. The client's drain
+     * keeps every subscription until the hand-over is done, so the service's drain() must not wait until its own are gone:
+     * the handler gets all three while the connection is Draining, handle() returns 3, and nothing is reported. On
+     * 2.52.14 the first call of the handler waited out the request timeout, and m-2 and m-3 were discarded.
+     */
+    public function testAHandlerInTheDrainsHandOverMayAwaitTheDrainOfAService(): void
+    {
+        [$transport, $watched, $client, $recorder] = $this->client();
+        $service = $client->service('svc', '1.0.0')->addEndpoint('work', 'svc.work', static fn(): string => 'ok');
+        $service->start()->await();
+        $server = $this->pullServer($transport);
+        $log = self::log();
+        $run = $client->jetStream()->pullConsumer('S', 'C')->setBatching(10)->setDepth(1)->setExpiresMs(30_000)
+            ->handle(static function (NatsMessage $message, JetStreamContext $js) use ($service, $client, $log): void {
+                $service->drain()->await();
+                $log[] = 'handler ' . $message->payload . ' (' . $client->state()->name . ')';
+                self::ack($js, $message, $log);
+            });
+        $this->waitUntil(static fn(): bool => isset($server->sids['C']) && $watched->readsUnderWay === 1);
+        $this->sendEachInAReadOfItsOwn($transport, $watched, $server->sids['C'], 'C', ['m-1', 'm-2', 'm-3']);
+
+        $start = hrtime(true);
+        $client->drain()->await(new TimeoutCancellation(5));
+        [$processed, $error] = self::settle($run);
+
+        self::assertLessThan(1.0, $this->secondsSince($start), 'no drain waited out its budget of 2 s');
+        self::assertSame([
+            'handler m-1 (Draining)', 'ack of m-1 sent',
+            'handler m-2 (Draining)', 'ack of m-2 sent',
+            'handler m-3 (Draining)', 'ack of m-3 sent',
+        ], $log->getArrayCopy());
+        self::assertNull($error, sprintf('handle() threw %s', self::describe($error)));
+        self::assertSame(3, $processed);
+        self::assertSame([], $recorder->errors);
+    }
+
+    /**
      * A connected client over a watched ReconnectingTransport, closed in tearDown, with no heartbeat, so that only the
      * runs, the drain and the test read: reconnect on with waiting for it enabled, and the drain's budget
      * $requestTimeoutMs.

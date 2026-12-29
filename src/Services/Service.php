@@ -71,6 +71,14 @@ final class Service
      */
     private array $handlerFibers = [];
 
+    /**
+     * The subscriptions that a drain() called by an endpoint handler left to the deliveries under way without waiting
+     * for them: the next drain() waits for them too, also the one that ends run() (#453).
+     *
+     * @var array<int, int>
+     */
+    private array $leftToTheirDeliveries = [];
+
     /** @var array<string, ServiceEndpoint> */
     private array $endpoints = [];
 
@@ -660,6 +668,8 @@ final class Service
             } finally {
                 // Always clear state so a subsequent start() can re-subscribe cleanly.
                 $this->subscriptionSids = [];
+                // Whoever stops the service does not wait: neither does the drain() that ends run() after this.
+                $this->leftToTheirDeliveries = [];
                 $this->started = false;
                 $this->stopsRunning--;
                 $this->markDone();
@@ -712,8 +722,19 @@ final class Service
      * {@see NatsClient::drain()} gives them another request timeout; {@see NatsClient::disconnect()} discards them.
      *
      * An endpoint handler may await the drain() of its own service. That call does not wait for the requests queued
-     * behind the handler, since it would wait for itself: it returns after the flush, and they are answered once the
-     * handler has returned.
+     * behind a running handler, since it would wait for itself: it returns after the flush, and they are answered once
+     * that handler has returned. The next drain(), also the one that ends {@see run()}, waits for them (#453), unless a
+     * {@see stop()} comes first.
+     *
+     * The handler of another subscription, or of a pull consumer, may await it too, also while the client's own
+     * {@see NatsClient::drain()} runs that handler (#453). A request that the client's flush brings only after this
+     * drain() has returned is answered by the client's. One case stays: an endpoint handler makes a request of its own,
+     * and the read that waits for its reply delivers the message whose handler awaits this drain(). Each then waits for
+     * the other until the limit, and the request can time out. Start the drain() there without awaiting it, or cancel
+     * run() instead.
+     *
+     * drain() knows a handler that calls it by its fiber. Called inside an async() that the handler awaits, it cannot
+     * tell, and can wait for that handler until the limit.
      *
      * A stop() called meanwhile does not cut the drain short.
      *
@@ -731,19 +752,21 @@ final class Service
     {
         // Taken here, in the caller's fiber: the drain itself runs in one of its own.
         $calledByAHandler = isset($this->handlerFibers[self::currentFiber()]);
+        $calledByADelivery = $this->client->isDeliveringInThisFiber();
 
-        return async(function () use ($calledByAHandler): void {
+        return async(function () use ($calledByAHandler, $calledByADelivery): void {
             // As in stop(), before the first await.
             $this->started = false;
             $this->runGeneration++;
             $this->stopsRunning++;
+            $left = [];
 
             try {
                 if ($this->starting !== null) {
                     self::awaitTheStart($this->starting);
                 }
 
-                $sids = $this->subscriptionSids; // a stop() meanwhile empties the property
+                $sids = [...$this->leftToTheirDeliveries, ...$this->subscriptionSids]; // a stop() meanwhile empties both
                 // Referenced, unlike a TimeoutCancellation's timer: a handler that waits for something no watcher of
                 // the event loop stands for must not end the loop under the drain, whose limit still has to come.
                 $limit = new DeferredCancellation();
@@ -753,23 +776,51 @@ final class Service
                 $budget = $limit->getCancellation();
                 try {
                     $this->client->drainSubscriptions($sids)->await($budget);
-                    // A subscription whose delivery was under way in another fiber is removed by that delivery, once
-                    // its queue is empty.
-                    while (!$calledByAHandler && array_filter($sids, $this->client->isSubscriptionActive(...)) !== []) {
-                        delay(0.001, cancellation: $budget);
+                    if ($calledByAHandler) {
+                        $left = array_filter($sids, $this->client->isSubscriptionActive(...));
+                    } else {
+                        $this->awaitTheDeliveries($sids, !$calledByADelivery, $budget);
                     }
                 } catch (CancelledException) {
-                    // The budget ran out: the deliveries under way go on with what is left.
+                    // The budget ran out: the deliveries under way go on with what is left, and no later drain() waits
+                    // for them again.
                 } finally {
                     EventLoop::cancel($timer);
                 }
             } finally {
                 $this->subscriptionSids = [];
+                $this->leftToTheirDeliveries = $left;
                 $this->started = false;
                 $this->stopsRunning--;
                 $this->markDone();
             }
         });
+    }
+
+    /**
+     * Waits until every request for $sids is answered, for a {@see drain()} whose own flush is over. The delivery that
+     * runs a handler also answers what is queued behind it. While the client itself drains, the rest is left to that
+     * drain, which may be standing in the very handler that awaits this one, so it is answered here (#453).
+     *
+     * @param list<int> $sids
+     * @param bool $flushToo Whether to wait for the flush of the client's drain() too, which can still bring requests.
+     *
+     * @throws CancelledException When $budget runs out first.
+     */
+    private function awaitTheDeliveries(array $sids, bool $flushToo, Cancellation $budget): void
+    {
+        while ($this->client->isServing($sids, $flushToo)) {
+            if ($this->client->state() === ConnectionState::Draining) {
+                // In a fiber of its own, so that a handler that takes longer does not hold this wait past the budget.
+                async(function () use ($sids): void {
+                    foreach ($sids as $sid) {
+                        $this->client->deliverWhatIsQueuedFor($sid);
+                    }
+                })->await($budget);
+            }
+
+            delay(0.001, cancellation: $budget);
+        }
     }
 
     /**

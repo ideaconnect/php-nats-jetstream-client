@@ -1924,9 +1924,19 @@ A service can end in three ways:
 
 If your handlers can outlast the request timeout, call `$client->drain()` next: it gives what is left another request
 timeout, while `disconnect()` discards it. An endpoint handler may await the `drain()` of its own service: that call
-does not wait for the requests queued behind the handler, which are answered once it has returned.
+does not wait for the requests queued behind the handler, which are answered once it has returned. What ends next waits
+for them: `run()`, or another `drain()`.
 
-_Verified by: [ServiceDrainTest](tests/Unit/ServiceDrainTest.php); [NatsClientIntegrationTest::testAnInstanceStoppedDuringABurstAnswersWhatItHasReceived](tests/Integration/NatsClientIntegrationTest.php)._
+The handler of another subscription, a control message for example, or of a pull consumer may await the service's
+`drain()` too, also while `$client->drain()` runs that handler. Two cases to avoid:
+
+- Your endpoint handlers make requests of their own. The read that waits for such a reply can be the one that delivers
+  the control message: the endpoint then waits for your handler, and your handler for the endpoint. The `drain()` ends at
+  its limit, and the request can time out. Start the `drain()` there without awaiting it, or cancel `run()` instead.
+- A handler, an endpoint's included, awaits an `async()` that awaits the `drain()`. The service knows a handler by its
+  fiber, so it cannot tell, and the `drain()` can wait for that handler until its limit. Await it in the handler itself.
+
+_Verified by: [ServiceDrainTest](tests/Unit/ServiceDrainTest.php), [PullConsumerClientDrainTest](tests/Unit/PullConsumerClientDrainTest.php) (`testAHandlerInTheDrainsHandOverMayAwaitTheDrainOfAService`); [NatsClientIntegrationTest::testAnInstanceStoppedDuringABurstAnswersWhatItHasReceived](tests/Integration/NatsClientIntegrationTest.php)._
 
 The read of an operation - a `request()`, a JetStream call, a polling queue - reports another
 subscription's handler that throws in the same way, delivers the rest and completes (see
