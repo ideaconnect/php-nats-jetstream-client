@@ -118,7 +118,7 @@ jobs:
     # installs it on the fly into the ephemeral CI checkout.
     #
     # It runs on main after a merge and on workflow_dispatch, not for pull requests (#308): the full run takes about
-    # 84 minutes, every other job about 12. Before pushing, run Infection on the lines you changed instead:
+    # 50 minutes, every other job up to 14. Before pushing, run Infection on the lines you changed instead:
     # `INFECTION_DIFF_BASE=origin/main composer infection` (README, "Testing").
     name: Mutation (PHP 8.3)
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'

@@ -3,7 +3,7 @@
 #
 # Two modes:
 #   * Full run (default): mutates all unit-covered code in src/ and enforces the strict MSI gate (default
-#     90%; the suite currently scores ~94%). This is the CI quality gate. Slow (tens of minutes); the
+#     90%; the suite currently scores ~94%). This is the CI quality gate. Slow (about 50 minutes on CI); the
 #     ~90% gate leaves headroom for the small run-to-run variance from async mutants near the time budget.
 #     Also fails when more than INFECTION_MAX_SKIPPED percent of the mutants were skipped as over the time
 #     budget: they were not tested, and the score leaves them out.

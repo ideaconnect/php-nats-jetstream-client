@@ -16,7 +16,8 @@
     // line take at least that long together, and as timed out otherwise. A skipped mutant is left out of the score.
     // Do not lower the number to make the run faster. A mutant that survives needs the most time, because every test
     // that covers it has to run, so a shorter budget turns survivors into skipped mutants: the score rises while the
-    // run sees less. By the times of a random sample of 402 mutants (#455), 5 s would show 3 of its 12 survivors.
+    // run sees less. By the times of a full run with these options (#455), 5 s would hide about 170 of 612 survivors
+    // and more than double the skipped mutants.
     "timeout": 20,
     "logs": {
         "text": "build/infection/infection.log",
