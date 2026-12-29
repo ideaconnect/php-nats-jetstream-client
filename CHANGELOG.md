@@ -18,7 +18,7 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.52.13] - 2026-12-29
 
 ### Fixed
 
@@ -35,6 +35,10 @@ of the next release that names the release and the entry it corrects.
 
 - A service whose version has a leading zero, such as `2026.01.05` or `24.04.1`, now throws an
   `\InvalidArgumentException` when it is constructed. Write `2026.1.5` or `24.4.1`.
+- So does a service whose version ends with a newline, as `file_get_contents()` returns it from a `VERSION` file:
+  `trim()` it. `addEndpoint()` throws the same exception for an endpoint name that ends with one.
+- A commit hash as the pre-release part can be a number with a leading zero, which SemVer does not allow
+  (`1.4.0-0512345`). Put the hash in the build part: `1.4.0+0512345`.
 
 ## [2.52.12] - 2026-12-28
 
