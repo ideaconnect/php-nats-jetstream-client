@@ -32,6 +32,7 @@ use IDCT\NATS\JetStream\Schedule;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OrderedRecreateServer;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
+use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
@@ -187,6 +188,12 @@ final class JetStreamContextTest extends TestCase
         return sprintf("MSG %s 1 %d\r\n%s\r\n", $replyTo, strlen($payload), $payload);
     }
 
+    /** The reply that fails the STREAM.INFO a recreate asks first (#464), in a test that is not about it. */
+    private static function noStreamLookup(string $replyTo): string
+    {
+        return self::muxMsg($replyTo, '{"error":{"code":503,"description":"no lookup in this test"}}');
+    }
+
     /**
      * What a server sends when it drops the client in the middle of a request - a fatal -ERR - followed by
      * the INFO and PONG that answer the client's reconnect handshake. A fatal -ERR ends the connection
@@ -211,7 +218,8 @@ final class JetStreamContextTest extends TestCase
      * captured reply-to, and (b) the rotated deliver sid collapses to the next free sid (2,3,4,...). This
      * responder removes both hazards by construction: request replies go on the captured reply-to, and
      * each deliver epoch's frames are emitted on the deliver SUB using the sid the server ACTUALLY
-     * assigned (captured live), so tests never hard-code a sid.
+     * assigned (captured live), so tests never hard-code a sid. The STREAM.INFO a recreate asks first (#464)
+     * gets a 503, after which the consumer is made as it would be without the question.
      *
      * @param list<callable(string):list<string>> $onCreate FIFO, one per CONSUMER.CREATE PUB; gets the reply-to.
      * @param list<callable(string):list<string>> $onDelete FIFO, one per CONSUMER.DELETE PUB; gets the reply-to.
@@ -258,6 +266,10 @@ final class JetStreamContextTest extends TestCase
             $replyTo = self::requestReplyTo($bytes);
             if ($replyTo === '') {
                 return [];
+            }
+
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                return [self::noStreamLookup($replyTo)];
             }
 
             $create = $onCreate[$createIdx] ?? null;
@@ -5979,6 +5991,9 @@ final class JetStreamContextTest extends TestCase
                 // Mux inbox (#118): the DELETE reply echoes on the request's captured reply-to.
                 return [self::muxMsg($replyTo, '{"success":true}')];
             }
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                return [self::noStreamLookup($replyTo)];
+            }
             if (!str_contains($bytes, '$JS.API.CONSUMER.CREATE.')) {
                 return [];
             }
@@ -6107,6 +6122,9 @@ final class JetStreamContextTest extends TestCase
             $replyTo = self::requestReplyTo($bytes);
             if (str_contains($bytes, '$JS.API.CONSUMER.DELETE.')) {
                 return [self::muxMsg($replyTo, '{"success":true}')];
+            }
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                return [self::noStreamLookup($replyTo)];
             }
             if (!str_contains($bytes, '$JS.API.CONSUMER.CREATE.')) {
                 return [];
@@ -7206,8 +7224,7 @@ final class JetStreamContextTest extends TestCase
         ]);
 
         // Mux inbox (#118): CREATE/DELETE replies on captured reply-tos. Both epochs' unparseable ack
-        // frames are delivered best-effort (the null-metadata branch runs before the name filter), so
-        // the rotated epoch's frame can land on its deliver sid regardless of the re-adopt point.
+        // frames are delivered best-effort (the null-metadata branch runs before the name filter).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
@@ -7216,7 +7233,12 @@ final class JetStreamContextTest extends TestCase
             $transport,
             onCreate: [
                 static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD1'))],
-                static fn(string $rt): array => [self::muxMsg($rt, $createReply('ORD2'))],
+                // The second epoch's unparseable frame, on its deliver sid 3, comes with its consumer: the latch is
+                // re-armed, second error.
+                static fn(string $rt): array => [
+                    self::muxMsg($rt, $createReply('ORD2')),
+                    "MSG deliver.ord 3 \$JS.ACK.EVENTS.ORD2.1.1.1.0.0.X 4\r\nbad2\r\n",
+                ],
             ],
             onDelete: [static fn(string $rt): array => [self::muxMsg($rt, $deleteReply)]],
             deliverEpochs: [
@@ -7227,10 +7249,6 @@ final class JetStreamContextTest extends TestCase
                     "MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD1.1.1.1.0.0 4\r\nmsg1\r\n",
                     // Tail-gap heartbeat -> recreate (a new consumer epoch).
                     sprintf("HMSG deliver.ord $sid %d %d\r\n%s\r\n", strlen($hbHeaders), strlen($hbHeaders), $hbHeaders),
-                ],
-                static fn(int $sid): array => [
-                    // Unparseable ack subject on the SECOND epoch -> the latch re-armed, second error.
-                    "MSG deliver.ord $sid \$JS.ACK.EVENTS.ORD2.1.1.1.0.0.X 4\r\nbad2\r\n",
                 ],
             ],
         );
@@ -10119,6 +10137,9 @@ final class JetStreamContextTest extends TestCase
                     self::muxMsg($replyTo, '{"success":true}'),
                 ];
             }
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                return [self::noStreamLookup($replyTo)];
+            }
             if (!str_contains($bytes, '$JS.API.CONSUMER.CREATE.')) {
                 return [];
             }
@@ -10313,6 +10334,9 @@ final class JetStreamContextTest extends TestCase
             if (str_contains($bytes, '$JS.API.CONSUMER.DELETE.')) {
                 return [self::muxMsg($replyTo, '{"success":true}')];
             }
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                return [self::noStreamLookup($replyTo)];
+            }
             if (!str_contains($bytes, '$JS.API.CONSUMER.CREATE.')) {
                 return [];
             }
@@ -10476,6 +10500,9 @@ final class JetStreamContextTest extends TestCase
             $replyTo = self::requestReplyTo($bytes);
             if (str_contains($bytes, '$JS.API.CONSUMER.DELETE.')) {
                 return [self::muxMsg($replyTo, '{"success":true}')];
+            }
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                return [self::noStreamLookup($replyTo)];
             }
             if (!str_contains($bytes, '$JS.API.CONSUMER.CREATE.')) {
                 return [];
@@ -12118,6 +12145,9 @@ final class JetStreamContextTest extends TestCase
                 return [self::muxMsg($replyTo, '{"success":true}')];
             }
 
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                return [self::noStreamLookup($replyTo)];
+            }
             if (!str_contains($head, '$JS.API.CONSUMER.CREATE.')) {
                 return [];
             }
@@ -12201,7 +12231,8 @@ final class JetStreamContextTest extends TestCase
     #[DataProvider('recreatesBeforeTheFirstMessage')]
     public function testAnOrderedConsumerLostBeforeItsFirstMessageIsMadeAgainWhereItBegan(array $options, ?int $delivered, array $startPoint): void
     {
-        $server = new OrderedRecreateServer(0);
+        // A `new` consumer began behind $delivered, so the stream holds that much: a shorter one would be another.
+        $server = new OrderedRecreateServer($options['deliver_policy'] === 'new' ? (int) $delivered : 0);
         $server->firstDelivered = $delivered;
         $client = $this->clientReadingInALoop($server);
         $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message): void {}, null, self::BUSY_HEARTBEAT_NS, $options)->await();
@@ -12399,10 +12430,416 @@ final class JetStreamContextTest extends TestCase
         $client->disconnect()->await();
     }
 
-    /** A client of $server that reads in a loop of its own, as an application's does. */
-    private function clientReadingInALoop(OrderedRecreateServer $server, int $requestTimeoutMs = 1000): NatsClient
+    // ─── A stream made again under its name is not read by the old sequence (#464) ───
+
+    /**
+     * The caller's policy, how many of the stream's four messages the first consumer hands over, what becomes of the
+     * stream, and the start point the consumer made again asks for.
+     *
+     * @return iterable<string, array{array<string, mixed>, int, \Closure(OrderedRecreateServer): void, array<string, mixed>}>
+     */
+    public static function streamsMetByAConsumerMadeAgain(): iterable
     {
-        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: $requestTimeoutMs, pingIntervalSeconds: 0), $server->transport));
+        $endsEarlier = static function (OrderedRecreateServer $server): void {
+            $server->lastSequence = 2;
+        };
+        $madeLater = static function (OrderedRecreateServer $server): void {
+            $server->makeStreamAgain(10);
+        };
+        $unchanged = static function (OrderedRecreateServer $server): void {};
+        $aMirrorWithBothSigns = static function (OrderedRecreateServer $server): void {
+            $server->makeStreamAgain(2);
+            $server->mirror = true;
+        };
+        // One nanosecond behind the fourth message, and the time the first consumer was created.
+        $behindTheLast = ['deliver_policy' => 'by_start_time', 'opt_start_time' => '2026-01-01T00:01:44.000000006Z'];
+        $sinceTheConsumer = ['deliver_policy' => 'by_start_time', 'opt_start_time' => OrderedRecreateServer::time(10)];
+        $bySequence = static fn(int $sequence): array => ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => $sequence];
+        $all = ['deliver_policy' => 'all'];
+        $new = ['deliver_policy' => 'new'];
+        $beyondTheEnd = $bySequence(100);
+
+        yield 'ends below what was read, created the same' => [$all, 4, $endsEarlier, $behindTheLast];
+        yield 'made later, ends past what was read' => [$all, 4, $madeLater, $behindTheLast];
+        yield 'new, nothing handed over, ends below where it began' => [$new, 0, $endsEarlier, $sinceTheConsumer];
+        yield 'new, nothing handed over, made later' => [$new, 0, $madeLater, $sinceTheConsumer];
+        yield "caller's start sequence, nothing handed over, made later" => [$beyondTheEnd, 0, $madeLater, $sinceTheConsumer];
+        yield 'the same stream' => [$all, 4, $unchanged, $bySequence(5)];
+        yield 'a mirror with both signs' => [$all, 4, $aMirrorWithBothSigns, $bySequence(5)];
+        yield "caller's start sequence beyond the end of the same stream" => [$beyondTheEnd, 0, $unchanged, $beyondTheEnd];
+    }
+
+    /**
+     * A stream that ends below what was read, or was made after the consumer, is another one: the consumer made again
+     * starts by time, right behind the last message handed over, or since the lost consumer was created.
+     *
+     * @param array<string, mixed> $options
+     * @param \Closure(OrderedRecreateServer): void $change
+     * @param array<string, mixed> $startPoint
+     */
+    #[DataProvider('streamsMetByAConsumerMadeAgain')]
+    public function testAConsumerMadeAgainStartsByTimeOnlyOnAStreamThatIsNotTheOneItRead(array $options, int $handedOver, \Closure $change, array $startPoint): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->firstDelivered = 4;
+        $client = $this->clientReadingInALoop($server);
+        $got = $this->payloadsOfAnOrderedConsumer($client, $options);
+        $this->deliverFirst($server, $got, $handedOver);
+        $change($server);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
+
+        self::assertEquals($startPoint, self::startPointOf($server->creates[1] ?? []));
+        $client->disconnect()->await();
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> */
+    public static function policiesThatDoNotStartBySequence(): iterable
+    {
+        yield 'all' => [['deliver_policy' => 'all']];
+        yield 'last_per_subject' => [['deliver_policy' => 'last_per_subject']];
+    }
+
+    /**
+     * A consumer that would not start by sequence asks nothing about the stream.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('policiesThatDoNotStartBySequence')]
+    public function testTheStreamIsNotLookedUpForAStartThatIsNotBySequence(array $options): void
+    {
+        $server = new OrderedRecreateServer(0);
+        $client = $this->clientReadingInALoop($server);
+        $this->payloadsOfAnOrderedConsumer($client, $options);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 3);
+
+        self::assertGreaterThanOrEqual(3, count($server->creates));
+        self::assertSame(0, $server->streamInfoRequests);
+        $client->disconnect()->await();
+    }
+
+    /**
+     * The reply to the lookup can be older than a message handed over while it was under way, so the stream's end is
+     * compared with what had been read before the request.
+     */
+    public function testAMessageHandedOverDuringTheLookupDoesNotMakeItAnotherStream(): void
+    {
+        $server = new OrderedRecreateServer(1);
+        $server->inFrontOfTheStreamInfoReply = [2];
+        $client = $this->clientReadingInALoop($server);
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $this->deliverFirst($server, $got, 1);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
+
+        self::assertSame(['msg1', 'msg2'], $got->getArrayCopy());
+        self::assertEquals(['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 3], self::startPointOf($server->creates[1] ?? []));
+        $client->disconnect()->await();
+    }
+
+    /** The time to start at is that of the last message handed over once the handler has returned. */
+    public function testAStartByTimeIsBehindWhatWasHandedOverWhileTheRecreateWaitedForTheHandler(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->inFrontOfTheStreamInfoReply = [2, 3];
+        $client = $this->clientReadingInALoop($server);
+        $got = $this->payloadsOfAnOrderedConsumer($client, [], static function (string $payload): void {
+            delay($payload === 'msg2' ? self::BUSY_HANDLER_S : 0.0);
+        });
+        $this->deliverFirst($server, $got, 1);
+        $server->makeStreamAgain(10);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
+
+        self::assertEquals(
+            ['deliver_policy' => 'by_start_time', 'opt_start_time' => '2026-01-01T00:01:43.000000006Z'],
+            self::startPointOf($server->creates[1] ?? []),
+        );
+        $client->disconnect()->await();
+    }
+
+    /** A node that does not answer is asked again at the next attempt, and the last attempt goes on without it. */
+    public function testAnUnansweredLookupIsMadeAtEveryAttemptAndTheLastOneMakesTheConsumer(): void
+    {
+        $server = new OrderedRecreateServer(1);
+        $server->streamInfoAnswers = [null, null, null];
+        $client = $this->clientReadingInALoop($server, requestTimeoutMs: 150);
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $this->deliverFirst($server, $got, 1);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
+
+        self::assertSame(3, $server->streamInfoRequests);
+        self::assertEquals(['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 2], self::startPointOf($server->creates[1] ?? []));
+        $client->disconnect()->await();
+    }
+
+    public function testAStreamMadeAgainIsNoticedWhenALaterAttemptGetsTheAnswer(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->streamInfoAnswers = [null];
+        $client = $this->clientReadingInALoop($server, requestTimeoutMs: 150);
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $this->deliverFirst($server, $got, 1);
+        $server->makeStreamAgain(10);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
+
+        self::assertSame(2, $server->streamInfoRequests);
+        self::assertEquals(
+            ['deliver_policy' => 'by_start_time', 'opt_start_time' => '2026-01-01T00:01:41.000000006Z'],
+            self::startPointOf($server->creates[1] ?? []),
+        );
+        $client->disconnect()->await();
+    }
+
+    /** A stream that is not there at one attempt can be there, made again, at the next. */
+    public function testEveryAttemptLooksTheStreamUpAgain(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->streamInfoAnswers = ['{"error":{"code":404,"err_code":10059,"description":"stream not found"}}'];
+        $server->refusedCreate = 2;
+        $client = $this->clientReadingInALoop($server);
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $this->deliverFirst($server, $got, 4);
+        $server->makeStreamAgain(10);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 3);
+
+        self::assertEquals(['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 5], self::startPointOf($server->creates[1] ?? []));
+        self::assertEquals(
+            ['deliver_policy' => 'by_start_time', 'opt_start_time' => '2026-01-01T00:01:44.000000006Z'],
+            self::startPointOf($server->creates[2] ?? []),
+        );
+        $client->disconnect()->await();
+    }
+
+    /** A user who may not read the stream's info gets the consumer as before, and is refused once. */
+    public function testALookupRefusedForLackOfPermissionIsNotMadeAgain(): void
+    {
+        $server = new OrderedRecreateServer(1);
+        $server->refuseStreamInfo = true;
+        $client = $this->clientReadingInALoop($server);
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $this->deliverFirst($server, $got, 1);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 3);
+
+        self::assertSame(1, $server->streamInfoRequests);
+        $asBefore = ['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 2];
+        self::assertEquals([$asBefore, $asBefore], array_map(self::startPointOf(...), array_slice($server->creates, 1, 2)));
+        $client->disconnect()->await();
+    }
+
+    /**
+     * The caller's policy, how many messages the first consumer hands over, and the time to start at.
+     *
+     * @return iterable<string, array{array<string, mixed>, int, string}>
+     */
+    public static function consumersLostAgainOnAStreamMadeAgain(): iterable
+    {
+        yield 'after messages of the old stream' => [['deliver_policy' => 'all'], 4, '2026-01-01T00:01:44.000000006Z'];
+        yield 'new, nothing handed over' => [['deliver_policy' => 'new'], 0, OrderedRecreateServer::time(10)];
+    }
+
+    /**
+     * Until the stream made again has handed something over, a consumer lost once more starts at the same time, also
+     * when that stream has passed the old sequence meanwhile.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('consumersLostAgainOnAStreamMadeAgain')]
+    public function testTheStartTimeIsKeptUntilTheStreamMadeAgainHandsSomethingOver(array $options, int $handedOver, string $since): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->firstDelivered = 4;
+        $client = $this->clientReadingInALoop($server);
+        $got = $this->payloadsOfAnOrderedConsumer($client, $options);
+        $this->deliverFirst($server, $got, $handedOver);
+        $server->makeStreamAgain(0);
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
+        $server->lastSequence = 10;
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 3);
+
+        $startPoint = ['deliver_policy' => 'by_start_time', 'opt_start_time' => $since];
+        self::assertEquals([$startPoint, $startPoint], array_map(self::startPointOf(...), array_slice($server->creates, 1, 2)));
+        $client->disconnect()->await();
+    }
+
+    /**
+     * Once the stream made again has handed a message over, the consumer starts by sequence again, and the stream is
+     * compared with the consumer made last, not with the first one.
+     */
+    public function testAStreamMadeAgainIsReadBySequenceOnceItHasHandedSomethingOver(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $client = $this->clientReadingInALoop($server);
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $this->deliverFirst($server, $got, 4);
+        $server->makeStreamAgain(2);
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 3);
+
+        self::assertSame(['msg1', 'msg2', 'msg3', 'msg4', 'msg1', 'msg2'], $got->getArrayCopy());
+        self::assertEquals(['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 3], self::startPointOf($server->creates[2] ?? []));
+        $client->disconnect()->await();
+    }
+
+    /**
+     * The connection drops while the stream is looked up, and the API answers again only after the episode's attempts:
+     * the recreate is put off, as when the drop is met by the CREATE, and not given up.
+     */
+    public function testALookupThatMeetsALostConnectionPutsTheRecreateOff(): void
+    {
+        $server = new OrderedRecreateServer(2);
+        $transport = $server->transport;
+        $answer = $transport->responder;
+        self::assertNotNull($answer);
+        $dropped = false;
+        $silent = false;
+        $transport->responder = static function (string $subject, ?string $replyTo, string $payload) use ($answer, $transport, &$dropped, &$silent): array {
+            if (!$dropped && $subject === '$JS.API.STREAM.INFO.EVENTS') {
+                $dropped = true;
+                $silent = true;
+                $transport->refuseDials();
+                $transport->dropConnection();
+                EventLoop::delay(0.25, $transport->acceptDials(...));
+                EventLoop::delay(0.9, static function () use (&$silent): void {
+                    $silent = false;
+                });
+            }
+
+            return $silent ? [] : $answer($subject, $replyTo, $payload);
+        };
+        $errors = [];
+        $client = $this->clientReadingInALoop($server, requestTimeoutMs: 150, errorListener: static function (\Throwable $error) use (&$errors): void {
+            $errors[] = $error->getMessage();
+        });
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $this->deliverFirst($server, $got, 1);
+
+        self::waitUntil(static fn(): bool => count($got) >= 2);
+
+        self::assertSame(['msg1', 'msg2'], $got->getArrayCopy());
+        self::assertSame([], preg_grep('/recreate failed/', $errors));
+        $client->disconnect()->await();
+    }
+
+    /**
+     * A recreate that gave up for a lost connection keeps the old inbox, whose heartbeat can then be read inside the
+     * handler's own call, by a request it makes. That recreate must not wait for the call it runs in.
+     */
+    public function testARecreateStartedByAReadInsideTheHandlerCallDoesNotWaitForIt(): void
+    {
+        $server = new OrderedRecreateServer(2);
+        $transport = $server->transport;
+        $answer = $transport->responder;
+        self::assertNotNull($answer);
+        $deleteLost = false;
+        $dropped = false;
+        $transport->responder = static function (string $subject, ?string $replyTo, string $payload) use ($answer, $server, $transport, &$deleteLost, &$dropped): array {
+            // The first DELETE is lost, so the first consumer lives on and can still send a heartbeat.
+            if (!$deleteLost && str_starts_with($subject, '$JS.API.CONSUMER.DELETE.')) {
+                $deleteLost = true;
+
+                return [];
+            }
+
+            if (!$dropped && $subject === '$JS.API.STREAM.INFO.EVENTS') {
+                $dropped = true;
+                $transport->refuseDials();
+                $transport->dropConnection();
+                EventLoop::delay(0.25, $transport->acceptDials(...));
+
+                return [];
+            }
+
+            if ($subject === 'svc.ask') {
+                $inbox = $server->creates[0]['deliver_subject'] ?? '';
+                self::assertIsString($inbox);
+                $heartbeat = ReconnectingTransport::hmsgFrame($inbox, (int) $transport->sidFor($inbox), "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 9\r\n\r\n", '');
+
+                return [$heartbeat . implode('', $transport->replyFrame((string) $replyTo, 'ok'))];
+            }
+
+            return $answer($subject, $replyTo, $payload);
+        };
+        // The second lookup gets no answer either, so the only CREATE of the episode is the last attempt's: its
+        // replay arrives and its reply does not.
+        $server->streamInfoAnswers = [null];
+        $server->lostReply = 2;
+        $client = $this->clientReadingInALoop($server, requestTimeoutMs: 150);
+        $log = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use ($client, $server, &$log): void {
+            $log[] = 'start ' . $message->payload;
+            if ($message->payload === 'msg2') {
+                // The recreate gives up and unsubscribes the inbox it made.
+                self::waitUntil(static fn(): bool => $server->transport->controlLinesStartingWith('UNSUB ') !== []);
+                $server->lastSequence = 3;
+                $client->request('svc.ask', 'question')->await();
+            }
+            $log[] = 'end ' . $message->payload;
+        }, null, self::BUSY_HEARTBEAT_NS)->await();
+        $server->deliver(1);
+
+        self::waitUntil(static function () use (&$log): bool {
+            return in_array('end msg3', $log, true);
+        });
+
+        self::assertSame(['start msg1', 'end msg1', 'start msg2', 'end msg2', 'start msg3', 'end msg3'], $log);
+        $client->disconnect()->await();
+    }
+
+    /**
+     * The payloads an ordered consumer of $client on stream "EVENTS" hands over, in order.
+     *
+     * @param array<string, mixed> $options
+     * @param (\Closure(string): void)|null $then Run by the handler with each payload.
+     * @return \ArrayObject<int, string>
+     */
+    private function payloadsOfAnOrderedConsumer(NatsClient $client, array $options = [], ?\Closure $then = null): \ArrayObject
+    {
+        /** @var \ArrayObject<int, string> $payloads */
+        $payloads = new \ArrayObject();
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use ($payloads, $then): void {
+            $payloads->append($message->payload);
+            if ($then !== null) {
+                $then($message->payload);
+            }
+        }, null, self::BUSY_HEARTBEAT_NS, $options)->await();
+
+        return $payloads;
+    }
+
+    /**
+     * Has the first consumer of $server deliver the messages 1 to $count, and waits until they are handed over.
+     *
+     * @param \ArrayObject<int, string> $got
+     */
+    private function deliverFirst(OrderedRecreateServer $server, \ArrayObject $got, int $count): void
+    {
+        for ($sequence = 1; $sequence <= $count; $sequence++) {
+            $server->deliver($sequence);
+        }
+
+        self::waitUntil(static fn(): bool => count($got) >= $count);
+    }
+
+    /**
+     * @param array<string, mixed> $config The config of a CONSUMER.CREATE.
+     * @return array<string, mixed> The fields that say where the consumer starts.
+     */
+    private static function startPointOf(array $config): array
+    {
+        return array_intersect_key($config, ['deliver_policy' => true, 'opt_start_seq' => true, 'opt_start_time' => true]);
+    }
+
+    /** A client of $server that reads in a loop of its own, as an application's does. */
+    private function clientReadingInALoop(OrderedRecreateServer $server, int $requestTimeoutMs = 1000, ?\Closure $errorListener = null): NatsClient
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: $requestTimeoutMs, pingIntervalSeconds: 0, errorListener: $errorListener), $server->transport));
         $client->connect()->await();
 
         $stop = new DeferredCancellation();

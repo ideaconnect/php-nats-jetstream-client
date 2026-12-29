@@ -12,11 +12,18 @@ namespace IDCT\NATS\Tests\Support;
  * The stream holds "msg1" to "msg$lastSequence" at the stream sequences 1 to $lastSequence. The first consumer is
  * named ORD1 and delivers what the test has it {@see deliver()}. A consumer made again delivers, right behind the
  * reply to its CONSUMER.CREATE, what its policy asks for: from `opt_start_seq` for `by_start_sequence`, everything
- * for `all` or no policy, nothing for any other policy. No consumer sends a heartbeat, so each one is made again
- * after two silent intervals.
+ * for `all`, no policy or `by_start_time` (a start time is only asked of a stream made again, where all is newer),
+ * nothing for any other policy. No consumer sends a heartbeat, so each one is made again after two silent intervals.
+ *
+ * Times (#464): consumer number N was created 10 * N seconds into 2026 (see {@see time()}), the message at stream
+ * sequence S was stored 100 + S seconds into it, and 5 ns. The stream was created at second 5, before every
+ * consumer, until {@see makeStreamAgain()}.
  */
 final class OrderedRecreateServer
 {
+    /** 2026-01-01T00:00:00Z. */
+    private const EPOCH = 1_767_225_600;
+
     public readonly ReconnectingTransport $transport;
 
     /** @var list<array<string, mixed>> The config of each CONSUMER.CREATE, in order. */
@@ -42,11 +49,40 @@ final class OrderedRecreateServer
     /** The CONSUMER.CREATE (2 is the first one made again) whose reply is lost, while its replay is not. */
     public ?int $lostReply = null;
 
+    /** The CONSUMER.CREATE that is answered with "stream not found". */
+    public ?int $refusedCreate = null;
+
     /**
      * A subject the handler sends a request on. A consumer made again before that request has its replay held back,
      * and the replay goes out in the same read as the answer to the request.
      */
     public ?string $askSubject = null;
+
+    /** `created` of the stream, as STREAM.INFO says it. */
+    public string $streamCreated;
+
+    /** Whether STREAM.INFO says that the stream is a mirror. */
+    public bool $mirror = false;
+
+    /** How many STREAM.INFO requests arrived. */
+    public int $streamInfoRequests = 0;
+
+    /**
+     * What the next STREAM.INFO requests get instead of the stream, in order: an API reply, or null for no answer.
+     *
+     * @var list<string|null>
+     */
+    public array $streamInfoAnswers = [];
+
+    /** Whether the server refuses the publish of STREAM.INFO for lack of permission. */
+    public bool $refuseStreamInfo = false;
+
+    /**
+     * Stream sequences the first consumer delivers in front of the answer to the first STREAM.INFO, in the same read.
+     *
+     * @var list<int>
+     */
+    public array $inFrontOfTheStreamInfoReply = [];
 
     private bool $asked = false;
 
@@ -57,10 +93,24 @@ final class OrderedRecreateServer
     /** @var array<string, int> The consumer sequence each consumer reached. */
     private array $consumerSequences = [];
 
-    public function __construct(private readonly int $lastSequence)
+    public function __construct(public int $lastSequence)
     {
+        $this->streamCreated = self::time(5);
         $this->transport = new ReconnectingTransport();
         $this->transport->responder = $this->respond(...);
+    }
+
+    /** The time $seconds into 2026, as the server writes one. */
+    public static function time(int $seconds): string
+    {
+        return gmdate('Y-m-d\TH:i:s', self::EPOCH + $seconds) . 'Z';
+    }
+
+    /** The stream is deleted and made again now, after every consumer made so far, and holds $lastSequence messages. */
+    public function makeStreamAgain(int $lastSequence): void
+    {
+        $this->lastSequence = $lastSequence;
+        $this->streamCreated = self::time(10 * count($this->creates) + 5);
     }
 
     /** The first consumer delivers the message at $sequence now, as a read of its own. */
@@ -95,6 +145,10 @@ final class OrderedRecreateServer
             return [$frames . $this->reply($replyTo, '{"success":true}')];
         }
 
+        if ($subject === '$JS.API.STREAM.INFO.EVENTS') {
+            return $this->streamInfo($replyTo);
+        }
+
         if (!str_starts_with($subject, '$JS.API.CONSUMER.CREATE.EVENTS')) {
             return [];
         }
@@ -104,11 +158,15 @@ final class OrderedRecreateServer
         $config = is_array($request) && is_array($request['config'] ?? null) ? $request['config'] : [];
         $this->creates[] = $config;
         $number = count($this->creates);
+        if ($number === $this->refusedCreate) {
+            return [$this->reply($replyTo, '{"error":{"code":404,"err_code":10059,"description":"stream not found"}}')];
+        }
+
         $name = is_string($config['name'] ?? null) ? $config['name'] : 'ORD1';
         $this->consumers[] = $name;
         $deliver = is_string($config['deliver_subject'] ?? null) ? $config['deliver_subject'] : '';
 
-        $info = ['stream_name' => 'EVENTS', 'name' => $name, 'config' => $config];
+        $info = ['stream_name' => 'EVENTS', 'name' => $name, 'created' => self::time(10 * $number), 'config' => $config];
         $delivered = $number === 1 ? $this->firstDelivered : $this->lastSequence;
         if ($delivered !== null) {
             $info['delivered'] = ['consumer_seq' => 0, 'stream_seq' => $delivered];
@@ -123,7 +181,7 @@ final class OrderedRecreateServer
 
         $from = match ($config['deliver_policy'] ?? 'all') {
             'by_start_sequence' => is_int($config['opt_start_seq'] ?? null) ? $config['opt_start_seq'] : 1,
-            'all' => 1,
+            'all', 'by_start_time' => 1,
             default => $this->lastSequence + 1,
         };
         $replay = '';
@@ -144,6 +202,32 @@ final class OrderedRecreateServer
         return [$reply . $replay];
     }
 
+    /** @return list<string> */
+    private function streamInfo(string $replyTo): array
+    {
+        $this->streamInfoRequests++;
+        if ($this->refuseStreamInfo) {
+            return ["-ERR 'Permissions Violation for Publish to \"\$JS.API.STREAM.INFO.EVENTS\"'\r\n"];
+        }
+
+        $frames = '';
+        foreach ($this->inFrontOfTheStreamInfoReply as $sequence) {
+            $frames .= $this->delivery($this->firstDeliver, 'ORD1', $sequence);
+        }
+        $this->inFrontOfTheStreamInfoReply = [];
+
+        if ($this->streamInfoAnswers !== []) {
+            $answer = array_shift($this->streamInfoAnswers);
+
+            return [$frames . ($answer === null ? '' : $this->reply($replyTo, $answer))];
+        }
+
+        $config = ['name' => 'EVENTS'] + ($this->mirror ? ['mirror' => ['name' => 'ORIGIN']] : []);
+        $info = ['created' => $this->streamCreated, 'config' => $config, 'state' => ['last_seq' => $this->lastSequence]];
+
+        return [$frames . $this->reply($replyTo, json_encode($info, JSON_THROW_ON_ERROR))];
+    }
+
     /** A delivery of the message at $sequence on $deliver, or nothing when the client does not subscribe it. */
     private function delivery(string $deliver, string $consumer, int $sequence): string
     {
@@ -153,7 +237,8 @@ final class OrderedRecreateServer
         }
 
         $consumerSequence = $this->consumerSequences[$consumer] = ($this->consumerSequences[$consumer] ?? 0) + 1;
-        $ack = sprintf('$JS.ACK.EVENTS.%s.1.%d.%d.0.0', $consumer, $sequence, $consumerSequence);
+        $storedNanos = (self::EPOCH + 100 + $sequence) * 1_000_000_000 + 5;
+        $ack = sprintf('$JS.ACK.EVENTS.%s.1.%d.%d.%d.0', $consumer, $sequence, $consumerSequence, $storedNanos);
 
         return ReconnectingTransport::msgFrame($deliver, $sid, 'msg' . $sequence, $ack);
     }

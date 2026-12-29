@@ -97,6 +97,11 @@ final class OrderedConsumerResetServer
             return [self::reply($replyTo, '{"success":true}')];
         }
 
+        // The lookup a recreate makes first (#464) is refused: the consumer is made as without it.
+        if ($subject === '$JS.API.STREAM.INFO.EVENTS') {
+            return [self::reply($replyTo, '{"error":{"code":503,"description":"no lookup here"}}')];
+        }
+
         if (!str_starts_with($subject, '$JS.API.CONSUMER.CREATE.EVENTS')) {
             return [];
         }
