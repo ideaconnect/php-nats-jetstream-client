@@ -18,6 +18,15 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` Two unit tests of `diagnoseNoResponders()` could fail on a busy machine (#465). The reconnect polls 5 ms
+  for the server's answers, and the diagnosis looks at the connection every 20 ms, so the look could come before the
+  question was written on the new connection. The tests now end that poll with an empty read. The client is
+  unchanged.
+
 ## [2.52.18] - 2026-12-29
 
 ### Fixed
