@@ -27,6 +27,10 @@ of the next release that names the release and the entry it corrects.
   the time budget, and leaves it out of the score. The diff run now reads `infection-diff.json5`, with a budget of
   600 s instead of 20 s, and fails when a mutant is skipped all the same, naming each one. It takes longer than
   before, and it can now fail on survivors that it used to skip. The full run is unchanged.
+- `[docs]` Wrong patterns for the version of a service, its name or an endpoint name could pass every unit test (#452),
+  one of them letting the version `24.04.1` through. `ServiceTest` now has more versions that must be accepted or
+  refused, more refused service and endpoint names, and accepted names with upper-case letters, digits, `_` and `-`.
+  The patterns are unchanged.
 
 ## [2.52.14] - 2026-12-29
 

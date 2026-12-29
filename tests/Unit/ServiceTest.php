@@ -295,11 +295,23 @@ final class ServiceTest extends TestCase
     }
 
     /**
+     * @return iterable<string, array{string}>
+     */
+    public static function endpointNamesThatAreNotTokens(): iterable
+    {
+        yield 'space and exclamation mark' => ['my endpoint!'];
+        yield 'space' => ['my endpoint'];
+        yield 'dot' => ['my.endpoint'];
+        yield 'empty' => [''];
+    }
+
+    /**
      * ADR-32 requires endpoint names to satisfy the same token rules as service names; nats.go
      * micro rejects invalid names at registration, and an accepted invalid name was advertised
      * verbatim to conformant tooling via $SRV.INFO/$SRV.STATS.
      */
-    public function testAddEndpointRejectsNonTokenName(): void
+    #[DataProvider('endpointNamesThatAreNotTokens')]
+    public function testAddEndpointRejectsNonTokenName(string $name): void
     {
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
@@ -311,7 +323,7 @@ final class ServiceTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('ADR-32');
         $client->service('echo', '1.0.0')
-            ->addEndpoint('my endpoint!', 'svc.echo', static fn(NatsMessage $m): string => $m->payload);
+            ->addEndpoint($name, 'svc.echo', static fn(NatsMessage $m): string => $m->payload);
     }
 
     /**
@@ -2258,7 +2270,19 @@ final class ServiceTest extends TestCase
         self::assertArrayNotHasKey('errors', $endpoint);
     }
 
-    public function testServiceRejectsInvalidName(): void
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function serviceNamesThatAreNotTokens(): iterable
+    {
+        // A dot would break $SRV.PING.<name> subject construction / over-subscribe.
+        yield 'dot' => ['bad.name'];
+        yield 'space' => ['my service'];
+        yield 'empty' => [''];
+    }
+
+    #[DataProvider('serviceNamesThatAreNotTokens')]
+    public function testServiceRejectsInvalidName(string $name): void
     {
         $transport = new FakeTransport($this->infoAndPong());
         $client = $this->own(new NatsClient(new NatsOptions(), $transport));
@@ -2266,8 +2290,7 @@ final class ServiceTest extends TestCase
 
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('Service name');
-        // A dot would break $SRV.PING.<name> subject construction / over-subscribe.
-        $client->service('bad.name', '1.0.0');
+        $client->service($name, '1.0.0');
     }
 
     public function testServiceRejectsNonSemverVersion(): void
@@ -2293,6 +2316,11 @@ final class ServiceTest extends TestCase
         yield 'dotted build after a pre-release' => ['1.0.0-beta+exp.sha.5114f85'];
         yield 'leading zero in a build identifier' => ['1.0.0-alpha+001'];
         yield 'hyphens inside identifiers' => ['1.0.0-x-y-z.4+21AF26D3---117B344092BD'];
+        yield 'major version zero' => ['0.1.0'];
+        yield 'numbers of two digits' => ['10.20.30'];
+        yield 'zero as a pre-release identifier' => ['1.2.3-rc.0'];
+        yield 'upper case in a pre-release identifier' => ['1.2.3-RC1'];
+        yield 'every kind of identifier' => ['1.2.3-0.10.0aB-1.-+0.B-1.001'];
     }
 
     /**
@@ -2316,6 +2344,17 @@ final class ServiceTest extends TestCase
         yield 'leading zero in the version core' => ['01.2.3'];
         yield 'leading zero in a numeric pre-release identifier' => ['1.2.3-01'];
         yield 'calendar version with leading zeros' => ['2026.01.05'];
+        yield 'leading zero in the second number' => ['24.04.1'];
+        yield 'leading zero in the third number' => ['1.2.03'];
+        yield 'empty build identifier' => ['1.2.3+a..b'];
+        yield 'no third number' => ['1.2'];
+        yield 'a fourth number' => ['1.2.3.4'];
+        yield 'a v prefix' => ['v1.2.3'];
+        yield 'no dot after the first number' => ['1x2.3'];
+        yield 'no dot after the second number' => ['1.2x3'];
+        yield 'leading zero in a later pre-release identifier' => ['1.2.3-rc.01'];
+        yield 'underscore in a pre-release identifier' => ['1.2.3-rc_1'];
+        yield 'underscore in a build identifier' => ['1.2.3+a_1'];
     }
 
     #[DataProvider('versionsThatAreNotSemantic')]
@@ -2345,6 +2384,21 @@ final class ServiceTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('Service endpoint name must be non-empty and match ^[A-Za-z0-9_-]+$ (ADR-32)');
         $service->addEndpoint("list\n", 'orders.list', static fn(NatsMessage $message): string => 'ok');
+    }
+
+    /**
+     * Upper and lower case letters, digits, `_` and `-` are allowed in a service name and an endpoint name (ADR-32).
+     */
+    public function testServiceAndEndpointNamesWithEveryKindOfAllowedCharacterAreAccepted(): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+        $service = $client->service('Order_Svc-2', '1.0.0')
+            ->addEndpoint('List_v2-B', 'orders.list', static fn(NatsMessage $message): string => 'ok');
+
+        $stats = $service->statsSnapshot();
+
+        self::assertSame('Order_Svc-2', $stats['name']);
+        self::assertSame(['List_v2-B'], array_column($stats['endpoints'], 'name'));
     }
 
     public function testValidationRejectionEmitsRequestEnd(): void
