@@ -113,12 +113,12 @@ jobs:
         run: docker compose down
 
   mutation:
-    # Mutation testing runs only on PHP 8.3+ (Infection 0.33 requires it). Infection is NOT in require-dev
+    # Mutation testing runs only on PHP 8.3+ (Infection 0.35 requires it). Infection is NOT in require-dev
     # — that would block `composer install` on PHP 8.2, which the library still supports — so this job
     # installs it on the fly into the ephemeral CI checkout.
     #
     # It runs on main after a merge and on workflow_dispatch, not for pull requests (#308): the full run takes about
-    # 84 minutes, every other job about 12. Before pushing, run Infection on the lines you changed instead:
+    # 50 minutes, every other job up to 14. Before pushing, run Infection on the lines you changed instead:
     # `INFECTION_DIFF_BASE=origin/main composer infection` (README, "Testing").
     name: Mutation (PHP 8.3)
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
@@ -132,9 +132,17 @@ jobs:
           coverage: xdebug
       - uses: ramsey/composer-install@v3
       - name: Install Infection (PHP 8.3+ only; not in require-dev)
-        run: composer require --dev "infection/infection:^0.33" -W --no-interaction
+        run: composer require --dev "infection/infection:^0.35.9" -W --no-interaction
       - name: Mutation Tests (strict, >= 90% MSI)
         # Infection against the unit testsuite (no Docker). Fails below the 90% MSI / covered-MSI floor
         # set in scripts/run-mutation.sh (the suite currently scores ~94%) — a quality gate on top of
         # line coverage that catches assertions which pass but do not actually pin behavior.
         run: composer infection
+      - name: Upload mutation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: infection-logs
+          path: build/infection/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,8 +1,9 @@
 {
-    // Mutation testing config. Run against the fast `unit` testsuite only (the `integration` suite needs a
-    // live dockerized NATS server, which is impractical to re-run per mutant). `--only-covered` (passed on
-    // the CLI / via the composer script) keeps the score meaningful by mutating only unit-covered code, so
-    // integration-only paths (TLS upgrade, socket transport, ObjectStore download) don't dilute the MSI.
+    // Mutation testing config of the full run. The diff run reads infection-diff.json5, which has the same settings
+    // except for "timeout": a change to any other setting goes into both files.
+    // Only the fast `unit` testsuite runs (the `integration` suite needs a live dockerized NATS server, which is
+    // impractical to re-run per mutant). Infection mutates only covered code by default, so code that only the
+    // integration suite reaches is not mutated and does not dilute the MSI.
     "$schema": "vendor/infection/infection/resources/schema.json",
     "source": {
         "directories": ["src"]
@@ -10,9 +11,13 @@
     "mutators": {
         "@default": true
     },
-    // Generous per-mutant timeout: async / event-loop code (delays, heartbeats, reconnect backoff) is
-    // slower than typical synchronous code, and a too-low budget makes Infection skip those mutants
-    // (excluding them from the score) rather than evaluating them.
+    // The time budget of one mutant, in seconds. Infection runs the fastest test class that covers the line first
+    // and stops the mutant when the time is up. The mutant then counts as skipped when the classes that cover the
+    // line take at least that long together, and as timed out otherwise. A skipped mutant is left out of the score.
+    // Do not lower the number to make the run faster. A mutant that survives needs the most time, because every test
+    // that covers it has to run, so a shorter budget turns survivors into skipped mutants: the score rises while the
+    // run sees less. By the times of a full run with these options (#455), 5 s would hide about 170 of 612 survivors
+    // and more than double the skipped mutants.
     "timeout": 20,
     "logs": {
         "text": "build/infection/infection.log",

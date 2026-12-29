@@ -32,6 +32,19 @@ of the next release that names the release and the entry it corrects.
   `run()`, or whichever `drain()` comes next, now waits for them, within one request timeout. A `stop()` in between
   still ends the service at once.
 
+### Testing & CI
+
+- `[docs]` The full Infection run on `main` skipped about 60% of its mutants and still passed, because its score leaves
+  skipped mutants out (#455). Infection `^0.35.9` (was `^0.33`) no longer skips a mutant only because the tests that
+  cover its line take longer together than the time budget: it runs the fastest first and stops when the time is up.
+  With `--only-covering-test-cases` it runs only the tests that reach the line, and it runs 16 mutants at a time. The
+  first full run with these settings skipped 9%. The full run now also fails when more than 15% of its mutants are
+  skipped (`INFECTION_MAX_SKIPPED`) or when Infection does not report how many were. The diff run gets the same
+  version and options and still allows no skipped mutant. If you have Infection installed for a local run, install
+  the new version.
+- `[docs]` The comments in `infection.json5` and `scripts/run-mutation.sh` named an option that nothing passes and
+  Infection no longer has (`--only-covered`), and called code that has unit tests integration-only (#456).
+
 ## [2.52.16] - 2026-12-29
 
 ### Fixed

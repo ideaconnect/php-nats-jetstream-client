@@ -65,7 +65,7 @@
   },
   "scripts-descriptions": {
     "test:everything": "Full verification of code health: PHPStan level 8, then the compose-backed e2e flow (Docker stack up, unit + integration + Behat, stack down). Skips the JWT fixture validity check; run 'composer fixture:jwt:check' separately for that.",
-    "infection": "Strict mutation testing (Infection) against the unit testsuite; fails below the INFECTION_MIN_MSI / INFECTION_MIN_COVERED_MSI thresholds. Requires PHP 8.3+, a coverage driver (Xdebug/PCOV), and Infection installed separately ('composer require --dev infection/infection:^0.33' — it is not in require-dev so the library stays installable on PHP 8.2)."
+    "infection": "Strict mutation testing (Infection) against the unit testsuite; fails below the INFECTION_MIN_MSI / INFECTION_MIN_COVERED_MSI thresholds. Requires PHP 8.3+, a coverage driver (Xdebug/PCOV), and Infection installed separately ('composer require --dev infection/infection:^0.35.9' — it is not in require-dev so the library stays installable on PHP 8.2)."
   },
   "minimum-stability": "stable",
   "prefer-stable": true,
