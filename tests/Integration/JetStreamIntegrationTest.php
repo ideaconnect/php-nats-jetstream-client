@@ -1597,6 +1597,78 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * A watch() over more messages than the pending bound, with a handler that makes a request, gets through with the
+     * consumer it started with (#446). The read that brings the reply brings the replay in too; a message dropped
+     * there made the consumer again, over and over, so the watch never caught up.
+     */
+    public function testJetStreamKeyValueWatchReplaysPastThePendingBoundWhileItsHandlerMakesRequests(): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'it_' . bin2hex(random_bytes(3));
+
+        // Drops nothing: it only collects the consumer named by each delivery's $JS.ACK reply subject, the token after
+        // the stream name in both subject forms.
+        $consumers = [];
+        $recordConsumer = static function (string $frame) use (&$consumers, $bucket): bool {
+            if (preg_match('/^H?MSG \S+ \S+ \$JS\.ACK\.(?:\S+\.)?KV_' . $bucket . '\.([^.\s]+)\./', $frame, $match) === 1) {
+                $consumers[$match[1]] = true;
+            }
+
+            return false;
+        };
+
+        $errors = [];
+        $options = new NatsOptions(
+            servers: [$this->integrationServerUrl()],
+            errorListener: static function (\Throwable $error) use (&$errors): void {
+                $errors[] = $error->getMessage();
+            },
+        );
+        $client = new NatsClient($options, new DroppingTransport(new AmpSocketTransport($options), $recordConsumer));
+        $client->connect()->await();
+
+        $kv = $client->jetStream()->keyValue($bucket);
+        $kv->create(['storage' => 'memory'])->await();
+
+        $expected = [];
+        for ($i = 0; $i < 1500; $i++) {
+            $expected[] = 'k.' . $i;
+            $kv->put('k.' . $i, 'x')->await();
+        }
+
+        $received = [];
+        $caughtUp = false;
+        $sid = $kv->watch(
+            static function (KeyValueEntry $entry) use ($kv, &$received): void {
+                $kv->get($entry->key)->await();
+                $received[] = $entry->key;
+            },
+            '>',
+            new KeyWatchOptions(onCaughtUp: static function () use (&$caughtUp): void {
+                $caughtUp = true;
+            }),
+        )->await();
+
+        $cancellation = new TimeoutCancellation(10.0);
+        try {
+            while (!$caughtUp) {
+                $client->processIncoming($cancellation)->await();
+            }
+        } catch (CancelledException) {
+        }
+
+        self::assertSame($expected, $received);
+        self::assertTrue($caughtUp);
+        self::assertSame([], $errors);
+        self::assertCount(1, $consumers);
+
+        $client->jetStream()->stopOrderedConsumer($sid)->await();
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies the idle-heartbeat watchdog (#113) recreates an ordered consumer whose server-side
      * consumer disappeared. Deleting the consumer out-of-band stands in for an inactive_threshold reap
      * or a mem_storage R1 restart: the deliver inbox is left with no producer and no heartbeat, and the

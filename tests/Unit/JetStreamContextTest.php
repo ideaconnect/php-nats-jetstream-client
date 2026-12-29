@@ -8,6 +8,7 @@ use Amp\Future;
 use DateTimeImmutable;
 use DateTimeZone;
 use IDCT\NATS\Connection\Enum\ConnectionState;
+use IDCT\NATS\Connection\Enum\SlowConsumerPolicy;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsHeaders;
@@ -6017,6 +6018,209 @@ final class JetStreamContextTest extends TestCase
         // Exactly one recreate - no storm.
         self::assertSame(1, substr_count($written, '$JS.API.CONSUMER.DELETE.EVENTS'));
         self::assertSame(2, substr_count($written, '$JS.API.CONSUMER.CREATE.EVENTS'));
+    }
+
+    /** @return iterable<string, array{SlowConsumerPolicy}> */
+    public static function slowConsumerPolicies(): iterable
+    {
+        yield 'drop oldest' => [SlowConsumerPolicy::DropOldest];
+        yield 'drop newest' => [SlowConsumerPolicy::DropNewest];
+        yield 'error' => [SlowConsumerPolicy::Error];
+    }
+
+    /** A delivery of consumer $consumer on the deliver sid $sid, with its $JS.ACK reply subject. */
+    private static function orderedDelivery(int $sid, string $consumer, int $streamSequence, int $consumerSequence, string $body): string
+    {
+        return sprintf(
+            "MSG deliver.ord %d \$JS.ACK.EVENTS.%s.1.%d.%d.0.0 %d\r\n%s\r\n",
+            $sid,
+            $consumer,
+            $streamSequence,
+            $consumerSequence,
+            strlen($body),
+            $body,
+        );
+    }
+
+    /**
+     * An ordered consumer's inbox is exempt from the per-subscription pending bound (#446): a message dropped there
+     * would be the next one in order, and the consumer would be made again for it, over and over.
+     */
+    #[DataProvider('slowConsumerPolicies')]
+    public function testOrderedConsumerQueuesMoreThanThePendingBoundOnItsFirstInbox(SlowConsumerPolicy $policy): void
+    {
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $create = '{"stream_name":"EVENTS","name":"ORD1","config":{"deliver_subject":"deliver.ord","ack_policy":"none"}}';
+        $this->orderedConsumerServer(
+            $transport,
+            onCreate: [static fn(string $replyTo): array => [self::muxMsg($replyTo, $create)]],
+            deliverEpochs: [static fn(int $sid): array => [implode('', array_map(
+                static fn(int $sequence): string => self::orderedDelivery($sid, 'ORD1', $sequence, $sequence, 'm-' . $sequence),
+                range(1, 5),
+            ))]],
+        );
+
+        $errors = [];
+        $client = $this->own(new NatsClient(new NatsOptions(
+            requestTimeoutMs: 1000,
+            maxPendingMessagesPerSubscription: 2,
+            slowConsumerPolicy: $policy,
+            errorListener: static function (\Throwable $error) use (&$errors): void {
+                $errors[] = $error->getMessage();
+            },
+        ), $transport));
+        $client->connect()->await();
+
+        $received = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$received): void {
+            $received[] = $message->payload;
+        })->await();
+
+        $client->processIncoming()->await();
+
+        self::assertSame(['m-1', 'm-2', 'm-3', 'm-4', 'm-5'], $received);
+        self::assertSame([], $errors);
+        self::assertSame(1, substr_count(implode('', $transport->writes), '$JS.API.CONSUMER.CREATE.EVENTS'));
+    }
+
+    /**
+     * The inbox of a consumer made again is exempt too (#446), from its subscribe on: its replay can arrive in the
+     * same read as the answer to its CONSUMER.CREATE, so an exemption made after that answer would come too late.
+     */
+    #[DataProvider('slowConsumerPolicies')]
+    public function testOrderedConsumerQueuesMoreThanThePendingBoundOnTheInboxOfAConsumerMadeAgain(SlowConsumerPolicy $policy): void
+    {
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $createSeen = 0;
+        $transport->onWrite = static function (string $bytes) use (&$createSeen): array {
+            $replyTo = self::requestReplyTo($bytes);
+            if (str_contains($bytes, '$JS.API.CONSUMER.DELETE.')) {
+                return [self::muxMsg($replyTo, '{"success":true}')];
+            }
+            if (!str_contains($bytes, '$JS.API.CONSUMER.CREATE.')) {
+                return [];
+            }
+
+            preg_match('/"name":"([^"]+)"/', $bytes, $match);
+            $name = $match[1] ?? 'UNKNOWN';
+            $reply = self::muxMsg($replyTo, sprintf('{"stream_name":"EVENTS","name":"%s","config":{"deliver_subject":"deliver.ord","ack_policy":"none"}}', $name));
+
+            if (++$createSeen === 1) {
+                // Deliver sid 2: m-1, then consumer sequence 3, a gap, so the consumer is made again.
+                return [$reply, self::orderedDelivery(2, $name, 1, 1, 'm-1'), self::orderedDelivery(2, $name, 3, 3, 'gap')];
+            }
+
+            // The new consumer's replay on its inbox (sid 3) and the answer to its create, in one read.
+            $replay = '';
+            for ($sequence = 2; $sequence <= 6; $sequence++) {
+                $replay .= self::orderedDelivery(3, $name, $sequence, $sequence - 1, 'm-' . $sequence);
+            }
+
+            return [$replay . $reply];
+        };
+
+        $errors = [];
+        $client = $this->own(new NatsClient(new NatsOptions(
+            requestTimeoutMs: 1000,
+            maxPendingMessagesPerSubscription: 2,
+            slowConsumerPolicy: $policy,
+            errorListener: static function (\Throwable $error) use (&$errors): void {
+                $errors[] = $error->getMessage();
+            },
+        ), $transport));
+        $client->connect()->await();
+
+        $received = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$received): void {
+            $received[] = $message->payload;
+        })->await();
+
+        for ($i = 0; $i < 5; $i++) {
+            $client->processIncoming()->await();
+        }
+
+        self::assertSame(['m-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6'], $received);
+        self::assertSame([], $errors);
+        self::assertSame(2, substr_count(implode('', $transport->writes), '$JS.API.CONSUMER.CREATE.EVENTS'));
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function callerOwnedPushSubscribes(): iterable
+    {
+        yield 'subscribePushConsumer' => [false];
+        yield 'subscribeEphemeralPushConsumer' => [true];
+    }
+
+    /** A push consumer the caller owns keeps the per-subscription pending bound, unlike an ordered consumer (#446). */
+    #[DataProvider('callerOwnedPushSubscribes')]
+    public function testCallerOwnedPushConsumerKeepsThePendingBound(bool $ephemeral): void
+    {
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $create = '{"stream_name":"ORDERS","name":"PROC","config":{"deliver_subject":"deliver.proc"}}';
+        $this->muxReplies($transport, [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($create), $create)]);
+        $transport->enqueueOnWriteContaining['SUB deliver.proc '] = [
+            "MSG deliver.proc 2 3\r\nm-1\r\nMSG deliver.proc 2 3\r\nm-2\r\nMSG deliver.proc 2 3\r\nm-3\r\n",
+        ];
+
+        $errors = [];
+        $client = $this->own(new NatsClient(new NatsOptions(
+            requestTimeoutMs: 1000,
+            maxPendingMessagesPerSubscription: 2,
+            errorListener: static function (\Throwable $error) use (&$errors): void {
+                $errors[] = $error->getMessage();
+            },
+        ), $transport));
+        $client->connect()->await();
+
+        $received = [];
+        $handler = static function (NatsMessage $message) use (&$received): void {
+            $received[] = $message->payload;
+        };
+        if ($ephemeral) {
+            $client->jetStream()->subscribeEphemeralPushConsumer('ORDERS', $handler, 'deliver.proc')->await();
+        } else {
+            $client->jetStream()->subscribePushConsumer('ORDERS', 'PROC', $handler, 'deliver.proc')->await();
+        }
+
+        $client->processIncoming()->await();
+
+        self::assertSame(['m-2', 'm-3'], $received);
+        self::assertSame(['Slow consumer on sid 2: dropped oldest message'], $errors);
+    }
+
+    /**
+     * A flow-control request is answered when the handler has reached it in the queue, not when it is read. With the
+     * ordered consumer's inbox exempt from the pending bound (#446), this order is what bounds the memory: the server
+     * sends no further than its window past the last request answered.
+     */
+    public function testOrderedConsumerAnswersAFlowControlRequestWhenItsHandlerReachesIt(): void
+    {
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
+        $create = '{"stream_name":"EVENTS","name":"ORD1","config":{"deliver_subject":"deliver.ord","ack_policy":"none"}}';
+        $flowHeaders = NatsHeaders::toWireBlock(['Status' => '100', 'Description' => 'FlowControl Request']);
+        $this->orderedConsumerServer(
+            $transport,
+            onCreate: [static fn(string $replyTo): array => [self::muxMsg($replyTo, $create)]],
+            deliverEpochs: [static fn(int $sid): array => [
+                self::orderedDelivery($sid, 'ORD1', 1, 1, 'm-1')
+                . self::orderedDelivery($sid, 'ORD1', 2, 2, 'm-2')
+                . sprintf("HMSG deliver.ord %d \$JS.FC.EVENTS.ORD1.fc %d %d\r\n%s\r\n", $sid, strlen($flowHeaders), strlen($flowHeaders), $flowHeaders)
+                . self::orderedDelivery($sid, 'ORD1', 3, 3, 'm-3'),
+            ]],
+        );
+
+        $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000, maxPendingMessagesPerSubscription: 2), $transport));
+        $client->connect()->await();
+
+        $answeredByMessage = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function () use (&$answeredByMessage, $transport): void {
+            delay(0.005);
+            $answeredByMessage[] = substr_count(implode('', $transport->writes), 'PUB $JS.FC.EVENTS.ORD1.fc ');
+        })->await();
+
+        $client->processIncoming()->await();
+
+        self::assertSame([0, 0, 1], $answeredByMessage);
     }
 
     /**

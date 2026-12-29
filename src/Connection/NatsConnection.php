@@ -295,8 +295,9 @@ final class NatsConnection
      */
     private int $terminalCloses = 0;
     /**
-     * SIDs exempt from the per-subscription slow-consumer count bound - only the mux inbox sid. Every
-     * in-flight reply shares that single sid's queue, and a dropped reply silently breaks whichever
+     * SIDs exempt from the per-subscription slow-consumer count bound: the mux inbox sid and those marked through
+     * {@see markSubscriptionUnbounded()}, an ordered consumer's deliver sid among them (#446). Every
+     * in-flight reply shares the mux sid's queue, and a dropped reply silently breaks whichever
      * request owns it with no backpressure path, so the mux queue must never drop (#118).
      *
      * @var array<int, true>
@@ -3401,11 +3402,15 @@ final class NatsConnection
      * {@see subscribe()}, before any reply can be enqueued. Memory is then bounded by the caller's
      * in-flight concurrency, not by the queue cap (#159).
      *
+     * Also used for an ordered consumer's deliver inbox (#446), where a dropped message makes the consumer again.
+     * The server's flow control bounds that queue: a flow-control request is answered only when the handler
+     * reaches it, and the server sends no further than its window past the last one answered.
+     *
      * A sid that is no longer registered is left alone: another fiber's read can have dropped it between the
      * SUB write and this call, when the server rejected it ({@see subscribeGuarded()}), and nothing is queued
      * for a sid that is gone.
      *
-     * @internal Low-level mechanism for the JetStream request/pull inboxes; not general API.
+     * @internal Low-level mechanism for the JetStream request, pull and ordered consumer inboxes; not general API.
      */
     public function markSubscriptionUnbounded(int $sid): void
     {
@@ -8618,6 +8623,8 @@ final class NatsConnection
             // it). Memory is bounded by outstanding request concurrency: one read cycle enqueues at most
             // a chunk's worth of replies, all drained before the next read, so the queue does not grow
             // across reads; a pinned reply is strictly better than a lost one (#159 caveat).
+            // An ordered consumer's deliver inbox comes here too (#446). Its queue can grow across reads, while its
+            // handler makes requests, up to the server's flow-control window ({@see markSubscriptionUnbounded()}).
             $queue->enqueue($message);
             $this->pendingDirty[$sid] = true;
 

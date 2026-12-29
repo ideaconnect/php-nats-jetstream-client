@@ -255,10 +255,11 @@ final class NatsClient
     /**
      * Exempts a subscription from the slow-consumer pending-queue bound (its replies are never
      * dropped). For the muxed request inbox (#118) and the pipelined pull inbox (#120), where a
-     * dropped reply silently breaks a request/pull. Synchronous so it applies in the same tick the
+     * dropped reply silently breaks a request/pull, and for an ordered consumer's deliver inbox (#446),
+     * which the server's flow control bounds. Synchronous so it applies in the same tick the
      * sid was returned by {@see subscribe()}. A sid no longer registered is left alone.
      *
-     * @internal Low-level mechanism for the JetStream request/pull inboxes; not general API.
+     * @internal Low-level mechanism for the JetStream request, pull and ordered consumer inboxes; not general API.
      */
     public function markSubscriptionUnbounded(int $sid): void
     {

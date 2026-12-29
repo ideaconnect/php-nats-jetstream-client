@@ -1816,6 +1816,8 @@ final class JetStreamContext
                     // Establish interest on the fresh inbox BEFORE the create points the consumer at
                     // it, so no delivery is lost in the create/subscribe window.
                     $newSid = $this->client->subscribe($newDeliver, $deliverHandler)->await();
+                    // Here and not after the create: its replay can arrive in the same read as the reply (#446).
+                    $this->client->markSubscriptionUnbounded($newSid);
 
                     // Retry the create: after the delete, a failed create leaves NOTHING that would
                     // ever deliver a message or heartbeat on the inbox again, so a transient failure
@@ -2150,6 +2152,10 @@ final class JetStreamContext
             };
 
             $sid = $this->client->subscribe($deliver, $deliverHandler)->await();
+            // Exempt from the pending bound: a message dropped here is the next one in order, so the consumer would
+            // be made again for it, over and over (#446). The server's flow control bounds the queue instead: a
+            // flow-control request is answered only when the handler reaches it.
+            $this->client->markSubscriptionUnbounded($sid);
 
             // Stable stop handle: recreates rotate the deliver sid, so the sid returned below goes
             // stale after the first rotation and a plain unsubscribe() then matches nothing - the

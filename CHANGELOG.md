@@ -18,7 +18,31 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
-## [Unreleased]
+## [2.52.15] - 2026-12-29
+
+### Fixed
+
+- `[bugfix]` Ordered consumers: a `watch()` (Key/Value or Object Store) or a `subscribeOrderedConsumer()` could get
+  stuck on a replay of more than 1024 messages (#446). Their inbox kept the per-subscription pending bound, so a
+  replay larger than it lost the next message in order, the client made the consumer again, and the replay overflowed
+  again. A handler that makes a request on the same client ran into it at almost every message: the watch moved on by
+  a few entries a second and `onCaughtUp` did not fire. The inbox is now exempt from the bound, and the server's flow
+  control bounds what waits for the handler. Push consumers you own keep the bound.
+
+### Upgrade notes
+
+- A `maxPendingMessagesPerSubscription` or a `slowConsumerPolicy` set on purpose no longer applies to ordered
+  consumers and watches. What they can hold instead is what the server's flow control sends ahead of the handler, at
+  most 32 MiB: in PHP about 40 MB for messages of 10 KB and about 100 MB for 250,000 messages of one byte. The server
+  does not count the subject, so long keys come on top.
+- Check `memory_limit` where a `watch()` or an ordered consumer replays a large stream and its handler makes requests
+  on the same client, or another fiber reads from it meanwhile. Such a replay used to hold at most 1024 messages.
+  With `memory_limit=128M`, a replay of several hundred thousand very small messages can now end the process with
+  PHP's "Allowed memory size of 134217728 bytes exhausted", also where 2.52.14 got through or only crawled. Leave
+  about 120 MB for it on top of what the application needs itself.
+- With such a handler, one `processIncoming()` call can now take as long as the whole replay (100,000 keys with
+  `$kv->get()`: 47 s), also when its cancellation has run out. `stopOrderedConsumer()` inside the handler ends it at
+  once.
 
 ### Testing & CI
 

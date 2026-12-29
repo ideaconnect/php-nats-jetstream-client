@@ -3353,7 +3353,7 @@ final class KeyValueBucketTest extends TestCase
 
     /**
      * The headline lossless-watch guarantee: a KV watch that MISSES a delivery (consumer sequence
-     * skips - a slow-consumer drop, a reconnect window) must detect the gap and recreate its
+     * skips - a reconnect window, for one) must detect the gap and recreate its
      * consumer from the last delivered revision + 1 so the server REPLAYS the missed range, instead
      * of silently continuing with a permanent gap. Pre-fix the watch ran on a plain ack-none
      * ephemeral with no sequence tracking at all: ack-none deliveries are never redelivered on

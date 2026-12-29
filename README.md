@@ -1519,8 +1519,8 @@ _Verified by: [ObjectStoreBucketTest](tests/Unit/ObjectStoreBucketTest.php) (`te
 `watch()` reports object metadata changes (puts, deletes, link creation) as they happen. Without
 options it delivers only updates published after the watch starts; pass an `ObjectStoreWatchOptions`
 to replay the current metadata of every existing object first, take full history, or go
-updates-only. Like the KV watch it rides an ordered consumer, so a slow consumer or a reconnect
-window is replayed rather than lost, and it requests an idle heartbeat by default (tune it with
+updates-only. Like the KV watch it rides an ordered consumer, so a reconnect window or a reaped
+consumer is replayed rather than lost, and it requests an idle heartbeat by default (tune it with
 `ObjectStoreWatchOptions::$idleHeartbeat`). Stop it with `stopOrderedConsumer()`:
 
 ```php
@@ -3488,9 +3488,11 @@ The initial handshake is bounded by `connectTimeoutMs`, not by a fixed number of
 
 ### Slow Consumers
 
-_Verified by: [SlowConsumerErrorPolicyTest](tests/Unit/SlowConsumerErrorPolicyTest.php); [ReadReportTest](tests/Unit/ReadReportTest.php); [NatsConnectionTest](tests/Unit/NatsConnectionTest.php) (`testSlowConsumerDropOldestPolicy`, `testSlowConsumerDropNewestPolicy`, `testErrorListenerReceivesSlowConsumerDrop`, `testSlowConsumerErrorPolicyThrows`, `testSlowConsumerErrorPolicyOverflowIsASlowConsumerExceptionNamingTheSid`, `testSlowConsumerErrorPolicyOverflowSurfacesToListenerOnceNotTwice`, `testSlowConsumerErrorPolicyOverflowCountsTowardAutoUnsubAndDoesNotLeak`); [SubscriptionQueueTest](tests/Unit/SubscriptionQueueTest.php) (`testEnqueueDropOldestIncrementsDroppedCountAndNotifiesErrorListener`, `testEnqueueDropNewestIncrementsDroppedCountAndNotifiesErrorListener`, `testEnqueueThrowsOnOverflowWhenPolicyIsError`)._
+_Verified by: [SlowConsumerErrorPolicyTest](tests/Unit/SlowConsumerErrorPolicyTest.php); [ReadReportTest](tests/Unit/ReadReportTest.php); [NatsConnectionTest](tests/Unit/NatsConnectionTest.php) (`testSlowConsumerDropOldestPolicy`, `testSlowConsumerDropNewestPolicy`, `testErrorListenerReceivesSlowConsumerDrop`, `testSlowConsumerErrorPolicyThrows`, `testSlowConsumerErrorPolicyOverflowIsASlowConsumerExceptionNamingTheSid`, `testSlowConsumerErrorPolicyOverflowSurfacesToListenerOnceNotTwice`, `testSlowConsumerErrorPolicyOverflowCountsTowardAutoUnsubAndDoesNotLeak`); [SubscriptionQueueTest](tests/Unit/SubscriptionQueueTest.php) (`testEnqueueDropOldestIncrementsDroppedCountAndNotifiesErrorListener`, `testEnqueueDropNewestIncrementsDroppedCountAndNotifiesErrorListener`, `testEnqueueThrowsOnOverflowWhenPolicyIsError`); [JetStreamContextTest](tests/Unit/JetStreamContextTest.php) (`testOrderedConsumerQueuesMoreThanThePendingBoundOnItsFirstInbox`, `testOrderedConsumerAnswersAFlowControlRequestWhenItsHandlerReachesIt`)._
 
-Each subscription buffers the messages read for it until its handler takes them, up to `maxPendingMessagesPerSubscription` (1024 by default). The inboxes the client itself uses to collect a known number of messages - JetStream fetches and pull consumers, batched Direct Get, Key/Value `keys()` and `history()` - are exempt: the request bounds what they collect. When a subscriber falls behind and its buffer is full, `slowConsumerPolicy` decides what happens to the next message:
+Each subscription buffers the messages read for it until its handler takes them, up to `maxPendingMessagesPerSubscription` (1024 by default). The inboxes the client itself uses to collect a known number of messages - JetStream fetches and pull consumers, batched Direct Get, Key/Value `keys()` and `history()` - are exempt: the request bounds what they collect. So are ordered consumers (`subscribeOrderedConsumer()`) and both `watch()` calls, Key/Value and Object Store, for another reason: a message dropped there only makes the client create the consumer again. The server's flow control bounds them instead, with at most 32 MiB sent ahead of the handler; in PHP that was about 40 MB for messages of 10 KB and about 100 MB for 250,000 messages of one byte (long keys come on top: the server does not count the subject), so leave room in `memory_limit` when the handler is slower than the server. A `processIncoming()` call returns once what is queued is handed over, which on a long replay with a slow handler can be the whole replay (100,000 keys with `$kv->get()`: one call of 47 s); `stopOrderedConsumer()` inside the handler ends it at once.
+
+On every other subscription, when a subscriber falls behind and its buffer is full, `slowConsumerPolicy` decides what happens to the next message:
 
 | Policy | What is dropped | How you find out |
 |---|---|---|
@@ -3565,7 +3567,7 @@ A separate idle-heartbeat watchdog covers the case the sequence-gap logic cannot
 
 A caller-owned push consumer created with `idle_heartbeat` is watched too, but because the library cannot recreate a consumer it does not own, a stall there surfaces a descriptive "not active" error through the `errorListener` instead. Those consumers also get the ADR-9 heartbeat gap check: each idle heartbeat's `Nats-Last-Consumer` is compared against the sequence delivered locally, and a mismatch (including a consumer replaced server-side or reset by another client, which restarts the sequence at 1) is reported once per episode through the `errorListener` and the logger; delivery goes on, and the check follows the new numbering.
 
-The same watchdog protects KV **and Object Store** watches, which both ride ordered consumers and request a default `idle_heartbeat` (tunable via `KeyWatchOptions::$idleHeartbeat` and `ObjectStoreWatchOptions::$idleHeartbeat`), so a slow-consumer drop, a reconnect window, or a reaped watch consumer is replayed from the last seen revision instead of becoming a silent permanent gap. Stop a watch (or any ordered consumer) with `JetStreamContext::stopOrderedConsumer($sid)`, which resolves the current subscription even after recreates rotated it; a plain `unsubscribe()` only works until the first recreate.
+The same watchdog protects KV **and Object Store** watches, which both ride ordered consumers and request a default `idle_heartbeat` (tunable via `KeyWatchOptions::$idleHeartbeat` and `ObjectStoreWatchOptions::$idleHeartbeat`), so a reconnect window or a reaped watch consumer is replayed from the last seen revision instead of becoming a silent permanent gap. Stop a watch (or any ordered consumer) with `JetStreamContext::stopOrderedConsumer($sid)`, which resolves the current subscription even after recreates rotated it; a plain `unsubscribe()` only works until the first recreate.
 
 ## Production Notes and Limitations
 
@@ -3612,7 +3614,7 @@ The same watchdog protects KV **and Object Store** watches, which both ride orde
 | `jwt` | `?string` | `null` | JWT user credential. |
 | `nkey` | `?string` | `null` | Public NKey for JWT auth mode or standalone NKey challenge-response auth. |
 | `nonceSigner` | `?NonceSignerInterface` | `null` | Signs the server nonce for JWT or standalone NKey auth. |
-| `maxPendingMessagesPerSubscription` | `int` | `1024` | Messages buffered per subscription until its handler takes them. See [Slow Consumers](#slow-consumers). |
+| `maxPendingMessagesPerSubscription` | `int` | `1024` | Messages buffered per subscription until its handler takes them. It does not bound the exempt inboxes, ordered consumers and watches among them. See [Slow Consumers](#slow-consumers). |
 | `slowConsumerPolicy` | `SlowConsumerPolicy` | `DropOldest` | One of `DropOldest`, `DropNewest`, `Error`: what happens to a message that finds its subscription's buffer full, and how you learn about it. See [Slow Consumers](#slow-consumers). |
 | `connectionListener` | `?Closure(ConnectionEvent,?Throwable):void` | `null` | Typed hook for connection-lifecycle transitions (connect/disconnect/reconnect/close/discovery/lame-duck). Listener exceptions are swallowed. |
 | `errorListener` | `?Closure(Throwable):void` | `null` | Typed hook for async errors. Listener exceptions are swallowed. |
