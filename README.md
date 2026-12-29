@@ -1928,10 +1928,13 @@ does not wait for the requests queued behind the handler, which are answered onc
 for them: `run()`, or another `drain()`.
 
 The handler of another subscription, a control message for example, or of a pull consumer may await the service's
-`drain()` too, also while `$client->drain()` runs that handler. One case to avoid: when your endpoint handlers make requests
-of their own, the read that waits for such a reply can be the one that delivers the control message. The endpoint then
-waits for your handler, and your handler for the endpoint. The `drain()` ends at its limit, and the request can time out.
-Start the `drain()` there without awaiting it, or cancel `run()` instead.
+`drain()` too, also while `$client->drain()` runs that handler. Two cases to avoid:
+
+- Your endpoint handlers make requests of their own. The read that waits for such a reply can be the one that delivers
+  the control message: the endpoint then waits for your handler, and your handler for the endpoint. The `drain()` ends at
+  its limit, and the request can time out. Start the `drain()` there without awaiting it, or cancel `run()` instead.
+- A handler, an endpoint's included, awaits an `async()` that awaits the `drain()`. The service knows a handler by its
+  fiber, so it cannot tell, and the `drain()` can wait for that handler until its limit. Await it in the handler itself.
 
 _Verified by: [ServiceDrainTest](tests/Unit/ServiceDrainTest.php), [PullConsumerClientDrainTest](tests/Unit/PullConsumerClientDrainTest.php) (`testAHandlerInTheDrainsHandOverMayAwaitTheDrainOfAService`); [NatsClientIntegrationTest::testAnInstanceStoppedDuringABurstAnswersWhatItHasReceived](tests/Integration/NatsClientIntegrationTest.php)._
 

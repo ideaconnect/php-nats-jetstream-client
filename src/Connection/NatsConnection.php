@@ -3076,15 +3076,13 @@ final class NatsConnection
      */
     public function isDeliveringInThisFiber(): bool
     {
-        return in_array(self::currentFiberId(), $this->dispatchingSids, true);
+        return in_array($this->currentFiberId(), $this->dispatchingSids, true);
     }
 
-    /** The object id of the current fiber, or 0 outside of any, where nothing is ever delivered. */
-    private static function currentFiberId(): int
+    /** The object id of the current fiber, or this connection's own outside of any, for {@see $dispatchingSids}. */
+    private function currentFiberId(): int
     {
-        $fiber = \Fiber::getCurrent();
-
-        return $fiber === null ? 0 : spl_object_id($fiber);
+        return spl_object_id(\Fiber::getCurrent() ?? $this);
     }
 
     /**
@@ -9697,7 +9695,7 @@ final class NatsConnection
             return 0;
         }
 
-        $this->dispatchingSids[$sid] = self::currentFiberId();
+        $this->dispatchingSids[$sid] = $this->currentFiberId();
 
         // Deliveries made by THIS pass, for the mid-drain budget check below: the head delivery of a
         // pass is always permitted (drain()'s dedicated final pass keeps its pinned deliver-what-the-

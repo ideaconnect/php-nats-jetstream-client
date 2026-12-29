@@ -75,7 +75,7 @@ final class Service
      * The subscriptions that a drain() called by an endpoint handler left to the deliveries under way without waiting
      * for them: the next drain() waits for them too, also the one that ends run() (#453).
      *
-     * @var list<int>
+     * @var array<int, int>
      */
     private array $leftToTheirDeliveries = [];
 
@@ -733,6 +733,9 @@ final class Service
      * the other until the limit, and the request can time out. Start the drain() there without awaiting it, or cancel
      * run() instead.
      *
+     * drain() knows a handler that calls it by its fiber. Called inside an async() that the handler awaits, it cannot
+     * tell, and can wait for that handler until the limit.
+     *
      * A stop() called meanwhile does not cut the drain short.
      *
      * The flush reads the client's shared connection: a handler of another subscription that throws while
@@ -774,7 +777,7 @@ final class Service
                 try {
                     $this->client->drainSubscriptions($sids)->await($budget);
                     if ($calledByAHandler) {
-                        $left = array_values(array_filter($sids, $this->client->isSubscriptionActive(...)));
+                        $left = array_filter($sids, $this->client->isSubscriptionActive(...));
                     } else {
                         $this->awaitTheDeliveries($sids, !$calledByADelivery, $budget);
                     }
