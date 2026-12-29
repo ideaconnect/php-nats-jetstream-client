@@ -50,14 +50,14 @@ final class Service_1MutationTest extends \PHPUnit\Framework\TestCase
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Line 78: semantic-version regex anchors.
+    // Semantic-version regex anchors (\A and \z).
     // ---------------------------------------------------------------------------------------------
 
     public function testVersionRegexRequiresLeadingAnchor(): void
     {
-        // kills PregMatchRemoveCaret @ line 78
-        // "x1.2.3" contains a valid semver SUFFIX. With the caret (^) the whole string must be a
-        // semver, so it is rejected; dropping the caret would let the trailing "1.2.3" match.
+        // pins the \A anchor of the version pattern
+        // "x1.2.3" contains a valid semver SUFFIX. With \A the whole string must be a semver, so it is
+        // rejected; dropping the anchor would let the trailing "1.2.3" match.
         $client = $this->connectedClient(new FakeTransport($this->infoAndPong()));
 
         $this->expectException(\InvalidArgumentException::class);
@@ -67,9 +67,9 @@ final class Service_1MutationTest extends \PHPUnit\Framework\TestCase
 
     public function testVersionRegexRequiresTrailingAnchor(): void
     {
-        // kills PregMatchRemoveDollar @ line 78
-        // "1.2.3 " has trailing junk (a space). With the dollar ($) the match must reach end-of-string,
-        // so it is rejected; dropping the dollar would accept the leading "1.2.3".
+        // pins the \z anchor of the version pattern
+        // "1.2.3 " has trailing junk (a space). With \z the match must reach end-of-string, so it is
+        // rejected; dropping the anchor would accept the leading "1.2.3".
         $client = $this->connectedClient(new FakeTransport($this->infoAndPong()));
 
         $this->expectException(\InvalidArgumentException::class);

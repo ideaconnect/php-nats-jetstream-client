@@ -18,6 +18,28 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.13] - 2026-12-29
+
+### Fixed
+
+- `[bugfix]` Services: `new Service()` and `$client->service()` accept every SemVer 2.0.0 version, also one with both a
+  pre-release and a build part (`1.2.3-rc.1+build.5`), which they refused (#448). They now refuse what they accepted
+  although it is not SemVer: a leading zero in the version core or in a numeric pre-release identifier (`01.2.3`,
+  `2026.01.05`, `1.2.3-01`), an empty identifier (`1.2.3-..`) and a trailing newline. A service name or an endpoint
+  name with a trailing newline is refused too, by the constructor and by `addEndpoint()`; such a service name used to
+  fail only in `start()`. The exception class and the messages are unchanged. Strictly a `[bc-break]` for a service with
+  such a version or endpoint name (see the upgrade note), flagged `[bugfix]` per the note on flags: it corrects the
+  documented semantic version and `^[A-Za-z0-9_-]+$` rule for names.
+
+### Upgrade notes
+
+- A service whose version has a leading zero, such as `2026.01.05` or `24.04.1`, now throws an
+  `\InvalidArgumentException` when it is constructed. Write `2026.1.5` or `24.4.1`.
+- So does a service whose version ends with a newline, as `file_get_contents()` returns it from a `VERSION` file:
+  `trim()` it. `addEndpoint()` throws the same exception for an endpoint name that ends with one.
+- A commit hash as the pre-release part can be a number with a leading zero, which SemVer does not allow
+  (`1.4.0-0512345`). Put the hash in the build part: `1.4.0+0512345`.
+
 ## [2.52.12] - 2026-12-28
 
 ### Fixed

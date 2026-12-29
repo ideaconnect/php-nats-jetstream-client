@@ -2267,6 +2267,72 @@ final class ServiceTest extends TestCase
         $client->service('calc', 'v1');
     }
 
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function semanticVersions(): iterable
+    {
+        yield 'version core' => ['1.2.3'];
+        yield 'pre-release' => ['1.2.3-rc.1'];
+        yield 'build' => ['1.2.3+build.5'];
+        yield 'pre-release and build' => ['1.2.3-rc.1+build.5'];
+        yield 'dotted build after a pre-release' => ['1.0.0-beta+exp.sha.5114f85'];
+        yield 'leading zero in a build identifier' => ['1.0.0-alpha+001'];
+        yield 'hyphens inside identifiers' => ['1.0.0-x-y-z.4+21AF26D3---117B344092BD'];
+    }
+
+    /**
+     * A SemVer 2.0.0 version is accepted and reported as given (ADR-32, #448).
+     */
+    #[DataProvider('semanticVersions')]
+    public function testServiceAcceptsASemanticVersion(string $version): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        self::assertSame($version, $client->service('calc', $version)->statsSnapshot()['version']);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function versionsThatAreNotSemantic(): iterable
+    {
+        yield 'trailing newline' => ["1.2.3\n"];
+        yield 'empty pre-release identifiers' => ['1.2.3-..'];
+        yield 'leading zero in the version core' => ['01.2.3'];
+        yield 'leading zero in a numeric pre-release identifier' => ['1.2.3-01'];
+        yield 'calendar version with leading zeros' => ['2026.01.05'];
+    }
+
+    #[DataProvider('versionsThatAreNotSemantic')]
+    public function testServiceRejectsAVersionThatIsNotSemantic(string $version): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Service version must be a semantic version, e.g. "1.2.3"');
+        $client->service('calc', $version);
+    }
+
+    public function testServiceRejectsANameWithATrailingNewline(): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Service name must be non-empty and match ^[A-Za-z0-9_-]+$');
+        $client->service("orders\n", '1.0.0');
+    }
+
+    public function testAddEndpointRejectsANameWithATrailingNewline(): void
+    {
+        $client = $this->own(new NatsClient(new NatsOptions(), new FakeTransport()));
+        $service = $client->service('orders', '1.0.0');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Service endpoint name must be non-empty and match ^[A-Za-z0-9_-]+$ (ADR-32)');
+        $service->addEndpoint("list\n", 'orders.list', static fn(NatsMessage $message): string => 'ok');
+    }
+
     public function testValidationRejectionEmitsRequestEnd(): void
     {
         $transport = new FakeTransport([
