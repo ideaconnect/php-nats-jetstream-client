@@ -18,6 +18,15 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` Wrong patterns for the version of a service, its name or an endpoint name could pass every unit test (#452),
+  one of them letting the version `24.04.1` through. `ServiceTest` now has more versions that must be accepted or
+  refused, more refused service and endpoint names, and accepted names with upper-case letters, digits, `_` and `-`.
+  The patterns are unchanged.
+
 ## [2.52.14] - 2026-12-29
 
 ### Fixed
