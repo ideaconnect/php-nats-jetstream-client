@@ -843,7 +843,8 @@ A JetStream API call nothing answers fails with JetStreamException(503) (#161). 
 - `testTheStreamIsNotLookedUpForAStartThatIsNotBySequence` - (#464, `all` and `last_per_subject` with nothing handed over) three creates and no STREAM.INFO.
 - `testAMessageHandedOverDuringTheLookupDoesNotMakeItAnotherStream` - (#464) a message read in front of the STREAM.INFO reply, past the `last_seq` it reports: handed over, and the new consumer starts by sequence behind it.
 - `testAStartByTimeIsBehindWhatWasHandedOverWhileTheRecreateWaitedForTheHandler` - (#464) two messages in front of the reply and a handler that waits: the start time is that of the second.
-- `testAnUnansweredLookupIsMadeAtEveryAttemptAndTheLastOneMakesTheConsumer` - (#464) no lookup is answered: three of them, then one create, by sequence.
+- `testAnUnansweredLookupIsMadeAtEveryAttemptAndTheLastOneMakesTheConsumer` - (#464) no lookup is answered: three of them, with the pauses of a failed create between them, then one create, by sequence.
+- `testAConsumerWithNoTimeToStartAtIsMadeAsBeforeOnAStreamMadeAgain` - (#464) a `new` consumer with nothing handed over, whose create reply had no `created`, on a stream that ends below where it began: by sequence, as before.
 - `testAStreamMadeAgainIsNoticedWhenALaterAttemptGetsTheAnswer` - (#464) the first lookup is not answered, the second shows another stream: the create is by time.
 - `testEveryAttemptLooksTheStreamUpAgain` - (#464) "stream not found" for the first lookup and create, another stream at the second attempt: that create is by time.
 - `testALookupRefusedForLackOfPermissionIsNotMadeAgain` - (#464) the publish of STREAM.INFO is refused: one request for two recreates, both by sequence.

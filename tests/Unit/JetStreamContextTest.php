@@ -12572,10 +12572,13 @@ final class JetStreamContextTest extends TestCase
         $server->streamInfoAnswers = [null, null, null];
         $client = $this->clientReadingInALoop($server, requestTimeoutMs: 150);
         $got = $this->payloadsOfAnOrderedConsumer($client);
+        $silentSinceNs = hrtime(true);
         $this->deliverFirst($server, $got, 1);
 
         self::waitUntil(static fn(): bool => count($server->creates) >= 2);
 
+        // Two silent intervals, three request timeouts and the pauses after the first two, as after a failed CREATE.
+        self::assertGreaterThanOrEqual(0.68, (hrtime(true) - $silentSinceNs) / 1e9);
         self::assertSame(3, $server->streamInfoRequests);
         self::assertEquals(['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 2], self::startPointOf($server->creates[1] ?? []));
         $client->disconnect()->await();
@@ -12618,6 +12621,22 @@ final class JetStreamContextTest extends TestCase
             ['deliver_policy' => 'by_start_time', 'opt_start_time' => '2026-01-01T00:01:44.000000006Z'],
             self::startPointOf($server->creates[2] ?? []),
         );
+        $client->disconnect()->await();
+    }
+
+    /** With nothing handed over and no creation time of the lost consumer, there is no time to start at. */
+    public function testAConsumerWithNoTimeToStartAtIsMadeAsBeforeOnAStreamMadeAgain(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->firstDelivered = 4;
+        $server->consumersWithoutCreated = true;
+        $client = $this->clientReadingInALoop($server);
+        $this->payloadsOfAnOrderedConsumer($client, ['deliver_policy' => 'new']);
+        $server->lastSequence = 2;
+
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
+
+        self::assertEquals(['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 5], self::startPointOf($server->creates[1] ?? []));
         $client->disconnect()->await();
     }
 

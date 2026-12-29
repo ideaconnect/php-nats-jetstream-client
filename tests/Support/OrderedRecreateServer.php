@@ -35,6 +35,9 @@ final class OrderedRecreateServer
     /** @var list<string> The consumers deleted, in order. */
     public array $deleted = [];
 
+    /** Whether CREATE replies leave `created` out. */
+    public bool $consumersWithoutCreated = false;
+
     /** `delivered.stream_seq` of the first CREATE reply; null leaves `delivered` out. */
     public ?int $firstDelivered = 0;
 
@@ -166,7 +169,10 @@ final class OrderedRecreateServer
         $this->consumers[] = $name;
         $deliver = is_string($config['deliver_subject'] ?? null) ? $config['deliver_subject'] : '';
 
-        $info = ['stream_name' => 'EVENTS', 'name' => $name, 'created' => self::time(10 * $number), 'config' => $config];
+        $info = ['stream_name' => 'EVENTS', 'name' => $name, 'config' => $config];
+        if (!$this->consumersWithoutCreated) {
+            $info['created'] = self::time(10 * $number);
+        }
         $delivered = $number === 1 ? $this->firstDelivered : $this->lastSequence;
         if ($delivered !== null) {
             $info['delivered'] = ['consumer_seq' => 0, 'stream_seq' => $delivered];
