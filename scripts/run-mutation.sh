@@ -7,7 +7,9 @@
 #     ~90% gate leaves headroom for the small run-to-run variance from async mutants near the time budget.
 #   * Diff run (INFECTION_DIFF_BASE set): mutates only the lines changed vs the given base ref
 #     (--git-diff-lines). Fast — handy locally to check just your changes before pushing. Passes cleanly
-#     when a change touches no src/ lines (--ignore-msi-with-no-mutations).
+#     when a change touches no src/ lines (--ignore-msi-with-no-mutations). Reads infection-diff.json5,
+#     whose time budget is long enough for every mutant, and fails when Infection skipped one all the same:
+#     a skipped mutant was not tested.
 #
 # Why unit-only: the `integration` suite needs a live dockerized NATS server, far too slow to re-run per
 # mutant. Infection mutates only covered code by default, so integration-only paths (TLS upgrade, socket
@@ -53,11 +55,31 @@ args=(
 
 if [ -n "$diff_base" ]; then
   echo "[mutation] diff mode: mutating only lines changed vs ${diff_base}"
-  args+=(--git-diff-lines --git-diff-base="$diff_base" --ignore-msi-with-no-mutations)
+  args+=(--configuration=infection-diff.json5 --git-diff-lines --git-diff-base="$diff_base" --ignore-msi-with-no-mutations)
 else
   echo "[mutation] full mode: mutating all unit-covered code in src/"
 fi
 
 export XDEBUG_MODE=coverage
 
-exec vendor/bin/infection "${args[@]}" "$@"
+if [ -z "$diff_base" ]; then
+  exec vendor/bin/infection "${args[@]}" "$@"
+fi
+
+# Infection writes no report when there is nothing to mutate or the first test run fails, so a summary left
+# by an earlier run must not be read as this run's.
+rm -f build/infection/summary.log
+vendor/bin/infection "${args[@]}" "$@"
+status=$?
+
+skipped="$(sed -n 's/^Skipped: //p' build/infection/summary.log 2>/dev/null)"
+if [ "${skipped:-0}" -gt 0 ]; then
+  {
+    echo "[mutation] mutants skipped as over the time budget: ${skipped}. This run says nothing about them:"
+    awk '/^[A-Z].* mutants:$/ { listed = ($0 == "Skipped mutants:") } listed && /^[0-9]+\) /' build/infection/infection.log
+  } >&2
+  if [ "$status" -eq 0 ]; then
+    status=1
+  fi
+fi
+exit "$status"
