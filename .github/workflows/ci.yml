@@ -121,8 +121,7 @@ jobs:
     # 84 minutes, every other job about 12. Before pushing, run Infection on the lines you changed instead:
     # `INFECTION_DIFF_BASE=origin/main composer infection` (README, "Testing").
     name: Mutation (PHP 8.3)
-    # TEMPORARY (#455): the pull_request part is there for one full run on this pull request, and goes before the merge.
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
