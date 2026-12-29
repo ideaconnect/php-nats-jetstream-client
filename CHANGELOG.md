@@ -18,6 +18,24 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` A service that ended gracefully lost the requests it had already received (#447). `Service::drain()`, and
+  `run()` when its timeout or cancellation ended it, answered only the request a handler was working on. The ones
+  queued behind it were discarded: their senders got no reply and timed out. `drain()` now answers them all before it
+  returns, within one request timeout for the whole call, and calls the `onDone()` handler after that. `run()` ends
+  with a `drain()`. An endpoint handler may await the `drain()` of its own service; that call does not wait for the
+  requests queued behind the handler. `stop()` is unchanged: it ends at once and discards what is waiting.
+
+### Upgrade notes
+
+- `run()` can now return up to one request timeout (`requestTimeoutMs`, 10 s by default) after its timeout or
+  cancellation, while requests are waiting or the server does not answer. Where a supervisor kills the process some
+  time after `SIGTERM`, give it longer than that, or set a shorter `requestTimeoutMs`. `Service::drain()` could
+  already take that long when the server did not answer; now it also does while handlers are running.
+
 ## [2.52.12] - 2026-12-28
 
 ### Fixed

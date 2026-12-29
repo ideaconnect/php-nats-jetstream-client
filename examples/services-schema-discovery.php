@@ -96,7 +96,7 @@ try {
     // Best-effort cleanup so re-running is safe.
     if ($service !== null) {
         try {
-            $service->stop()->await();
+            $service->drain()->await();
         } catch (\Throwable) {
             // Ignore cleanup failures.
         }
