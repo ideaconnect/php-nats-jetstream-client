@@ -62,6 +62,8 @@ final class NatsOptions
       * @param int $maxPendingMessagesPerSubscription In-memory per-subscription queue cap used by slow-consumer handling.
       *        This is a message COUNT bound only; there is no byte-based bound, so this many large payloads can pin
       *        proportional memory per slow subscription (nats.go's pending limits are both count- and byte-based) (#159).
+     *        It does not bound the inboxes the client exempts, among them those of the JetStream fetches, pull
+     *        consumers, Key/Value keys() and history(), and ordered consumers with the watches on them (#446).
       * @param SlowConsumerPolicy $slowConsumerPolicy Strategy applied when per-subscription pending queue reaches capacity.
       * @param (\Closure(\IDCT\NATS\Connection\Enum\ConnectionEvent,?\Throwable):void)|null $connectionListener
       *        Optional callback invoked on connection lifecycle transitions (connected, disconnected,

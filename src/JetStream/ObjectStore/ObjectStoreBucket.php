@@ -1586,7 +1586,7 @@ final class ObjectStoreBucket
             // Deliver via an ORDERED JetStream push consumer (KV-watch parity): each update carries
             // its stream sequence (the ObjectInfo revision), and the ordered machinery provides
             // consumer-sequence gap detection with recreate-from-lastStreamSeq+1 (once a delivery
-            // has fixed a resume point, a drop/reconnect window is REPLAYED instead of becoming a
+            // has fixed a resume point, a reconnect window is REPLAYED instead of becoming a
             // silent permanent gap; a recreate BEFORE the first delivery re-applies the initial
             // policy), flow control, and watchdog-driven recreation of a silent/reaped consumer (#113).
             // Default (no options) keeps live-updates-only semantics (deliver_policy=new); supplying

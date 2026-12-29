@@ -20,6 +20,22 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` Ordered consumers: a `watch()` (Key/Value or Object Store) or a `subscribeOrderedConsumer()` could get
+  stuck on a replay of more than 1024 messages (#446). Their inbox kept the per-subscription pending bound, so a
+  replay larger than it lost the next message in order, the client made the consumer again, and the replay overflowed
+  again. A handler that makes a request on the same client ran into it at almost every message: the watch moved on by
+  a few entries a second and `onCaughtUp` did not fire. The inbox is now exempt from the bound, and the server's flow
+  control bounds what waits for the handler. Push consumers you own keep the bound.
+
+### Upgrade notes
+
+- A `maxPendingMessagesPerSubscription` or a `slowConsumerPolicy` set on purpose no longer applies to ordered
+  consumers and watches. What they can hold instead is what the server's flow control sends ahead of the handler, at
+  most 32 MiB: in PHP about 40 MB for messages of 10 KB and about 100 MB for 250,000 messages of one byte. Leave room
+  in `memory_limit` when the handler is slower than the server.
+
 ### Testing & CI
 
 - `[docs]` The diff run of Infection (`INFECTION_DIFF_BASE=origin/main composer infection`) could pass without having

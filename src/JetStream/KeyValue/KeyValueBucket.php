@@ -923,7 +923,7 @@ final class KeyValueBucket
             // carries its stream sequence - i.e. the KV revision - and the ordered machinery adds
             // what a lossless watch requires (nats.go KeyWatcher parity): consumer-sequence gap
             // detection with recreate-from-lastStreamSeq+1 (once a delivery has fixed a resume
-            // point, a slow-consumer drop or reconnect window is REPLAYED instead of becoming a
+            // point, a reconnect window is REPLAYED instead of becoming a
             // silent permanent gap - ack-none deliveries are never redelivered on their own; a
             // recreate BEFORE the first delivery re-applies the initial policy, matching nats.go's
             // no-cursor reset), flow control, and watchdog-driven recreation of a silent/reaped
