@@ -12304,6 +12304,32 @@ final class JetStreamContextTest extends TestCase
         $client->disconnect()->await();
     }
 
+    /** The end of a call wakes the recreate that waits for it, also when the handler throws. */
+    public function testARecreateGoesOnAfterTheCallItWaitsForThrows(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->inFrontOfTheDeleteReply = [2, 3];
+        $client = $this->clientReadingInALoop($server);
+        $log = [];
+        $client->jetStream()->subscribeOrderedConsumer('EVENTS', static function (NatsMessage $message) use (&$log): void {
+            $log[] = 'start ' . $message->payload;
+            if ($message->payload === 'msg2') {
+                delay(self::BUSY_HANDLER_S);
+
+                throw new \DomainException('the handler gave up');
+            }
+            $log[] = 'end ' . $message->payload;
+        }, null, self::BUSY_HEARTBEAT_NS)->await();
+        $server->deliver(1);
+
+        self::waitUntil(static function () use (&$log): bool {
+            return in_array('end msg4', $log, true);
+        });
+
+        self::assertSame(['start msg1', 'end msg1', 'start msg2', 'start msg3', 'end msg3', 'start msg4', 'end msg4'], $log);
+        $client->disconnect()->await();
+    }
+
     /**
      * An attempt whose CREATE reply is lost can have handed messages over, and can still be handing them over when
      * the next attempt is due. That attempt starts behind them.
@@ -12381,7 +12407,11 @@ final class JetStreamContextTest extends TestCase
         $stop = new DeferredCancellation();
         $this->resources()->ownOperation(async(static function () use ($client, $stop): void {
             while (!$stop->isCancelled()) {
-                $client->processIncoming($stop->getCancellation())->await();
+                try {
+                    $client->processIncoming($stop->getCancellation())->await();
+                } catch (\DomainException) {
+                    // A handler under test gave up: the application's own read rethrows it.
+                }
             }
         }), $stop->cancel(...), 'reading loop');
 
