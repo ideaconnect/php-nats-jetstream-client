@@ -138,3 +138,11 @@ jobs:
         # set in scripts/run-mutation.sh (the suite currently scores ~94%) — a quality gate on top of
         # line coverage that catches assertions which pass but do not actually pin behavior.
         run: composer infection
+      - name: Upload mutation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: infection-logs
+          path: build/infection/
+          if-no-files-found: ignore
+          retention-days: 14
