@@ -28,8 +28,9 @@ of the next release that names the release and the entry it corrects.
   would start by sequence now asks for `STREAM.INFO` first, and on another stream starts by time, just after the last
   message handed over. This ends the known limit in 2.52.18's entry. It is one more request for each such recreate. A
   user without permission for it gets one report per consumer on the `errorListener`, and the consumer is made as
-  before. A stream whose creation time did not change and that has passed the old sequence before the consumer is back
-  is still not noticed.
+  before. Where the account maps the API subjects, that refusal is taken for no answer, and each such recreate waits
+  for three request timeouts. A stream whose creation time did not change and that has passed the old sequence before
+  the consumer is back is still not noticed.
 - `[bugfix]` A handler could wait forever, and with it the read that delivered its message, when a request it made read
   a heartbeat that had its consumer made again. 2.52.18 brought this.
 
