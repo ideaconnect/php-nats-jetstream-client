@@ -1860,15 +1860,26 @@ final class JetStreamContext
                                     $sawNotOpen = true;
                                 }
 
+                                $noStream = $lookupError instanceof JetStreamException && $lookupError->getCode() === 404;
+
                                 if ($lookupError instanceof PermissionViolationException) {
                                     $lookupRefused = true;
-                                } elseif (!$lookupError instanceof JetStreamException && $attempt < self::ORDERED_RECREATE_ATTEMPTS) {
-                                    // No answer, as while a node is away: a CREATE now could start by sequence on a
-                                    // stream made again. The last attempt creates without one. An API error is an
-                                    // answer, and the CREATE goes ahead.
-                                    delay(self::ORDERED_RECREATE_RETRY_DELAY_S * $attempt);
+                                } elseif ($noStream || !$lookupError instanceof JetStreamException) {
+                                    // No stream, or no answer as while a node is away: a CREATE now could start by
+                                    // sequence on a stream made again, also one made right after "stream not found".
+                                    // So the attempt has failed. Any other API error is an answer, and the CREATE goes
+                                    // ahead.
+                                    if ($attempt < self::ORDERED_RECREATE_ATTEMPTS) {
+                                        delay(self::ORDERED_RECREATE_RETRY_DELAY_S * $attempt);
 
-                                    continue;
+                                        continue;
+                                    }
+
+                                    // At the last attempt, a missing stream ends the consumer, and without an answer it
+                                    // is made all the same.
+                                    if ($noStream) {
+                                        throw $lookupError;
+                                    }
                                 }
                             }
                         }

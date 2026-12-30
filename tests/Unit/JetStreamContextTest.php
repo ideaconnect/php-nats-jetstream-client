@@ -12608,19 +12608,45 @@ final class JetStreamContextTest extends TestCase
     {
         $server = new OrderedRecreateServer(4);
         $server->streamInfoAnswers = ['{"error":{"code":404,"err_code":10059,"description":"stream not found"}}'];
-        $server->refusedCreate = 2;
         $client = $this->clientReadingInALoop($server);
         $got = $this->payloadsOfAnOrderedConsumer($client);
         $this->deliverFirst($server, $got, 4);
         $server->makeStreamAgain(10);
 
-        self::waitUntil(static fn(): bool => count($server->creates) >= 3);
+        self::waitUntil(static fn(): bool => count($server->creates) >= 2);
 
-        self::assertEquals(['deliver_policy' => 'by_start_sequence', 'opt_start_seq' => 5], self::startPointOf($server->creates[1] ?? []));
+        // No CREATE at the first attempt: it would have started by sequence on the stream made again since.
+        self::assertSame(2, $server->streamInfoRequests);
         self::assertEquals(
             ['deliver_policy' => 'by_start_time', 'opt_start_time' => '2026-01-01T00:01:44.000000006Z'],
-            self::startPointOf($server->creates[2] ?? []),
+            self::startPointOf($server->creates[1] ?? []),
         );
+        $client->disconnect()->await();
+    }
+
+    /** A stream that is not there at any attempt ends the consumer, as when the CREATE is answered so. */
+    public function testAStreamNotFoundAtEveryAttemptEndsTheConsumerWithoutACreate(): void
+    {
+        $server = new OrderedRecreateServer(4);
+        $server->streamInfoAnswers = array_fill(0, 3, '{"error":{"code":404,"err_code":10059,"description":"stream not found"}}');
+        $errors = [];
+        $client = $this->clientReadingInALoop($server, errorListener: static function (\Throwable $error) use (&$errors): void {
+            $errors[] = $error->getMessage();
+        });
+        $got = $this->payloadsOfAnOrderedConsumer($client);
+        $silentSinceNs = hrtime(true);
+        $this->deliverFirst($server, $got, 1);
+
+        self::waitUntil(static function () use (&$errors): bool {
+            return $errors !== [];
+        });
+
+        // Two silent intervals and the pauses after the first two attempts.
+        self::assertGreaterThanOrEqual(0.24, (hrtime(true) - $silentSinceNs) / 1e9);
+        self::assertSame(3, $server->streamInfoRequests);
+        self::assertCount(1, $server->creates);
+        self::assertCount(1, $errors);
+        self::assertStringEndsWith('after 3 attempts: stream not found', $errors[0]);
         $client->disconnect()->await();
     }
 

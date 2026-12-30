@@ -52,9 +52,6 @@ final class OrderedRecreateServer
     /** The CONSUMER.CREATE (2 is the first one made again) whose reply is lost, while its replay is not. */
     public ?int $lostReply = null;
 
-    /** The CONSUMER.CREATE that is answered with "stream not found". */
-    public ?int $refusedCreate = null;
-
     /**
      * A subject the handler sends a request on. A consumer made again before that request has its replay held back,
      * and the replay goes out in the same read as the answer to the request.
@@ -161,9 +158,6 @@ final class OrderedRecreateServer
         $config = is_array($request) && is_array($request['config'] ?? null) ? $request['config'] : [];
         $this->creates[] = $config;
         $number = count($this->creates);
-        if ($number === $this->refusedCreate) {
-            return [$this->reply($replyTo, '{"error":{"code":404,"err_code":10059,"description":"stream not found"}}')];
-        }
 
         $name = is_string($config['name'] ?? null) ? $config['name'] : 'ORD1';
         $this->consumers[] = $name;
