@@ -199,6 +199,13 @@ final class JetStreamContext_3MutationTest extends \PHPUnit\Framework\TestCase
                 return [];
             }
 
+            // The STREAM.INFO a recreate asks first (#464) is refused: the consumer is made as without it.
+            if (str_contains($bytes, '$JS.API.STREAM.INFO.')) {
+                $refusal = '{"error":{"code":503,"description":"no lookup in this test"}}';
+
+                return [sprintf("MSG %s 1 %d\r\n%s\r\n", $replyTo, strlen($refusal), $refusal)];
+            }
+
             $create = $onCreate[$createIdx] ?? null;
             if ($create !== null && str_contains($bytes, '$JS.API.CONSUMER.CREATE.')) {
                 $createIdx++;

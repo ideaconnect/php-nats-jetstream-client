@@ -3049,6 +3049,7 @@ final class KeyValueBucketTest extends TestCase
         $filters = '"filter_subjects":["$KV.cfg.a.>","$KV.cfg.c.*"]';
         $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x","ack_policy":"none",' . $filters . '}}';
         $deleteReply = '{"success":true}';
+        $noLookup = '{"error":{"code":503,"description":"no lookup in this test"}}';
         $recreateReply = '{"stream_name":"KV_cfg","name":"KVWATCH2","config":{"deliver_subject":"_INBOX.JS.ORD.y","ack_policy":"none",' . $filters . '}}';
 
         $transport = new FakeTransport([
@@ -3058,7 +3059,9 @@ final class KeyValueBucketTest extends TestCase
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createReply), $createReply),
             sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($deleteReply), $deleteReply),
-            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($recreateReply), $recreateReply),
+            // The STREAM.INFO a recreate asks first (#464): refused, so the consumer is made as without it.
+            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($noLookup), $noLookup),
+            sprintf("MSG _INBOX.d 1 %d\r\n%s\r\n", strlen($recreateReply), $recreateReply),
         ], [
             '_INBOX.JS.ORD' => [
                 // In order: consumer seq 1, stream seq (revision) 7.
@@ -3363,6 +3366,7 @@ final class KeyValueBucketTest extends TestCase
     {
         $createReply = '{"stream_name":"KV_cfg","name":"KVWATCH","config":{"deliver_subject":"_INBOX.JS.ORD.x","ack_policy":"none"}}';
         $deleteReply = '{"success":true}';
+        $noLookup = '{"error":{"code":503,"description":"no lookup in this test"}}';
         $recreateReply = '{"stream_name":"KV_cfg","name":"KVWATCH2","config":{"deliver_subject":"_INBOX.JS.ORD.y","ack_policy":"none"}}';
 
         $transport = new FakeTransport([
@@ -3372,7 +3376,9 @@ final class KeyValueBucketTest extends TestCase
         $this->muxServer($transport, [
             sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($createReply), $createReply),
             sprintf("MSG _INBOX.b 1 %d\r\n%s\r\n", strlen($deleteReply), $deleteReply),
-            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($recreateReply), $recreateReply),
+            // The STREAM.INFO a recreate asks first (#464): refused, so the consumer is made as without it.
+            sprintf("MSG _INBOX.c 1 %d\r\n%s\r\n", strlen($noLookup), $noLookup),
+            sprintf("MSG _INBOX.d 1 %d\r\n%s\r\n", strlen($recreateReply), $recreateReply),
         ], [
             // Delivered once the deliver-inbox SUB exists (muxServer's deliverOnSub is SUB-gated;
             // a raw write-containing hook would also match the CREATE payload's deliver_subject

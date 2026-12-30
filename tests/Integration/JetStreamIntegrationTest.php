@@ -1856,6 +1856,76 @@ final class JetStreamIntegrationTest extends TestCase
     }
 
     /**
+     * The revisions of the old bucket, and those written to the one made again.
+     *
+     * @return iterable<string, array{int, int}>
+     */
+    public static function bucketsMadeAgain(): iterable
+    {
+        yield 'the old bucket larger than the new one' => [20, 8];
+        yield 'the old bucket smaller than the new one' => [2, 8];
+    }
+
+    /**
+     * A bucket deleted and made again under its name counts its revisions from 1. A watch hands over everything written
+     * to the new one, also what was written before its consumer was made again, also when the old bucket was longer
+     * than the new one is (#464).
+     */
+    #[DataProvider('bucketsMadeAgain')]
+    public function testJetStreamKeyValueWatchHandsOverEverythingWrittenToABucketMadeAgain(int $revisionsBefore, int $writtenAfter): void
+    {
+        $this->requireIntegrationEnabled();
+
+        $bucket = 'again' . strtolower(bin2hex(random_bytes(3)));
+        $client = new NatsClient(new NatsOptions(
+            servers: [$this->integrationServerUrl()],
+        ));
+        $client->connect()->await();
+
+        $js = $client->jetStream();
+        $kv = $js->keyValue($bucket);
+        $kv->create()->await();
+        for ($revision = 1; $revision < $revisionsBefore; $revision++) {
+            $kv->put('key', 'old' . $revision)->await();
+        }
+
+        $seen = [];
+        $sid = $kv->watch(
+            static function (KeyValueEntry $entry) use (&$seen): void {
+                $seen[] = [$entry->value, $entry->revision];
+            },
+            '>',
+            new KeyWatchOptions(updatesOnly: true, idleHeartbeat: 150_000_000),
+        )->await();
+        $readUntil = static function (int $count) use ($client, &$seen): void {
+            $cancellation = new TimeoutCancellation(15.0);
+            try {
+                while (count($seen) < $count) {
+                    $client->processIncoming($cancellation)->await();
+                }
+            } catch (CancelledException) {
+            }
+        };
+        $kv->put('key', 'watched')->await();
+        $readUntil(1);
+
+        $js->deleteStream($kv->streamName())->await();
+        $kv->create()->await();
+        $expected = [['watched', $revisionsBefore]];
+        for ($revision = 1; $revision <= $writtenAfter; $revision++) {
+            $kv->put('new' . $revision, 'new' . $revision)->await();
+            $expected[] = ['new' . $revision, $revision];
+        }
+        $readUntil(count($expected));
+
+        self::assertSame($expected, $seen);
+
+        $js->stopOrderedConsumer($sid)->await();
+        $kv->deleteBucket()->await();
+        $client->disconnect()->await();
+    }
+
+    /**
      * Verifies the idle-heartbeat watchdog (#113) surfaces a "not active" error when a KV watch's
      * server-side consumer disappears. The default KV watch previously requested no idle heartbeat, so
      * total silence was indistinguishable from an idle stream and a reaped watch consumer hung forever;

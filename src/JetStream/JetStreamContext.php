@@ -1653,7 +1653,8 @@ final class JetStreamContext
      *        delivered resumes from `by_start_sequence` regardless of the initial policy. A recreate
      *        BEFORE any delivery starts a `new` consumer behind where its first instance began, so
      *        what was published since is not skipped, and re-applies any other initial policy, so a
-     *        `last_per_subject` watch never replays from stream sequence 1.
+     *        `last_per_subject` watch never replays from stream sequence 1. A recreate that would start by
+     *        sequence reads STREAM.INFO first: on a stream that was deleted and made again it starts by time.
      * @param (callable(ConsumerInfo):void)|null $onConsumerCreated Invoked once with the INITIAL
      *        instance's create response (not on recreates) - e.g. a watch's caught-up probe.
      * @return Future<int> The deliver sid of the initial instance. Recreates rotate to fresh sids
@@ -1685,6 +1686,10 @@ final class JetStreamContext
             /** @var int $lastStreamSeq Mutated by reference across fibers; widened so the recreate's
              *       pre-first-delivery guard is not narrowed to the literal initial 0. */
             $lastStreamSeq = 0;
+            /** @var int $lastMessageNanos When the stream stored the message at $lastStreamSeq (#464). */
+            $lastMessageNanos = 0;
+            // Set once STREAM.INFO was refused for lack of permission: every further request would be reported again.
+            $lookupRefused = false;
             // Latch for the unparseable-$JS.ACK protocol error: emitted once per consumer instance
             // (re-armed on recreate), not once per message, so a stream of unparseable deliveries
             // cannot become an error storm (#155).
@@ -1718,10 +1723,16 @@ final class JetStreamContext
             // behind which stream sequence it began, so a recreate before the first delivery starts there (#462).
             $delivered = $consumer->raw['delivered'] ?? null;
             $beganBehind = is_array($delivered) ? ($delivered['stream_seq'] ?? null) : null;
+            // The sequence the stream is known to have had before anything is handed over. A start sequence the
+            // caller chose is none, since it may lie beyond the end.
+            $newBeganBehind = 0;
             if (($initialConsumerOptions['deliver_policy'] ?? null) === 'new' && is_int($beganBehind)) {
                 $initialConsumerOptions['deliver_policy'] = 'by_start_sequence';
                 $initialConsumerOptions['opt_start_seq'] = $beganBehind + 1;
+                $newBeganBehind = $beganBehind;
             }
+            // Of the consumer made last: a stream created after it is not the one it reads (#464).
+            $consumerCreated = self::createdOf($consumer->raw);
 
             if ($onConsumerCreated !== null) {
                 try {
@@ -1750,7 +1761,7 @@ final class JetStreamContext
             // the handler). The no-op placeholder is never invoked; it only fixes the callable type.
             $deliverHandler = static function (NatsMessage $message): void {};
 
-            $recreate = function () use (&$expectedConsumerSeq, &$lastStreamSeq, &$consumerName, &$consumerOptions, &$ackParseErrorEmitted, &$deliver, &$deliverHandler, &$initialSid, $initialConsumerOptions, $stream, $filterSubject, $idleHeartbeatNs, $state): void {
+            $recreate = function () use (&$expectedConsumerSeq, &$lastStreamSeq, &$lastMessageNanos, &$consumerName, &$consumerOptions, &$ackParseErrorEmitted, &$deliver, &$deliverHandler, &$initialSid, &$initialConsumerOptions, &$consumerCreated, &$lookupRefused, $newBeganBehind, $stream, $filterSubject, $idleHeartbeatNs, $state): void {
                 if ($state->stopped) {
                     // stopOrderedConsumer() already ran (or is running): a recreate after the stop
                     // would resurrect a consumer whose stop handle is gone - permanently unstoppable.
@@ -1761,6 +1772,12 @@ final class JetStreamContext
                     // A recreate is already running (on the dispatch fiber or the watchdog fiber); it
                     // resumes from the current lastStreamSeq+1, covering this trigger too. A second
                     // concurrent CONSUMER.CREATE would orphan an ephemeral consumer, so no-op (#113).
+                    return;
+                }
+
+                if ($state->handlerRunning) {
+                    // Read inside that very call, by a request of the handler's: waiting for it below would never
+                    // end. The next heartbeat or the watchdog asks again once the call has returned.
                     return;
                 }
                 $state->recreateInFlight = true;
@@ -1825,6 +1842,48 @@ final class JetStreamContext
                     // ever deliver a message or heartbeat on the inbox again, so a transient failure
                     // (timeout, leadership change) must not end recovery permanently (#114).
                     for ($attempt = 1; ; $attempt++) {
+                        // A stream deleted and made again counts from 1, and nats-server 2.11 and later holds a
+                        // start beyond its end until it gets there, losing all before that; older releases lose what
+                        // was written before the recreate (#464). So ask before a start by sequence.
+                        $madeAgain = false;
+                        if (!$lookupRefused && ($lastStreamSeq > 0 || ($initialConsumerOptions['deliver_policy'] ?? null) === 'by_start_sequence')) {
+                            // Noted before the request: messages handed over while it is under way can be past what
+                            // the reply reports.
+                            $knownLastSeq = $lastStreamSeq > 0 ? $lastStreamSeq : $newBeganBehind;
+
+                            try {
+                                $madeAgain = self::isAnotherStream($this->getStream($stream)->await(), $knownLastSeq, $consumerCreated);
+                            } catch (\Throwable $lookupError) {
+                                // Kept for the deferral below, as for a failed CREATE: the connection can be back by
+                                // then.
+                                if ($this->client->state() !== ConnectionState::Open) {
+                                    $sawNotOpen = true;
+                                }
+
+                                $noStream = $lookupError instanceof JetStreamException && $lookupError->getCode() === 404;
+
+                                if ($lookupError instanceof PermissionViolationException) {
+                                    $lookupRefused = true;
+                                } elseif ($noStream || !$lookupError instanceof JetStreamException) {
+                                    // No stream, or no answer as while a node is away: a CREATE now could start by
+                                    // sequence on a stream made again, also one made right after "stream not found".
+                                    // So the attempt has failed. Any other API error is an answer, and the CREATE goes
+                                    // ahead.
+                                    if ($attempt < self::ORDERED_RECREATE_ATTEMPTS) {
+                                        delay(self::ORDERED_RECREATE_RETRY_DELAY_S * $attempt);
+
+                                        continue;
+                                    }
+
+                                    // At the last attempt, a missing stream ends the consumer, and without an answer it
+                                    // is made all the same.
+                                    if ($noStream) {
+                                        throw $lookupError;
+                                    }
+                                }
+                            }
+                        }
+
                         // Until the new name is taken below, the consumer being replaced (or that of an attempt
                         // whose reply was lost) still hands messages over. So the start point is read at every
                         // attempt, once no call of the handler runs, with no await from here to the name: a message
@@ -1832,6 +1891,19 @@ final class JetStreamContext
                         // where a handler making a request could read the new consumer's first message and then
                         // wait for itself (#462).
                         $state->awaitHandlerReturn();
+
+                        if ($madeAgain) {
+                            // All of the new stream is unseen but what was handed over already, so start by time,
+                            // which is also harmless should the stream be the same after all. The start is kept
+                            // until a message of the new stream is handed over.
+                            $since = $lastStreamSeq > 0 ? self::rfc3339Nanos($lastMessageNanos + 1) : $consumerCreated;
+                            if ($since !== null) {
+                                unset($initialConsumerOptions['opt_start_seq']);
+                                $initialConsumerOptions['deliver_policy'] = 'by_start_time';
+                                $initialConsumerOptions['opt_start_time'] = $since;
+                                $lastStreamSeq = 0;
+                            }
+                        }
 
                         if ($lastStreamSeq > 0) {
                             $consumerOptions['deliver_policy'] = 'by_start_sequence';
@@ -1874,6 +1946,7 @@ final class JetStreamContext
                             // The server echoes config.name, so this equals $candidateName; keep the
                             // authoritative returned value defensively.
                             $consumerName = $consumer->name;
+                            $consumerCreated = self::createdOf($consumer->raw);
 
                             // A stop raced this recreate while it was suspended in the awaits above:
                             // do NOT install the fresh instance (that would resurrect a consumer whose
@@ -2079,7 +2152,7 @@ final class JetStreamContext
             // logic above can never see because it only runs when a frame arrives (#113).
             $state->onMiss = $recreate;
 
-            $deliverHandler = function (NatsMessage $message) use ($handler, &$expectedConsumerSeq, &$lastStreamSeq, &$consumerName, &$ackParseErrorEmitted, $stream, $recreate, $state): void {
+            $deliverHandler = function (NatsMessage $message) use ($handler, &$expectedConsumerSeq, &$lastStreamSeq, &$lastMessageNanos, &$consumerName, &$ackParseErrorEmitted, $stream, $recreate, $state): void {
                 // Every inbound frame - data, status-100 heartbeat, or flow-control - proves the consumer
                 // is alive; rearm the watchdog before any control handling so a heartbeating-but-quiet
                 // consumer is never falsely recreated (#113).
@@ -2170,6 +2243,7 @@ final class JetStreamContext
                     // silently reset the resume cursor, turning a later recreate into an
                     // initial-policy re-application (loss on 'new', full re-replay on 'all').
                     $lastStreamSeq = $metadata->streamSequence;
+                    $lastMessageNanos = $metadata->timestampNanos;
                 }
                 $state->callHandler($handler, $message);
             };
@@ -2260,6 +2334,49 @@ final class JetStreamContext
 
             return $sid;
         });
+    }
+
+    /**
+     * Whether a STREAM.INFO reply describes another stream than the one a consumer has read (#464): it ends before a
+     * sequence that one had, or it was created after that consumer. A mirror keeps the sequences of its origin, so it
+     * is never taken for another.
+     */
+    private static function isAnotherStream(StreamInfo $info, int $knownLastSeq, ?string $consumerCreated): bool
+    {
+        $config = $info->raw['config'] ?? null;
+        if (is_array($config) && isset($config['mirror'])) {
+            return false;
+        }
+
+        $state = $info->raw['state'] ?? null;
+        $lastSeq = is_array($state) ? ($state['last_seq'] ?? null) : null;
+        if (is_int($lastSeq) && $lastSeq < $knownLastSeq) {
+            return true;
+        }
+
+        $created = self::createdOf($info->raw);
+
+        // Parsed, not compared as text: the server leaves trailing zeros of the fraction out.
+        return $created !== null && $consumerCreated !== null
+            && new \DateTimeImmutable($created) > new \DateTimeImmutable($consumerCreated);
+    }
+
+    /**
+     * The `created` time of a stream or consumer info reply, or null when it has none.
+     *
+     * @param array<string,mixed> $info
+     */
+    private static function createdOf(array $info): ?string
+    {
+        $created = $info['created'] ?? null;
+
+        return is_string($created) ? $created : null;
+    }
+
+    /** A time in nanoseconds since the Unix epoch in the RFC 3339 form of `opt_start_time`, with all nine digits. */
+    private static function rfc3339Nanos(int $nanos): string
+    {
+        return gmdate('Y-m-d\TH:i:s', intdiv($nanos, 1_000_000_000)) . sprintf('.%09dZ', $nanos % 1_000_000_000);
     }
 
     /**
