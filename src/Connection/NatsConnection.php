@@ -5483,7 +5483,9 @@ final class NatsConnection
      * reply inbox was replayed with the other subscriptions, so whichever reply comes first ends the request. At most
      * once per request: a second replacement after that write writes nothing more. Only a replacement triggers it,
      * never a slow reply. With {@see NatsOptions::$waitForReconnect} off, a request whose read notices the lost
-     * connection fails at once, as {@see requestWithHeaders()} does, before it gets to write anything again.
+     * connection fails at once, as {@see requestWithHeaders()} does, before it gets to write anything again. A read
+     * that notices it by a PONG the socket would not take counts the same as one that meets the socket's end (#470):
+     * the failure is reported instead of thrown, and the frame goes out once more.
      *
      * @param array<string,string> $headers Must carry the Nats-Msg-Id that makes a second copy of the frame harmless.
      * @param \Closure(NatsMessage):bool $isInterimReply Whether a reply that comes once the frame went out again is only
@@ -6694,6 +6696,21 @@ final class NatsConnection
                     // The deadline fired during the read. Loop once more: the top-of-loop check
                     // returns the reply if it was delivered in the same tick, otherwise the deadline
                     // check there throws the timeout.
+                    continue;
+                } catch (ConnectionException $e) {
+                    // A PONG the socket would not take says the connection is lost, not that the request failed
+                    // (#470): the request looks again when its reply came in the same read, or when its frame can
+                    // still go out once more. Not after a fatal -ERR, which can be the server's answer to that frame.
+                    // And a drain's PONG does not end the connection: no reconnect follows to send the frame on.
+                    $mayGoOutAgain = $resendable && !$resent && $this->options->waitForReconnect
+                        && $this->frameFailureEndsConnection($e) && $this->terminalCloses === $closes;
+                    if (!isset($this->failedPongs[$e]) || !($deferred->isComplete() || $mayGoOutAgain)) {
+                        throw $e;
+                    }
+
+                    // Nothing throws it now: reported, as a connection lost at a read's EOF is.
+                    $this->emitErrorSafely($e);
+
                     continue;
                 }
 

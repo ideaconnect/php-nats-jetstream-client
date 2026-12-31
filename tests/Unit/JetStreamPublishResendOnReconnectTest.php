@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use Amp\ByteStream\StreamException;
 use Amp\DeferredCancellation;
 use Amp\Future;
 use Amp\TimeoutCancellation;
@@ -15,6 +16,7 @@ use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\JetStream\Models\PubAck;
+use IDCT\NATS\Tests\Support\LifecycleRecorder;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
 use IDCT\NATS\Tests\Support\ThrowingLogger;
@@ -53,6 +55,8 @@ final class JetStreamPublishResendOnReconnectTest extends TestCase
     private const MSG_ID = 'order-1';
 
     private const IN_PROCESS = '{"error":{"code":409,"err_code":10158,"description":"duplicate message id is in process"}}';
+
+    private const PONG_FAILED = 'Connection lost: the socket did not take the PONG';
 
     protected function tearDown(): void
     {
@@ -555,23 +559,257 @@ final class JetStreamPublishResendOnReconnectTest extends TestCase
         self::assertSame([], $batchWrites);
     }
 
+    /**
+     * The read of a publish brings the server's PING, and the socket takes no PONG (#470): the connection is lost as
+     * much as at a read's EOF, so the frame goes out again on the new connection and the publish returns its ack. The
+     * failure, which nothing throws then, is reported once. The publish used to fail with Amp's StreamException.
+     */
+    public function testAPublishWhosePongFailsGoesOutAgainOnTheNewConnection(): void
+    {
+        $transport = new ReconnectingTransport();
+        $recorder = new LifecycleRecorder();
+        $client = $this->client($transport, requestTimeoutMs: 5_000, errorListener: $recorder->errorListener());
+        $transport->responder = self::pingingStream($transport, [0 => new StreamException('Broken pipe')]);
+
+        $ack = $client->jetStream()->publish(self::SUBJECT, self::PAYLOAD, msgId: self::MSG_ID)->await();
+
+        self::assertSame(7, $ack->seq);
+        self::assertSame([1, 1], self::publishesPerSession($transport, 2));
+        self::assertSame([self::PONG_FAILED], $recorder->errorsContaining(self::PONG_FAILED), 'reported once');
+    }
+
+    /** @return iterable<string, array{?string, bool, bool, bool}> */
+    public static function publishesThatFailAtOnceAtAFailedPong(): iterable
+    {
+        // msgId, the option, waitForReconnect, reconnect.
+        yield 'the option off (the default)' => [self::MSG_ID, false, true, true];
+        yield 'no msgId' => [null, true, true, true];
+        yield 'waiting for a reconnect disabled' => [self::MSG_ID, true, false, true];
+        yield 'reconnect off' => [self::MSG_ID, true, true, false];
+    }
+
+    /**
+     * A publish that may not go out again, or has no reconnect to go out on, fails at once with the failed PONG's
+     * ConnectionException, its frame written once: waiting for an ack to a frame the lost server took would only use up
+     * the timeout.
+     */
+    #[DataProvider('publishesThatFailAtOnceAtAFailedPong')]
+    public function testAPublishThatCannotGoOutAgainFailsAtOnceAtAFailedPong(?string $msgId, bool $option, bool $waitForReconnect, bool $reconnect): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, resend: $option, waitForReconnect: $waitForReconnect, requestTimeoutMs: 5_000, reconnect: $reconnect);
+        $socketError = new StreamException('Broken pipe');
+        $transport->responder = self::pingingStream($transport, [0 => $socketError]);
+
+        $start = hrtime(true);
+        $error = self::failure($client->jetStream()->publish(self::SUBJECT, self::PAYLOAD, msgId: $msgId));
+        $elapsed = $this->secondsSince($start);
+
+        self::assertPongFailure($socketError, $error);
+        self::assertLessThan(2.0, $elapsed, sprintf('the publish took %.3f s, with a 5 s timeout', $elapsed));
+        if ($reconnect) {
+            $this->waitUntilOpen($client);
+            delay(0.05);
+        }
+        self::assertSame([1, 0], self::publishesPerSession($transport, 2));
+    }
+
+    /**
+     * The second connection's PONG fails too: the frame has gone out twice by then, so the publish fails at once with
+     * that second failure, and the third connection gets no frame.
+     */
+    public function testAPublishWhosePongFailsAgainOnTheNewConnectionFails(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, requestTimeoutMs: 5_000);
+        $second = new StreamException('Broken pipe again');
+        $transport->responder = self::pingingStream($transport, [0 => new StreamException('Broken pipe'), 1 => $second]);
+
+        $start = hrtime(true);
+        $error = self::failure($client->jetStream()->publish(self::SUBJECT, self::PAYLOAD, msgId: self::MSG_ID));
+        $elapsed = $this->secondsSince($start);
+
+        self::assertPongFailure($second, $error);
+        self::assertLessThan(2.0, $elapsed);
+        $this->waitUntilOpen($client);
+        delay(0.05);
+        self::assertSame([1, 1, 0], self::publishesPerSession($transport, 3));
+    }
+
+    /**
+     * A fatal -ERR is not a failed PONG: it can be the server's answer to the frame itself - 'Maximum Payload
+     * Violation', say, after which a second copy would end the new connection too - so the publish fails with the
+     * server's error, its frame written once.
+     */
+    public function testAFatalErrDoesNotSendThePublishAgain(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, requestTimeoutMs: 5_000);
+        $transport->responder = static fn(string $subject, ?string $replyTo): array => $transport->epoch() === 0
+            ? ["-ERR 'Stale Connection'\r\n"]
+            : $transport->replyFrame((string) $replyTo, self::ack(7));
+
+        $error = self::failure($client->jetStream()->publish(self::SUBJECT, self::PAYLOAD, msgId: self::MSG_ID));
+
+        self::assertInstanceOf(ConnectionException::class, $error);
+        self::assertSame("Server sent error frame: 'Stale Connection'", $error->getMessage());
+        $this->waitUntilOpen($client);
+        delay(0.05);
+        self::assertSame([1, 0], self::publishesPerSession($transport, 2));
+    }
+
+    /**
+     * The reconnect the failed PONG starts gives up (two attempts, the dials refused): the publish fails with the
+     * PONG's ConnectionException, not with a bare "Connection is not open" for the close that followed.
+     */
+    public function testAPublishWhoseReconnectGivesUpFailsWithTheFailedPong(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, requestTimeoutMs: 5_000, maxReconnectAttempts: 2);
+        $socketError = new StreamException('Broken pipe');
+        $transport->responder = static function () use ($transport, $socketError): array {
+            $transport->refuseDials();
+            $transport->failNextWriteContaining('PONG', $socketError);
+
+            return ["PING\r\n"];
+        };
+
+        $error = self::failure($client->jetStream()->publish(self::SUBJECT, self::PAYLOAD, msgId: self::MSG_ID));
+
+        self::assertPongFailure($socketError, $error);
+        self::assertSame(ConnectionState::Closed, $client->state());
+        self::assertSame([1], self::publishesPerSession($transport, 1));
+    }
+
+    /**
+     * The reconnect the failed PONG starts outlasts the publish's 500 ms budget: the publish, which would have gone out
+     * again, ends with its TimeoutException, as one whose read met the socket's EOF does.
+     */
+    public function testAPublishWhoseReconnectOutlastsItsTimeoutTimesOut(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, requestTimeoutMs: 500);
+        $transport->responder = static function () use ($transport): array {
+            $transport->holdNextDial();
+            $transport->failNextWriteContaining('PONG', new StreamException('Broken pipe'));
+
+            return ["PING\r\n"];
+        };
+
+        $error = self::failure($client->jetStream()->publish(self::SUBJECT, self::PAYLOAD, msgId: self::MSG_ID));
+
+        self::assertInstanceOf(TimeoutException::class, $error);
+        self::assertSame([1], self::publishesPerSession($transport, 1));
+        $transport->releaseDial();
+        $this->waitUntilOpen($client);
+    }
+
+    /** @return iterable<string, array{bool, bool}> */
+    public static function repliesInTheReadOfThePing(): iterable
+    {
+        yield 'the PING first, reconnect on' => [true, true];
+        yield 'the PING first, reconnect off' => [true, false];
+        yield 'the reply first, reconnect on' => [false, true];
+        yield 'the reply first, reconnect off' => [false, false];
+    }
+
+    /**
+     * The reply comes in the same read as the PING whose PONG fails: any request returns it, and the failure is
+     * reported once. The request used to throw with its reply in hand.
+     */
+    #[DataProvider('repliesInTheReadOfThePing')]
+    public function testARequestReturnsTheReplyThatCameWithThePingWhosePongFailed(bool $pingFirst, bool $reconnect): void
+    {
+        $transport = new ReconnectingTransport();
+        $recorder = new LifecycleRecorder();
+        $client = $this->client($transport, reconnect: $reconnect, errorListener: $recorder->errorListener());
+        $transport->failNextWriteContaining('PONG', new StreamException('Broken pipe'));
+        $transport->responder = static function (string $subject, ?string $replyTo) use ($transport, $pingFirst): array {
+            $reply = implode('', $transport->replyFrame((string) $replyTo, 're: one'));
+
+            return [$pingFirst ? "PING\r\n" . $reply : $reply . "PING\r\n"];
+        };
+
+        $reply = $client->request('svc', 'one')->await();
+
+        self::assertSame('re: one', $reply->payload);
+        self::assertSame([self::PONG_FAILED], $recorder->errorsContaining(self::PONG_FAILED), 'reported once');
+        self::assertSame($reconnect ? ConnectionState::Open : ConnectionState::Closed, $client->state());
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function publishesDuringADrain(): iterable
+    {
+        yield 'no reply' => [false];
+        yield 'the ack in the read of the PING' => [true];
+    }
+
+    /**
+     * A handler publishes while drain() delivers, and the publish's read meets a PING whose PONG fails. No connection
+     * comes behind a drain's, so a publish with no ack fails at once, not at its deadline; one whose ack came in that
+     * read returns it.
+     */
+    #[DataProvider('publishesDuringADrain')]
+    public function testAPublishDuringADrainWhosePongFailsDoesNotWaitForAReconnect(bool $acked): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($transport, requestTimeoutMs: 5_000);
+        $socketError = new StreamException('Broken pipe');
+        $transport->responder = static function (string $subject, ?string $replyTo) use ($transport, $socketError, $acked): array {
+            $transport->failNextWriteContaining('PONG', $socketError);
+            $ack = $acked ? implode('', $transport->replyFrame((string) $replyTo, self::ack(7))) : '';
+
+            return [$ack . "PING\r\n"];
+        };
+        /** @var \ArrayObject<int, int|\Throwable> $outcomes */
+        $outcomes = new \ArrayObject();
+        $sid = $client->subscribe('jobs', static function () use ($client, $outcomes): void {
+            try {
+                $outcomes[] = $client->jetStream()->publish(self::SUBJECT, self::PAYLOAD, msgId: self::MSG_ID)->await()->seq;
+            } catch (\Throwable $error) {
+                $outcomes[] = $error;
+            }
+        })->await();
+        // Read by the drain's flush, whose delivery runs the handler.
+        $transport->pushFrame(ReconnectingTransport::msgFrame('jobs', $sid, 'job-1'));
+
+        $start = hrtime(true);
+        $client->drain()->await();
+        $elapsed = $this->secondsSince($start);
+
+        self::assertCount(1, $outcomes);
+        if ($acked) {
+            self::assertSame(7, $outcomes[0]);
+        } else {
+            $error = $outcomes[0];
+            self::assertInstanceOf(\Throwable::class, $error);
+            self::assertPongFailure($socketError, $error);
+        }
+        self::assertLessThan(2.0, $elapsed, sprintf('the drain took %.3f s, with a 5 s budget', $elapsed));
+        self::assertSame(ConnectionState::Closed, $client->state());
+    }
+
     private function client(
         ReconnectingTransport|WatchedTransport $transport,
         bool $resend = true,
         bool $waitForReconnect = true,
         int $requestTimeoutMs = 3_000,
         ?AbstractLogger $logger = null,
+        bool $reconnect = true,
+        ?\Closure $errorListener = null,
+        int $maxReconnectAttempts = 1_000,
     ): NatsClient {
         $client = new NatsClient(new NatsOptions(
             connectTimeoutMs: 500,
             requestTimeoutMs: $requestTimeoutMs,
-            reconnectEnabled: true,
-            maxReconnectAttempts: 1_000,
+            reconnectEnabled: $reconnect,
+            maxReconnectAttempts: $maxReconnectAttempts,
             reconnectDelayMs: 5,
             reconnectMaxDelayMs: 20,
             reconnectJitterMs: 0,
             pingIntervalSeconds: 0,
             logger: $logger,
+            errorListener: $errorListener,
             waitForReconnect: $waitForReconnect,
             resendJetStreamPublishOnReconnect: $resend,
         ), $transport);
@@ -603,6 +841,34 @@ final class JetStreamPublishResendOnReconnectTest extends TestCase
 
             return $answer === null ? [] : $transport->replyFrame($replyTo, $answer);
         };
+    }
+
+    /**
+     * A server that answers a publish on session N with a PING whose PONG the socket will not take, the write throwing
+     * $socketErrors[N], and on a session not listed with an ack.
+     *
+     * @param array<int, \Throwable> $socketErrors
+     * @return \Closure(string, ?string, string): list<string>
+     */
+    private static function pingingStream(ReconnectingTransport $transport, array $socketErrors): \Closure
+    {
+        return static function (string $subject, ?string $replyTo) use ($transport, $socketErrors): array {
+            $socketError = $socketErrors[$transport->epoch()] ?? null;
+            if ($socketError === null) {
+                return $transport->replyFrame((string) $replyTo, self::ack(7));
+            }
+
+            $transport->failNextWriteContaining('PONG', $socketError);
+
+            return ["PING\r\n"];
+        };
+    }
+
+    private static function assertPongFailure(\Throwable $socketError, ?\Throwable $error): void
+    {
+        self::assertInstanceOf(ConnectionException::class, $error, $error === null ? 'no failure' : $error::class . ': ' . $error->getMessage());
+        self::assertSame(self::PONG_FAILED, $error->getMessage());
+        self::assertSame($socketError, $error->getPrevious());
     }
 
     /** Drops the connection right after the publish's frame was written on session $epoch, before any answer. */
