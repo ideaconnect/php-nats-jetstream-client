@@ -52,6 +52,9 @@ of the next release that names the release and the entry it corrects.
   handed over once and in order, or reported, and the writes behind it arrive. `PeerClosedBeforeWriteTest` has 74 cases
   (71 before), and the ones that pinned the old limit now expect the close to be seen.
   `tests/Support/PeerClosingTransport.php` can leave chunks, or a failing read, in front of its close.
+- `[docs]` `testAPlainAckWhoseWriteMeetsTheDeadSocketReachesTheRestoredServer` could fail on a busy machine (#475). The
+  server can answer a `flush()` before it has recorded the `ack()` sent in front of it, and the test looked at the
+  consumer once. It now asks until the ack is recorded, for 5 s at most. The client is unchanged.
 
 ## [2.52.21] - 2026-12-31
 
