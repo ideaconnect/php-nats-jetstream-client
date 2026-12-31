@@ -363,6 +363,7 @@ drain() and drainSubscription() where they meet reconnects and closes, over the 
 - `testADrainReconnectsForAPullConsumerRun` - A drain participant is registered, as a pull consumer run is: the drain reconnects and asks it to hand over on the new connection.
 - `testARequestBesideADrainWithNothingLeftStartsNoSecondReconnect` - A request() made right before such a drain fails with "Connection is not open", and the listener hears one Disconnected.
 - `testADrainWaitsForTheReadAnotherFiberHasUnderWay` - Another fiber's read waits on the socket when the messages and the close come: the drain, whose write fails, lets that read have them before it closes the socket, and both are handed over.
+- `testAReadThatOutlastsTheDrainIsWaitedForWithinTheBudget` - Another fiber's read waits on a socket that brings nothing, and the drain's UNSUB fails: the drain waits for that read for its 200 ms, then closes the socket, which ends the read.
 - `testAServerThatDoesNotComeBackCostsTheBudgetAndTheRestIsCounted` - Three messages wait and every dial is refused: the drain takes its 200 ms, hands over the first message, whose ack fails, and reports "drain deadline exceeded: 2 buffered message(s)".
 - `testAReconnectThatGivesUpEndsTheDrain` - The one attempt allowed fails: the messages are reported as discarded, and the events end with one Closed.
 - `testAPublishWhoseWriteFailsDuringTheDrainFailsWithAConnectionException` - (Amp's StreamException / a TransportClosedException) The publish fails with a ConnectionException that carries the write's error, and nothing reconnects.

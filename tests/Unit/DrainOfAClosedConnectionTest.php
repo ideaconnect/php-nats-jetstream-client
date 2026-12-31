@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\NATS\Tests\Unit;
 
 use Amp\ByteStream\StreamException;
+use Amp\CancelledException;
 use Amp\DeferredFuture;
 use Amp\Future;
 use Amp\TimeoutCancellation;
@@ -15,6 +16,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Tests\Support\HeldDrainParticipant;
+use IDCT\NATS\Tests\Support\HeldFailingWriteTransport;
 use IDCT\NATS\Tests\Support\LoopbackNatsServer;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\PeerClosingTransport;
@@ -327,6 +329,31 @@ final class DrainOfAClosedConnectionTest extends TestCase
         self::assertSame(['m1', 'm2'], $this->got);
         self::assertSame(ConnectionState::Closed, $client->state());
         $read->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /** Another fiber's read that never ends does not hold the drain past its budget: closing the socket ends the read. */
+    public function testAReadThatOutlastsTheDrainIsWaitedForWithinTheBudget(): void
+    {
+        $transport = new HeldFailingWriteTransport(new ReconnectingTransport());
+        $client = $this->client($this->options(requestTimeoutMs: 200), $transport);
+        $this->subscribe($client, null);
+        $read = async(static fn(): int => $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await());
+        $read->ignore();
+        delay(0.02);
+        $transport->holdNextWriteContaining('UNSUB');
+
+        $start = hrtime(true);
+        $drain = $client->drain();
+        $this->waitUntil(static fn(): bool => $transport->writeHeld());
+        $transport->failHeldWrite(new StreamException('Broken pipe'));
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+        $took = (hrtime(true) - $start) / 1e9;
+
+        self::assertGreaterThan(0.19, $took);
+        self::assertSame(['Broken pipe'], $this->errors);
+        self::assertSame(['Connected', 'Closed'], $this->events);
+        self::assertSame(ConnectionState::Closed, $client->state());
+        self::assertNotInstanceOf(CancelledException::class, self::failureOf($read), 'the read ended with the socket');
     }
 
     /**
