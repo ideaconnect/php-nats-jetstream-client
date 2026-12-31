@@ -77,6 +77,9 @@ final class NatsConnection
      */
     private const RECONNECT_FLUSH_MAX_PASSES = 8;
 
+    /** No connection's {@see $connectionGeneration}: frames dispatched with it are a lost connection's (#472). */
+    private const NO_GENERATION = -1;
+
     /** The scheme at the start of a server URL or a `connect_urls` entry, `://` included (#306). */
     private const URL_SCHEME_PATTERN = '#^[a-z][a-z0-9+.\-]*://#i';
 
@@ -2703,9 +2706,8 @@ final class NatsConnection
      *   - Open: write to the socket. A write that fails hands the frame to the reconnect buffer and starts the
      *     recovery in a fiber of its own ({@see handOverFailedPublish()}, #244). A guarded publish, and one with
      *     reconnect off, recover inline instead and retry once; the retry is sent the way a publish issued after
-     *     the recovery would be, by the state it finds. A socket the server has already closed, with nothing in
-     *     front of the close that a read has to deliver, fails the write before it is made
-     *     ({@see failIfThePeerHasClosed()}).
+     *     the recovery would be, by the state it finds. A socket the server has already closed, whatever stands
+     *     unread in front of the close, fails the write before it is made ({@see failIfThePeerHasClosed()}).
      *   - Draining: write straight to the still-live socket. A draining connection keeps its socket
      *     open until drain() closes it, and a handler's ack/reply (a JetStream ack, respond(), a
      *     request reply) MUST reach the wire - nats.go drains by publishing then closing. Buffering
@@ -3047,11 +3049,11 @@ final class NatsConnection
     }
 
     /**
-     * Fails a write that would go into a socket the server has already closed, with nothing in front of the close that
-     * a read has to deliver ({@see PeerCloseAwareTransportInterface}), so that the caller handles it as the write that
-     * fails there: a publish hands its frame to the reconnect buffer ({@see handOverFailedPublish()}), or, guarded or
-     * with reconnect off, recovers inline first; a request recovers and writes again within its budget
-     * ({@see publishFrameWithin()}).
+     * Fails a write that would go into a socket the server has already closed, whatever stands unread in front of the
+     * close ({@see PeerCloseAwareTransportInterface}), so that the caller handles it as the write that fails there: a
+     * publish hands its frame to the reconnect buffer ({@see handOverFailedPublish()}), or, guarded or with reconnect
+     * off, recovers inline first; a request recovers and writes again within its budget
+     * ({@see publishFrameWithin()}). The recovery then reads what stood there ({@see queueTheServersLastFrames()}).
      *
      * The connection reads the socket only while an operation waits for a reply, so a close the server sends while
      * nothing reads - a restart, a rolling upgrade, `docker stop` - stays unread. A frame that waits for no reply, an
@@ -3060,10 +3062,14 @@ final class NatsConnection
      * three-server cluster, the server stopped while the handler ran). A request's frame was lost the same way, and
      * the request waited for its reply on the recovered connection until its timeout.
      *
-     * What nothing reads also stays in front of the close: the server's PING, from about 2 s after the connect on, a
-     * heartbeat's PONG behind it, over TLS the close_notify of every clean stop. Up to 2.52.20 any such byte hid the
-     * close (#469). A close behind a delivery or an -ERR is still seen only by the next read, and the write is lost
-     * (#472).
+     * What nothing reads also stays in front of the close: the server's PING, from about 2 s after the connect on, over
+     * TLS the close_notify of every clean stop, the messages of a push consumer, the -ERR 'Stale Connection' that a
+     * server sends a client whose handler has blocked PHP for more than about 4 minutes. Up to 2.52.20 any such byte hid
+     * the close (#469), and in 2.52.21 a delivery or an -ERR still did (#472).
+     *
+     * The write is still lost when the check cannot tell: with more than 4 MiB in front of the close, while another
+     * fiber's read waits for the bytes that stand there, and, for a handler that publishes many times without a turn of
+     * the event loop while more keeps coming in, from the eleventh time on that a check finds something new.
      *
      * @throws TransportClosedException When the server has closed the socket.
      */
@@ -5409,11 +5415,13 @@ final class NatsConnection
      * Decides what becomes of a frame read on a connection that is gone by the time the frame is handled
      * ({@see dispatchFrames()}, #182): the old server's, read before the connection was replaced while an earlier
      * frame of its chunk was handled, or ended, by a close a listener of that frame's event made itself (a
-     * disconnect() called from the LameDuck listener, say). Returns whether {@see handleFrame()} is still to handle
-     * the frame.
+     * disconnect() called from the LameDuck listener, say), or read by the recovery that leaves the connection, since
+     * nothing had read it before the server closed ({@see queueTheServersLastFrames()}, #472). Returns whether
+     * {@see handleFrame()} is still to handle the frame.
      *
      * - MSG and HMSG are, and so is +OK, which handleFrame() ignores. The messages are the old server's deliveries,
      *   which the reconnect does not replay, for subscriptions it replays, so they are queued as any message is,
+     *   though past the bound of the queue ({@see enqueueMessage()}),
      *   and handed to handleFrame() as stale: a late reply on the reply inbox still reaches the request waiting for
      *   it, but does not confirm the replayed inbox, since a delivery of the server the connection left says nothing
      *   about whether the new server holds the replayed SUB, no more than that server's PONG does. One for an
@@ -7767,6 +7775,8 @@ final class NatsConnection
         // Reconnect off, or no attempt allowed (maxReconnectAttempts 0, #268): the connection ends here, the same way.
         if (!$this->reconnectsAfterLoss()) {
             $this->markClosedForGood();
+            // Reported below, as a backlog a close discards: a handler could not ack any more (#472).
+            $this->queueTheServersLastFrames();
             // Terminal close: same invariant as the exhaustion/auth paths - release the socket and
             // runtime state so a later manual connect() starts clean (#127/#133, missed here: #146).
             $this->closeTransportBestEffort();
@@ -7810,6 +7820,12 @@ final class NatsConnection
             $opened = $unannounced['event'];
         } elseif (!$firstConnect) {
             $this->emitEvent(ConnectionEvent::Disconnected);
+        }
+
+        // Before the first attempt closes the socket, and once the listener has heard of the loss: an -ERR read here is
+        // reported, and a listener that closes the connection then ends it behind its Disconnected (#472).
+        if (!$firstConnect) {
+            $this->queueTheServersLastFrames();
         }
 
         // At least 1: with 0 the connection ended above, as documented, where it used to make one attempt (#268).
@@ -7966,6 +7982,58 @@ final class NatsConnection
     }
 
     /**
+     * Queues what the server sent before it closed the connection this recovery leaves, and nothing has read yet (#472):
+     * the deliveries that came while a handler blocked PHP, the -ERR of a server that gave up on the client meanwhile.
+     * They used to go with the socket, which the recovery closes. Whichever write or read noticed the loss, they are
+     * read here, not by the check before a write ({@see failIfThePeerHasClosed()}): reading suspends, and of several
+     * publishes made at once one would find the connection still Open and write into the closed socket.
+     *
+     * They are frames of a server the connection leaves, for {@see handleStaleFrame()}: the messages are queued, behind
+     * those queued before them. A delivery under way, such as the one whose handler made the write that noticed the
+     * loss, goes on and hands them over while the reconnect runs. The rest are handed over once it is done, or reported
+     * with the rest of the backlog when the connection ends instead. An -ERR is reported, and PING, PONG and INFO are
+     * dropped. The parser is the old connection's, which can hold the beginning of a message.
+     *
+     * Does nothing when the server has not closed the connection, or the transport cannot tell
+     * ({@see PeerCloseAwareTransportInterface}): a read could then wait. Nor while another fiber's read waits on the
+     * socket: the bytes are that read's. A chunk that cannot be parsed is reported, and the next one is still read. A
+     * disconnect() made meanwhile ends it, since a transport without a socket reads ''.
+     */
+    private function queueTheServersLastFrames(): void
+    {
+        if ($this->readInProgress || !$this->transport instanceof PeerCloseAwareTransportInterface || !$this->transport->peerClosed()) {
+            return;
+        }
+
+        $parser = $this->parser;
+        while (true) {
+            try {
+                $chunk = $this->transport->readLine()->await();
+            } catch (TransportClosedException) {
+                return;
+            } catch (\Throwable $readError) {
+                $this->emitErrorSafely($readError);
+
+                return;
+            }
+
+            if ($chunk === '') {
+                return;
+            }
+
+            try {
+                $frames = $parser->push($chunk);
+            } catch (ProtocolException $parseError) {
+                $this->emitErrorSafely($parseError);
+                $frames = $parser->takeParsedFrames();
+            }
+
+            // Throws nothing: an -ERR of a lost connection is reported, and its messages have no queue bound.
+            $this->dispatchFrames($frames, generation: self::NO_GENERATION);
+        }
+    }
+
+    /**
      * The backoff between two connect attempts - a reconnect's, or retryInitialConnect()'s - cut short by
      * close-intent ({@see setCloseIntent()}).
      */
@@ -8110,9 +8178,11 @@ final class NatsConnection
 
             if ($remaining !== null && $remaining <= 0) {
                 // The auto-unsubscribe max was already reached (all counted at receive, so slow-consumer
-                // drops are included); nothing remains to deliver on this sid, and re-SUBbing would
-                // over-deliver live messages past the intended max. Drop it instead of replaying (#112).
-                $this->dropSubscriptionState($sid);
+                // drops are included): re-SUBbing would over-deliver live messages past the intended max, so
+                // the sid is not replayed (#112). Its last messages may still be queued, behind a handler that
+                // waits for this reconnect or read by it from the lost connection: it stays until they are handed
+                // over, and is dropped now only when there are none (#472).
+                $this->completeAutoUnsubIfSatisfied($sid);
 
                 continue;
             }
@@ -8146,7 +8216,7 @@ final class NatsConnection
             }
         }
 
-        // Nothing to replay (no subscriptions, or all were dropped above): no write, no drain.
+        // Nothing to replay (no subscriptions, or all have reached their max): no write, no drain.
         if ($buffer === '') {
             return [];
         }
@@ -8467,8 +8537,9 @@ final class NatsConnection
      * @param list<array{\Throwable, string}> $reports Collects what the frame reports, with its log level,
      *        for {@see dispatchFrames()} to report once the whole chunk is queued.
      * @param bool $stale Whether the frame was read on a connection that is gone, replaced or ended while an
-     *        earlier frame of its chunk was handled ({@see handleStaleFrame()}, #182). Only a MSG, HMSG or +OK still
-     *        comes here then, and a delivery on the reply inbox is queued without confirming the replayed inbox.
+     *        earlier frame of its chunk was handled, or left by a recovery ({@see handleStaleFrame()}, #182, #472). Only
+     *        a MSG, HMSG or +OK still comes here then, and a delivery on the reply inbox is queued without confirming
+     *        the replayed inbox.
      * @param bool $reportServerErrors Queue nonfatal server -ERR exceptions for reporting, after recording
      *        any inbox rejection. Other frame failures and fatal server errors still throw.
      * @param list<array{write: Future<null>, generation: int, closes: int, position: int, drain: bool}> $pongWrites
@@ -8704,7 +8775,7 @@ final class NatsConnection
 
             $this->inMsgs++;
             $this->inBytes += strlen($payload);
-            $this->enqueueMessage($sid, $message, $reports);
+            $this->enqueueMessage($sid, $message, $reports, $stale);
         }
     }
 
@@ -8741,9 +8812,10 @@ final class NatsConnection
      * subscription (nats.go's pending limits are both count- and byte-based) (#159).
      *
      * @param list<array{\Throwable, string}> $reports Collects a drop policy's report ({@see handleFrame()}).
+     * @param bool $stale Whether the server the connection left sent it ({@see handleStaleFrame()}).
      * @param-out list<array{\Throwable, string}> $reports
      */
-    private function enqueueMessage(int $sid, NatsMessage $message, array &$reports): void
+    private function enqueueMessage(int $sid, NatsMessage $message, array &$reports, bool $stale = false): void
     {
         // Count the message toward auto-unsubscribe accounting at intake - before any slow-consumer
         // drop below - so a dropped message still advances toward the max exactly as it does on the
@@ -8762,7 +8834,11 @@ final class NatsConnection
 
         $queue = $this->pendingMessages[$sid];
 
-        if (isset($this->unboundedSids[$sid])) {
+        if ($stale || isset($this->unboundedSids[$sid])) {
+            // What a lost connection left unread (#472): the recovery reads it in one go, faster than a delivery under
+            // way takes it, and nothing else is delivered before the reconnect is done, so the count bound would drop
+            // most of a long backlog. It is bounded all the same, by the 4 MiB that the built-in transports read ahead.
+            //
             // Mux request inbox (#118): every in-flight reply shares this single sid's queue, so the
             // per-subscription count bound must NOT apply - dropping here would silently break whichever
             // request owns the dropped reply, and there is no backpressure path (the server already sent

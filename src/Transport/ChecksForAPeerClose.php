@@ -14,14 +14,19 @@ use Revolt\EventLoop;
  * read that returns what the check took.
  *
  * What nothing reads stays in the socket in front of the server's close: the PING nats-server sends about 2 s after
- * the connect, the PONG behind it, over TLS a close_notify, over WebSocket a Close frame. A check that finds bytes
- * therefore takes them and looks at what they are (#469). It takes them through the stream, as Amp reads, because
- * over TLS the socket itself shows only ciphertext. The next read returns them first.
+ * the connect, deliveries, the -ERR 'Stale Connection' of a server that has given up on a blocked client, over TLS a
+ * close_notify, over WebSocket a Close frame. A check that finds bytes therefore takes them, to see whether the stream
+ * ends behind them (#469, #472). What they are does not matter: the next reads return them first, whatever the answer.
+ * It takes them through the stream, as Amp reads, because over TLS the socket itself shows only ciphertext.
  */
 trait ChecksForAPeerClose
 {
-    /** The most bytes checks hold for the next read. */
-    private const READ_AHEAD_LIMIT = 65_536;
+    /**
+     * The most bytes checks hold for the next reads. A close behind that much is not seen. A worker's prefetched
+     * messages have to fit: nats-server sends a push consumer up to 1,000 of them ahead of their acks
+     * (`max_ack_pending`), which at 1 KB each is more than 1 MiB.
+     */
+    private const READ_AHEAD_LIMIT = 4_194_304;
 
     /**
      * How often checks take bytes before the event loop has had a turn. Amp's read gives it one after eleven reads
@@ -30,30 +35,27 @@ trait ChecksForAPeerClose
      */
     private const TAKES_PER_TURN = 10;
 
-    /** What checks took from the socket and no read has returned yet. */
+    /** What checks took from the socket, and reads have not returned beyond {@see $readAheadOffset}. */
     private string $readAhead = '';
 
-    /** Whether $readAhead holds more than {@see onlyProtocolReadAhead()} allows. No check takes more until it is read. */
-    private bool $deliveryReadAhead = false;
+    /** How much of $readAhead reads have returned. Cutting that off at every read would copy the rest every time. */
+    private int $readAheadOffset = 0;
 
     /** Reads waiting on the socket. A count, because Amp refuses a second read while the first one goes on waiting. */
     private int $readsWaiting = 0;
 
     private int $takesThisTurn = 0;
 
-    /** Whether a close may follow what was read ahead without anything being lost ({@see isOnlyProtocol()}). */
-    abstract private function onlyProtocolReadAhead(): bool;
-
     /**
-     * Whether the peer of $socket has closed it with nothing in front of the close that a read has to deliver. Does
-     * not wait: the socket is non-blocking.
+     * Whether the peer of $socket has closed it, whatever stands unread in front of the close. Does not wait: the
+     * socket is non-blocking.
      *
      * With nothing unread this is one peek at the socket (MSG_PEEK), about half a microsecond.
      */
     private function peerHasClosed(?Socket $socket): bool
     {
         $resource = $socket instanceof ResourceSocket ? $socket->getResource() : null;
-        if (!\is_resource($resource) || $this->deliveryReadAhead) {
+        if (!\is_resource($resource)) {
             return false;
         }
 
@@ -79,40 +81,38 @@ trait ChecksForAPeerClose
             }
         }
 
+        $this->readAhead = \substr($this->readAhead, $this->readAheadOffset);
+        $this->readAheadOffset = 0;
+
         // Also at the end of the socket: OpenSSL can still hold bytes it has decrypted.
-        while (\strlen($this->readAhead) < self::READ_AHEAD_LIMIT) {
-            $bytes = (string) @\stream_get_contents($resource, self::READ_AHEAD_LIMIT - \strlen($this->readAhead));
+        while (($room = self::READ_AHEAD_LIMIT - \strlen($this->readAhead)) > 0) {
+            $bytes = (string) @\stream_get_contents($resource, $room);
             if ($bytes === '') {
                 return \feof($resource);
             }
 
             $this->readAhead .= $bytes;
-            if (!$this->onlyProtocolReadAhead()) {
-                $this->deliveryReadAhead = true;
-
-                return false;
-            }
         }
 
         return false;
     }
 
     /**
-     * Whether $bytes, the last ones a server sent, are of no use once it is gone: whole PING, PONG and INFO lines, and
-     * at the end one of them that is not complete yet. Everything else has to reach a read: a delivery, an -ERR. So
-     * does +OK, which comes once per publish with `verbose` on: a publisher that never reads would pile them up here.
+     * Reads $socket for the transport's readLine(): what checks took comes first. Null at the end of the stream.
+     *
+     * What they took is handed out joined, in pieces no larger than a read of the socket. In one piece of any size it
+     * would bring more messages at once than a subscription's queue holds. In the pieces the checks took, one per
+     * message when a check runs behind each of them, a connection that publishes a lot would read them one at a time,
+     * and reach the server's PONG too late for the heartbeat.
      */
-    private static function isOnlyProtocol(string $bytes): bool
-    {
-        return \preg_match('/\A(?:(?:PING|PONG|INFO [^\r\n]*)\r\n)*+(?:[PI][^\r\n]*\r?)?\z/', $bytes) === 1;
-    }
-
-    /** Reads $socket for the transport's readLine(): what a check took comes first. Null at the end of the stream. */
     private function readSocket(Socket $socket, ?Cancellation $cancellation): ?string
     {
         if ($this->readAhead !== '') {
-            $bytes = $this->readAhead;
-            $this->forgetReadAhead();
+            $bytes = \substr($this->readAhead, $this->readAheadOffset, $this->options->readChunkSizeBytes);
+            $this->readAheadOffset += \strlen($bytes);
+            if ($this->readAheadOffset === \strlen($this->readAhead)) {
+                $this->forgetReadAhead();
+            }
 
             return $bytes;
         }
@@ -125,10 +125,10 @@ trait ChecksForAPeerClose
         }
     }
 
-    /** What was read ahead belongs to one socket: a new one starts without it. */
+    /** What was read ahead belongs to one socket: it goes when that one is closed, and a new one starts without it. */
     private function forgetReadAhead(): void
     {
         $this->readAhead = '';
-        $this->deliveryReadAhead = false;
+        $this->readAheadOffset = 0;
     }
 }
