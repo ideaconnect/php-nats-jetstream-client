@@ -37,6 +37,9 @@ of the next release that names the release and the entry it corrects.
   out when its message had come from the previous connection (#477): the handler ran inside the reconnect that its
   request waited for, and the reconnect took that much longer. Such messages are now handed over once the reconnect is
   over.
+- `[bugfix]` A `publish()` or an `ack()` made after a read had met the server's close, while the `errorListener` that hears
+  of it still ran, resolved with its message lost (#477): the connection counted as open, and the socket still took the
+  write. It now goes out on the new connection, or fails when the client does not reconnect.
 - `[bugfix]` A loop of `processIncoming()` beside a `drain()` whose connection was gone kept the event loop from running
   any timer, so a handler that waited never went on and the drain never ended (#477).
 
@@ -44,11 +47,14 @@ of the next release that names the release and the entry it corrects.
 
 - With messages waiting and a server that does not come back, `drain()` now takes up to `requestTimeoutMs`. It used to
   return at once, with the messages lost. It hands over the first one and reports the others: `drain deadline exceeded:
-  N buffered message(s) were not delivered before close`.
+  N buffered message(s) were not delivered before close`. A `Disconnected` listener that takes longer than
+  `requestTimeoutMs` has the same effect.
 - The `connectionListener` can hear `Disconnected` and `Reconnected` before the `Closed` of a `drain()`.
 - Code that catches `Amp\ByteStream\StreamException` or `TransportClosedException` around a publish in a handler that
   runs during a `drain()` no longer catches this failure: catch `ConnectionException` or `NatsThrowable`. The old error
   is `getPrevious()`.
+- A transport of your own that implements `Transport\PeerCloseAwareTransportInterface`: let `peerClosed()` go on answering
+  true once a read has met the close, until `close()`. Without that, a publish made in between is lost, as before.
 
 ### Testing & CI
 
