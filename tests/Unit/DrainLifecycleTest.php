@@ -870,7 +870,8 @@ final class DrainLifecycleTest extends TestCase
 
     /**
      * An UNSUB that fails because the connection just dropped still ends the drain: the messages already
-     * received are delivered, the subscription is removed, and the reconnect does not bring it back.
+     * received are delivered, the subscription is removed, and the reconnect does not bring it back. The failed
+     * UNSUB starts that reconnect, which used to wait for the next read or write (#477).
      */
     public function testDrainSubscriptionWhoseUnsubscribeFailsStillDeliversAndIsNotReplayed(): void
     {
@@ -899,11 +900,8 @@ final class DrainLifecycleTest extends TestCase
         self::assertSame(['q1'], $handled->payloads);
         self::assertFalse($connection->isSubscriptionActive($drained));
 
-        // A read notices the dropped connection and reconnects.
-        $reader = async(static fn(): int => $connection->processIncoming()->await());
         $this->waitUntil(static fn(): bool => $transport->epoch() === 1 && $connection->state() === ConnectionState::Open);
         self::assertSame(['SUB updates ' . $kept], $transport->controlLinesStartingWith('SUB', 1));
-        $reader->await();
     }
 
     /**
