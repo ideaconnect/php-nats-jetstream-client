@@ -232,10 +232,16 @@ final class DrainOfAClosedConnectionTest extends TestCase
      */
     public function testARequestBesideADrainWithNothingLeftStartsNoSecondReconnect(): void
     {
-        [$transport, $client] = $this->connectedToScriptedServer();
-        $transport->inner->responder = static fn(string $subject, ?string $replyTo): array => $replyTo === null ? [] : $transport->inner->replyFrame($replyTo, 'ok');
-        self::assertSame('ok', $client->request('svc', 'x')->await(new TimeoutCancellation(self::WATCHDOG))->payload);
-        $transport->closeUnread();
+        [$server, $client] = $this->connected();
+        // A first request, answered, so that the second one finds the reply inbox set up.
+        $first = $client->request('svc', 'x');
+        $this->waitUntil(static fn(): bool => $server->published() !== []);
+        $replyTo = explode(' ', $server->published()[0][1])[2];
+        $sid = $server->sidFor(substr($replyTo, 0, (int) strrpos($replyTo, '.')) . '.*');
+        self::assertNotNull($sid);
+        $server->send(ReconnectingTransport::msgFrame($replyTo, $sid, 'ok'));
+        self::assertSame('ok', $first->await(new TimeoutCancellation(self::WATCHDOG))->payload);
+        $this->closeBehind($server, '');
 
         $request = $client->request('svc', 'x');
         $request->ignore();
@@ -249,7 +255,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
         }
 
         self::assertSame(['Connected', 'Disconnected', 'Closed'], $this->events);
-        self::assertCount(1, $transport->inner->connectCalls);
+        self::assertSame(1, $server->connections());
     }
 
     /**
