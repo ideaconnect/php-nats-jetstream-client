@@ -92,6 +92,7 @@ final class FailedSecondWriteTest extends TestCase
         self::assertNotNull($failure, 'the call must fail');
         self::assertSame(ConnectionException::class, $failure::class, $failure->getMessage());
         self::assertSame(self::MESSAGE, $failure->getMessage());
+        self::assertSame(0, $failure->getCode());
         self::assertSame($second, $failure->getPrevious());
         self::assertNotSame(ConnectionState::Open, $client->state(), 'the connection is not left Open on the dead socket');
 
