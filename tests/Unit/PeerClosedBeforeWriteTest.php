@@ -48,7 +48,8 @@ use function Amp\Socket\listen;
  * lost the same way, and the request waited for its reply on the recovered connection until its timeout. The
  * connection now asks the transport before such a write ({@see \IDCT\NATS\Transport\PeerCloseAwareTransportInterface})
  * and handles a closed socket as a write that failed there: the frame goes out on the recovered connection. What the
- * server left unread in front of its close, its first PING say, does not hide the close (#469).
+ * server left unread in front of its close, its first PING, a delivery or an -ERR, does not hide the close (#469, #472).
+ * What becomes of it is in {@see LostConnectionLastFramesTest}.
  *
  * The scripted tests use `tests/Support/PeerClosingTransport.php`, whose server closes a session without the client
  * reading it; the others use real loopback sockets. A timeout given to an await only ends a broken test
@@ -367,24 +368,25 @@ final class PeerClosedBeforeWriteTest extends TestCase
     }
 
     /**
-     * Anything else in front of the close has to reach a read, so the check answers false, and the reads that follow
-     * return every byte and then the close. The write that asked is lost, as before (#472).
+     * Whatever stands in front of the close, the check sees it, and leaves every byte to the reads that follow, and then
+     * the close. Up to 2.52.21 it answered false behind anything but a PING, PONG or INFO, and the write that asked was
+     * lost (#472).
      */
-    #[DataProvider('whatAReadHasToDeliver')]
-    public function testACloseBehindAnythingElseIsLeftForTheNextRead(string $front, bool $tls): void
+    #[DataProvider('whatAServerLeavesUnread')]
+    public function testTheCheckSeesACloseBehindAnything(string $front, bool $tls): void
     {
         [$transport, $peer] = $this->connectedSocketTransport($tls);
         $peer->write($front);
         self::stop($peer);
         delay(0.05);
 
-        self::assertFalse($transport->peerClosed());
-        self::assertFalse($transport->peerClosed(), 'asking again changes nothing');
+        self::assertTrue($transport->peerClosed());
+        self::assertTrue($transport->peerClosed(), 'asking again changes nothing');
         self::assertSame($front, self::readToTheEnd($transport));
     }
 
     /** @return iterable<string, array{string, bool}> */
-    public static function whatAReadHasToDeliver(): iterable
+    public static function whatAServerLeavesUnread(): iterable
     {
         $fronts = [
             'MSG' => "MSG a 1 2\r\nhi\r\n",
@@ -393,7 +395,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
             '-ERR' => "-ERR 'Stale Connection'\r\n",
             '+OK' => "+OK\r\n",
             'the end of a message, and PING' => "hi\r\nPING\r\n",
-            'an INFO as long as what the check holds' => self::infoLine(65_536),
+            'a hundred messages of 1 KB' => str_repeat("MSG a 1 1000\r\n" . str_repeat('x', 1_000) . "\r\n", 100),
         ];
         foreach ($fronts as $name => $front) {
             yield $name => [$front, false];
@@ -401,16 +403,38 @@ final class PeerClosedBeforeWriteTest extends TestCase
         }
     }
 
-    /** The longest INFO the check holds: one byte less than the case above. */
-    public function testTheCheckSeesACloseBehindTheLongestInfoItHolds(): void
+    /**
+     * Checks hold less than 4 MiB in front of a close: one byte more, and they cannot tell, until a read has made room.
+     * The reads give every byte either way, then the close.
+     */
+    #[DataProvider('backlogsAtTheBound')]
+    public function testTheCheckSeesACloseBehindLessThan4MiB(int $length, bool $seen): void
     {
         [$transport, $peer] = $this->connectedSocketTransport();
-        $peer->write(self::infoLine(65_535));
-        $peer->close();
+        $backlog = substr(str_repeat('0123456789abcde', 280_000), 0, $length);
+        $sent = async(static function () use ($peer, $backlog): void {
+            $peer->write($backlog);
+            $peer->close();
+        });
+        $sent->ignore(); // A test that fails before the end must not fail the next one as well.
+        $this->waitUntil(static function () use ($transport, $sent): bool {
+            $transport->peerClosed();
+
+            return $sent->isComplete();
+        });
         delay(0.05);
 
-        self::assertTrue($transport->peerClosed());
-        self::assertSame(self::infoLine(65_535), self::readToTheEnd($transport));
+        self::assertSame($seen, $transport->peerClosed());
+        $read = $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
+        self::assertTrue($transport->peerClosed(), 'the read has made room');
+        self::assertTrue($backlog === $read . self::readToTheEnd($transport), 'the reads give every byte, in order');
+    }
+
+    /** @return iterable<string, array{int, bool}> */
+    public static function backlogsAtTheBound(): iterable
+    {
+        yield 'one byte less' => [4_194_303, true];
+        yield 'as much' => [4_194_304, false];
     }
 
     /** A line that comes in two parts, with a check in between, is one line for the check and for the reads. */
@@ -502,28 +526,90 @@ final class PeerClosedBeforeWriteTest extends TestCase
         yield 'WebSocketTransport' => [true];
     }
 
-    /** A flood nobody reads stays in the socket, however often the check is asked. What the check holds already counts. */
+    /**
+     * A flood nobody reads stays in the socket beyond 4 MiB, however often the check is asked. What the check holds
+     * already counts.
+     */
     public function testChecksHoldABoundedPartOfAFlood(): void
     {
         [$transport, $peer] = $this->connectedSocketTransport();
         $peer->write("PING\r\n");
         self::assertFalse($transport->peerClosed());
-        $flood = async(static function () use ($peer): void {
-            try {
-                $peer->write(str_repeat("MSG a 1 1000\r\n" . str_repeat('x', 1_000) . "\r\n", 4_000));
-            } catch (\Throwable) {
-                // The test ends before the flood does.
-            }
+        $message = "MSG a 1 1000\r\n" . str_repeat('x', 1_000) . "\r\n";
+        $flood = async(static function () use ($peer, $message): void {
+            $peer->write(str_repeat($message, 6_000));
+            $peer->close();
         });
-        delay(0.05);
-        for ($check = 0; $check < 200; $check++) {
+        $flood->ignore(); // A test that fails before the end must not fail the next one as well.
+        $held = static fn(): int => strlen((string) (new \ReflectionProperty(AmpSocketTransport::class, 'readAhead'))->getValue($transport));
+        $this->waitUntil(static function () use ($transport, $held): bool {
+            self::assertFalse($transport->peerClosed());
+
+            return $held() >= 4_194_304;
+        });
+        for ($check = 0; $check < 50; $check++) {
             self::assertFalse($transport->peerClosed());
             delay(0.0001);
         }
 
-        self::assertLessThanOrEqual(65_536, strlen($transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await()));
-        $peer->close();
+        self::assertSame(4_194_304, $held());
+        self::assertTrue("PING\r\n" . str_repeat($message, 6_000) === self::readToTheEnd($transport), 'the reads give every byte, in order');
         $flood->await();
+    }
+
+    /**
+     * Two hundred messages, a check behind each: one read returns them all, as it would have without the checks. Handed
+     * out one by one, as the checks took them, they kept a connection that publishes a lot so far behind that it read the
+     * heartbeat's PONG too late, and gave the connection up.
+     */
+    public function testAReadReturnsWhatManyChecksTook(): void
+    {
+        [$transport, $peer] = $this->connectedSocketTransport();
+        $sent = '';
+        for ($number = 1; $number <= 200; $number++) {
+            $message = "MSG a 1 3\r\n" . sprintf('%03d', $number) . "\r\n";
+            $peer->write($message);
+            $sent .= $message;
+            self::assertFalse($transport->peerClosed());
+            delay(0);
+        }
+
+        self::assertFalse($transport->peerClosed());
+        self::assertSame($sent, $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await());
+    }
+
+    /** A read returns no more of what checks took than a read of the socket would: readChunkSizeBytes. */
+    public function testAReadReturnsNoMoreThanItsChunkOfWhatChecksTook(): void
+    {
+        [$transport, $peer] = $this->connectedSocketTransport(options: new NatsOptions(readChunkSizeBytes: 10));
+        $peer->write('0123456789abcdefghijKLMNO');
+        delay(0.02);
+        self::assertFalse($transport->peerClosed());
+
+        $reads = [];
+        for ($read = 0; $read < 3; $read++) {
+            $reads[] = $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
+        }
+
+        self::assertSame(['0123456789', 'abcdefghij', 'KLMNO'], $reads);
+        $peer->write('next');
+        self::assertSame('next', $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await());
+    }
+
+    /** What checks took, up to 4 MiB, goes with the socket, rather than stay with a client that is kept for later. */
+    #[DataProvider('transports')]
+    public function testACloseLetsGoOfWhatChecksTook(bool $webSocket): void
+    {
+        $transport = $webSocket ? new WebSocketTransport(new NatsOptions()) : new AmpSocketTransport(new NatsOptions());
+        $peer = $this->dial($transport, $webSocket);
+        $peer->write(str_repeat('x', 100_000));
+        delay(0.02);
+        self::assertFalse($transport->peerClosed());
+        $readAhead = new \ReflectionProperty($transport, 'readAhead');
+        self::assertNotSame('', $readAhead->getValue($transport));
+
+        $transport->close()->await();
+        self::assertSame('', $readAhead->getValue($transport));
     }
 
     /**
@@ -582,8 +668,8 @@ final class PeerClosedBeforeWriteTest extends TestCase
     }
 
     /**
-     * Over TLS a read can leave the rest of a record with OpenSSL, where a peek at the socket sees nothing. A server
-     * that goes without a close_notify then looks gone with nothing left to read, and is not.
+     * Over TLS a read can leave the rest of a record with OpenSSL, where a peek at the socket sees nothing. The check
+     * takes it as well before it says that a server that went without a close_notify is gone, and the reads return it.
      */
     public function testTheRestOfAMessageInTheTlsLayerIsLeftForTheNextRead(): void
     {
@@ -598,16 +684,16 @@ final class PeerClosedBeforeWriteTest extends TestCase
 
         $read = $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
         self::assertSame(1_024, strlen($read));
-        self::assertFalse($transport->peerClosed());
+        self::assertTrue($transport->peerClosed());
         self::assertSame($message, $read . self::readToTheEnd($transport));
     }
 
     /**
-     * The WebSocket transport judges the frames in front of the close: control frames, a Close frame among them, and
-     * data frames whose text means nothing once the server is gone. Before the close it answers false whatever waits.
+     * The WebSocket transport sees the close behind frames of any kind: control frames, a Close frame among them, and
+     * data frames, whose text the reads then give. Before the close it answers false whatever waits.
      */
     #[DataProvider('webSocketFronts')]
-    public function testTheWebSocketTransportLooksIntoTheFramesInFrontOfTheClose(string $front, bool $seen, string $text): void
+    public function testTheWebSocketTransportSeesACloseBehindAnyFrames(string $front, string $text): void
     {
         [$transport, $peer] = $this->connectedWebSocketTransport(compression: true);
         if ($front !== '') {
@@ -618,45 +704,38 @@ final class PeerClosedBeforeWriteTest extends TestCase
         $peer->close();
         delay(0.05);
 
-        self::assertSame($seen, $transport->peerClosed());
+        self::assertTrue($transport->peerClosed());
         self::assertSame($text, self::readToTheEnd($transport));
     }
 
-    /** @return iterable<string, array{string, bool, string}> */
+    /** @return iterable<string, array{string, string}> */
     public static function webSocketFronts(): iterable
     {
         $close = self::frame("\x03\xe9Server Shutdown", WebSocketFrameCodec::OP_CLOSE);
         $message = "MSG a 1 2\r\nhi\r\n";
-        yield 'nothing' => ['', true, ''];
-        yield 'a Close frame' => [$close, true, ''];
-        yield 'PING' => [self::frame("PING\r\n"), true, "PING\r\n"];
-        yield 'PING and a Close frame' => [self::frame("PING\r\n") . $close, true, "PING\r\n"];
+        yield 'nothing' => ['', ''];
+        yield 'a Close frame' => [$close, ''];
+        yield 'PING' => [self::frame("PING\r\n"), "PING\r\n"];
+        yield 'PING and a Close frame' => [self::frame("PING\r\n") . $close, "PING\r\n"];
         yield 'PING over two frames, a ping and a pong frame between them' => [
             self::frame('PI') . self::frame('MSG', WebSocketFrameCodec::OP_PING) . self::frame('MSG', WebSocketFrameCodec::OP_PONG) . self::frame("NG\r\n") . $close,
-            true,
             "PING\r\n",
         ];
-        yield 'a compressed PING and a Close frame' => [self::compressedFrame("PING\r\n") . $close, true, "PING\r\n"];
-        yield 'MSG and a Close frame' => [self::frame($message) . $close, false, $message];
-        yield 'a compressed MSG and a Close frame' => [self::compressedFrame($message) . $close, false, $message];
-        yield 'MSG in two fragments and a Close frame' => [self::fragmented($message) . $close, false, $message];
-        yield 'a compressed INFO longer than what the check holds' => [
-            self::compressedFrame(self::infoLine(65_537)) . $close,
-            false,
-            self::infoLine(65_537),
-        ];
+        yield 'MSG and a Close frame' => [self::frame($message) . $close, $message];
+        yield 'a compressed MSG and a Close frame' => [self::compressedFrame($message) . $close, $message];
+        yield 'MSG in two fragments and a Close frame' => [self::fragmented($message) . $close, $message];
     }
 
-    /** Frames that break the protocol are reported by the next read, close or no close. */
+    /** The check does not look at the frames: one that breaks the protocol fails the next read. */
     #[DataProvider('brokenFrames')]
-    public function testABrokenFrameInFrontOfTheCloseIsLeftForTheNextRead(string $front, string $message): void
+    public function testABrokenFrameInFrontOfTheCloseFailsTheNextRead(string $front, string $message): void
     {
         [$transport, $peer] = $this->connectedWebSocketTransport(compression: true);
         $peer->write($front);
         $peer->close();
         delay(0.05);
 
-        self::assertFalse($transport->peerClosed());
+        self::assertTrue($transport->peerClosed());
         $this->expectException(ProtocolException::class);
         $this->expectExceptionMessage($message);
         $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
@@ -700,12 +779,11 @@ final class PeerClosedBeforeWriteTest extends TestCase
     }
 
     /**
-     * The rest of a message that earlier reads have begun is left for the next read, close or no close. It says nothing
-     * on its own: the second fragment here looks like a PING, and the large frame looks unfinished without the part that
-     * the second read has queued.
+     * The check sees the close behind the rest of a message that earlier reads have begun, and the reads put the message
+     * together: the second fragment here looks like a PING, and the second read has queued a part of the large frame.
      */
     #[DataProvider('messagesReadInPart')]
-    public function testTheRestOfAMessageAReadHasBegunIsLeftForTheNextRead(string $wire, int $begun, string $text): void
+    public function testTheCheckSeesACloseBehindTheRestOfAMessageAReadHasBegun(string $wire, int $begun, string $text): void
     {
         [$transport, $peer] = $this->connectedWebSocketTransport();
         $peer->write(self::frame("PING\r\n") . substr($wire, 0, $begun));
@@ -727,7 +805,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
         $peer->write(substr($wire, $begun));
         $peer->close();
         delay(0.05);
-        self::assertFalse($transport->peerClosed());
+        self::assertTrue($transport->peerClosed());
         self::assertSame($text, self::readToTheEnd($transport));
     }
 
