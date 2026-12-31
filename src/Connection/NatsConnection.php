@@ -2997,8 +2997,8 @@ final class NatsConnection
     /**
      * Fails a write that would go into a socket the server has already closed, with nothing in front of the close that
      * a read has to deliver ({@see PeerCloseAwareTransportInterface}), so that the caller handles it as the write that
-     * fails there: a publish hands its frame to the reconnect buffer ({@see handOverFailedPublish()}), or, guarded or with
-     * reconnect off, recovers inline first; a request recovers and writes again within its budget
+     * fails there: a publish hands its frame to the reconnect buffer ({@see handOverFailedPublish()}), or, guarded or
+     * with reconnect off, recovers inline first; a request recovers and writes again within its budget
      * ({@see publishFrameWithin()}).
      *
      * The connection reads the socket only while an operation waits for a reply, so a close the server sends while
