@@ -20,11 +20,15 @@ namespace IDCT\NATS\Transport;
 interface PeerCloseAwareTransportInterface extends TransportInterface
 {
     /**
-     * Whether the peer has closed the current connection with nothing it sent before the close left unread, so
-     * that a write now would reach no one.
+     * Whether the peer has closed the current connection with nothing in front of the close that a read has to
+     * deliver, so that a write now would reach no one. A PING, a PONG or an INFO may stand there, since they mean
+     * nothing once the server is gone, and so may what TLS and WebSocket put there themselves (a close_notify, a
+     * Close frame).
      *
-     * Must return at once, read nothing a later read would miss, and answer false when it cannot tell: with no
-     * connection, or with bytes still waiting to be read ahead of the close (over TLS, the server's close_notify).
+     * Must return at once, and answer false when it cannot tell: with no connection, or with anything else in front
+     * of the close, a delivery or an -ERR say. An implementation may take bytes from the socket to find out. The next
+     * {@see readLine()} then returns them first, and a readLine() that already waits must not be left without them.
+     * The connection asks only while it is open, never during a handshake.
      */
     public function peerClosed(): bool;
 }

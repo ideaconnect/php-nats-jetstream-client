@@ -2679,8 +2679,9 @@ final class NatsConnection
      *   - Open: write to the socket. A write that fails hands the frame to the reconnect buffer and starts the
      *     recovery in a fiber of its own ({@see handOverFailedPublish()}, #244). A guarded publish, and one with
      *     reconnect off, recover inline instead and retry once; the retry is sent the way a publish issued after
-     *     the recovery would be, by the state it finds. A socket the server has already closed, with nothing left
-     *     unread, fails the write before it is made ({@see failIfThePeerHasClosed()}).
+     *     the recovery would be, by the state it finds. A socket the server has already closed, with nothing in
+     *     front of the close that a read has to deliver, fails the write before it is made
+     *     ({@see failIfThePeerHasClosed()}).
      *   - Draining: write straight to the still-live socket. A draining connection keeps its socket
      *     open until drain() closes it, and a handler's ack/reply (a JetStream ack, respond(), a
      *     request reply) MUST reach the wire - nats.go drains by publishing then closing. Buffering
@@ -3003,10 +3004,10 @@ final class NatsConnection
     }
 
     /**
-     * Fails a write that would go into a socket the server has already closed, with nothing it sent before the close
-     * left unread ({@see PeerCloseAwareTransportInterface}), so that the caller handles it as the write that fails
-     * there: a publish hands its frame to the reconnect buffer ({@see handOverFailedPublish()}), or, guarded or with
-     * reconnect off, recovers inline first; a request recovers and writes again within its budget
+     * Fails a write that would go into a socket the server has already closed, with nothing in front of the close that
+     * a read has to deliver ({@see PeerCloseAwareTransportInterface}), so that the caller handles it as the write that
+     * fails there: a publish hands its frame to the reconnect buffer ({@see handOverFailedPublish()}), or, guarded or
+     * with reconnect off, recovers inline first; a request recovers and writes again within its budget
      * ({@see publishFrameWithin()}).
      *
      * The connection reads the socket only while an operation waits for a reply, so a close the server sends while
@@ -3014,9 +3015,12 @@ final class NatsConnection
      * ACK or a NAK of a JetStream message say, was still taken by the socket and reached no server: the message came
      * back after its `ack_wait` and was handled again (measured in ideaconnect/symfony-nats-messenger#98 on a
      * three-server cluster, the server stopped while the handler ran). A request's frame was lost the same way, and
-     * the request waited for its reply on the recovered connection until its timeout. Nothing is read here: a close
-     * behind bytes still unread, such as the close_notify a TLS server sends first, is seen by the next read, as
-     * before.
+     * the request waited for its reply on the recovered connection until its timeout.
+     *
+     * What nothing reads also stays in front of the close: the server's PING, from about 2 s after the connect on, a
+     * heartbeat's PONG behind it, over TLS the close_notify of every clean stop. Up to 2.52.20 any such byte hid the
+     * close (#469). A close behind a delivery or an -ERR is still seen only by the next read, and the write is lost
+     * (#472).
      *
      * @throws TransportClosedException When the server has closed the socket.
      */

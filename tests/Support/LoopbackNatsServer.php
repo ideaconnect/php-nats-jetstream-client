@@ -13,9 +13,10 @@ use function Amp\Socket\listen;
 
 /**
  * Just enough of a NATS server on a real loopback TCP socket for a client to connect through the built-in
- * AmpSocketTransport: it greets each client connection with INFO, answers its PINGs, records the sid of each SUB and
- * the control line of each PUB/HPUB, and sends whatever bytes the test gives it, when the test gives them. For a test
- * that has to show what a real socket read or write does, which a scripted transport only models.
+ * AmpSocketTransport: it greets each client connection with INFO, answers its PINGs, records the sid of each SUB, the
+ * control line of each PUB/HPUB and the connection of each PONG, and sends whatever bytes the test gives it, when the
+ * test gives them. For a test that has to show what a real socket read or write does, which a scripted transport only
+ * models.
  *
  * It accepts one connection after another, a reconnect's included; {@see send()} and {@see closeClient()} act on the
  * latest.
@@ -29,6 +30,9 @@ final class LoopbackNatsServer
 
     /** @var list<array{int, string}> The connection (counted from 0) and control line of each PUB/HPUB received. */
     private array $published = [];
+
+    /** @var list<int> The connection (counted from 0) of each PONG received. */
+    private array $pongs = [];
 
     /** Client connections accepted so far. */
     private int $connections = 0;
@@ -79,6 +83,16 @@ final class LoopbackNatsServer
     }
 
     /**
+     * The connection (counted from 0) of each PONG received.
+     *
+     * @return list<int>
+     */
+    public function pongs(): array
+    {
+        return $this->pongs;
+    }
+
+    /**
      * Sends raw bytes to the connected client in one write, which returns at once unless the socket is backed up: a
      * caller can send from inside the client's own code without that code suspending.
      */
@@ -123,7 +137,7 @@ final class LoopbackNatsServer
         }
     }
 
-    /** Answers every complete line the client has sent: a PONG for each PING, and a record of each SUB and PUB. */
+    /** Answers every complete line the client has sent: a PONG for each PING, and a record of each SUB, PUB and PONG. */
     private function answer(Socket $peer, string &$inbound, int $connection): void
     {
         while (($end = strpos($inbound, "\r\n")) !== false) {
@@ -147,6 +161,8 @@ final class LoopbackNatsServer
 
             if ($op === 'PING') {
                 $peer->write("PONG\r\n");
+            } elseif ($op === 'PONG') {
+                $this->pongs[] = $connection;
             } elseif ($op === 'SUB') {
                 $this->sids[$parts[1]] = (int) $parts[count($parts) - 1];
             }
