@@ -197,6 +197,7 @@ final class WebSocketTransport implements TlsAwareTransportInterface, Cancellabl
 
             $socket = $this->openSocket("tcp://{$host}:{$port}", $context, $cancellation);
             $this->socket = $socket;
+            $this->forgetReadAhead();
             $this->applyReadChunkSize();
 
             if ($secure) {
@@ -242,13 +243,44 @@ final class WebSocketTransport implements TlsAwareTransportInterface, Cancellabl
     }
 
     /**
-     * Whether the server has closed the socket with nothing left unread ({@see PeerCloseAwareTransportInterface}): a
-     * peek at the socket, which reads nothing and does not wait. A server that sends a Close frame ahead of its close
-     * leaves that frame unread, which answers false, as bytes waiting do.
+     * Whether the server has closed the socket with nothing in front of the close that a read has to deliver
+     * ({@see PeerCloseAwareTransportInterface}): only control frames, a Close frame among them, and data frames with
+     * whole PING, PONG and INFO lines may stand there. What the check takes from the socket to find out, the next
+     * {@see readLine()} gets first. False with no socket, and while a read waits for the bytes that have come.
      */
     public function peerClosed(): bool
     {
-        return self::peerHasClosed($this->socket);
+        return $this->peerHasClosed($this->socket);
+    }
+
+    private function onlyProtocolReadAhead(): bool
+    {
+        // A read left a message unfinished, or a Close frame it has still to report: the bytes may be the rest of that.
+        if ($this->readFrameRequired !== null || $this->fragmenting || $this->pendingTerminal !== null) {
+            return false;
+        }
+
+        $buffer = $this->readBuffer . $this->readAhead;
+        $lines = '';
+        foreach (WebSocketFrameCodec::decode($buffer, $violation) as $frame) {
+            if ($frame['opcode'] >= WebSocketFrameCodec::OP_CLOSE) {
+                continue;
+            }
+
+            if (!$frame['fin']) {
+                return false;
+            }
+
+            try {
+                $lines .= $frame['rsv1']
+                    ? WebSocketFrameCodec::inflate($frame['payload'], self::READ_AHEAD_LIMIT)
+                    : $frame['payload'];
+            } catch (ProtocolException) {
+                return false;
+            }
+        }
+
+        return $violation === null && self::isOnlyProtocol($lines);
     }
 
     /**
@@ -307,7 +339,7 @@ final class WebSocketTransport implements TlsAwareTransportInterface, Cancellabl
                     return $data;
                 }
 
-                $chunk = $socket->read($cancellation);
+                $chunk = $this->readSocket($socket, $cancellation);
                 if ($chunk === null) {
                     throw new TransportClosedException('WebSocket closed by peer (EOF)');
                 }

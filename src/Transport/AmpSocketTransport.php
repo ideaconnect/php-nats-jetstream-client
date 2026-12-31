@@ -65,6 +65,7 @@ final class AmpSocketTransport implements TlsAwareTransportInterface, Cancellabl
             $this->tlsContextConfigured = $context->getTlsContext() !== null;
 
             $this->socket = $this->openSocket($this->normalizeSocketUri($dsn), $context, $cancellation);
+            $this->forgetReadAhead();
             $this->applyReadChunkSize();
 
             if ($this->tlsContextConfigured && $this->options->tlsHandshakeFirst) {
@@ -190,7 +191,7 @@ final class AmpSocketTransport implements TlsAwareTransportInterface, Cancellabl
         }
 
         try {
-            $chunk = $socket->read($cancellation);
+            $chunk = $this->readSocket($socket, $cancellation);
         } catch (\Throwable $e) {
             // Surface read failures (including a read timeout's CancelledException) through the
             // future so callers observe them via await(), never as a synchronous throw.
@@ -205,12 +206,19 @@ final class AmpSocketTransport implements TlsAwareTransportInterface, Cancellabl
     }
 
     /**
-     * Whether the server has closed the socket with nothing left unread ({@see PeerCloseAwareTransportInterface}): a
-     * peek, which reads nothing and does not wait. False with no socket, and while bytes wait ahead of the close.
+     * Whether the server has closed the socket with nothing in front of the close that a read has to deliver
+     * ({@see PeerCloseAwareTransportInterface}): only whole PING, PONG and INFO lines may stand there, and over TLS the
+     * close_notify. What the check takes from the socket to find out, the next {@see readLine()} returns first. False
+     * with no socket, and while a read waits for the bytes that have come.
      */
     public function peerClosed(): bool
     {
-        return self::peerHasClosed($this->socket);
+        return $this->peerHasClosed($this->socket);
+    }
+
+    private function onlyProtocolReadAhead(): bool
+    {
+        return self::isOnlyProtocol($this->readAhead);
     }
 
     /**
