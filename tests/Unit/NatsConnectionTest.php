@@ -2922,8 +2922,10 @@ final class NatsConnectionTest extends TestCase
         try {
             $connection->processIncoming()->await();
             self::fail('expected the PONG write failure to surface after dispatch');
-        } catch (TransportClosedException $e) {
-            self::assertSame('Simulated write failure', $e->getMessage());
+        } catch (ConnectionException $e) {
+            self::assertSame('Connection lost: the socket did not take the PONG', $e->getMessage());
+            self::assertInstanceOf(TransportClosedException::class, $e->getPrevious());
+            self::assertSame('Simulated write failure', $e->getPrevious()->getMessage());
         }
 
         self::assertSame(['hello'], $received, 'the co-chunked MSG must be delivered despite the PONG failure');

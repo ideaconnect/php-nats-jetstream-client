@@ -775,10 +775,13 @@ final class RefusedPullTest extends TestCase
         $this->waitUntil(static fn(): bool => $client->state() === ConnectionState::Closed);
         // The failure's handling runs from queued callbacks: give them their turn.
         delay(0.05);
+        // What is reported is the failed PONG's ConnectionException, the write's own error its previous one (#470).
+        $reported = array_values(array_filter($errors, static fn(\Throwable $error): bool => $error->getPrevious() === $pongError));
         if ($closedMeanwhile) {
-            self::assertNotContains($pongError, $errors, 'a PONG that failed with the closed connection is not reported');
+            self::assertSame([], $reported, 'a PONG that failed with the closed connection is not reported');
         } else {
-            self::assertContains($pongError, $errors, 'the error listener heard of the failed PONG');
+            self::assertNotSame([], $reported, 'the error listener heard of the failed PONG');
+            self::assertSame('Connection lost: the socket did not take the PONG', $reported[0]->getMessage());
         }
     }
 
@@ -843,7 +846,7 @@ final class RefusedPullTest extends TestCase
         // The failure's handling runs from queued callbacks: give them their turn.
         delay(0.05);
         self::assertSame(1, $recorder->closedEvents(), 'the late PONG failure announced no second close: ' . implode(', ', array_map(static fn(ConnectionEvent $event): string => $event->name, $recorder->events)));
-        self::assertSame([], $recorder->errorsContaining('the socket would not take the PONG'), 'nor was it reported');
+        self::assertSame([], $recorder->errorsContaining('did not take the PONG'), 'nor was it reported');
         self::assertSame(ConnectionState::Closed, $client->state());
     }
 

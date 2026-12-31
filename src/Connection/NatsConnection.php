@@ -600,6 +600,14 @@ final class NatsConnection
      */
     private \WeakMap $connectionEndingFailures;
     /**
+     * The failures of PONGs the socket would not take ({@see pongFailure()}), a drain's included. A request goes on
+     * past one where it can ({@see requestInternal()}), never past a fatal -ERR, which can be the server's answer to
+     * the request's own frame. Weak: an entry goes away with its exception.
+     *
+     * @var \WeakMap<\Throwable, true>
+     */
+    private \WeakMap $failedPongs;
+    /**
      * Publish callback bound onto every delivered {@see NatsMessage} so it can reply to its own
      * reply subject via {@see NatsMessage::respond()}. Built once and reused for all messages.
      *
@@ -695,6 +703,7 @@ final class NatsConnection
         $this->parser = new ProtocolParser();
         $this->reportedOverflows = new \WeakMap();
         $this->connectionEndingFailures = new \WeakMap();
+        $this->failedPongs = new \WeakMap();
         $this->readSlotReleased = new DeferredFuture();
         $this->readSlotReleased->getFuture()->ignore();
         $this->requestLifetime = new DeferredCancellation();
@@ -5206,8 +5215,8 @@ final class NatsConnection
      * ({@see handleFrame()}, review of #264): for a read with a wake-up, or one whose chunk carries a delivery for a
      * pull in flight. The fiber is queued at the PING and the dispatch waits for it before the chunk's reports and
      * delivery, so the PONG is written ahead of anything those, or a fiber queued since, write, and the PONGs of a
-     * chunk go out in the order of their PINGs. A PONG the socket will not take marks its failure as ending the
-     * connection (#171).
+     * chunk go out in the order of their PINGs. A PONG the socket will not take fails the write with a
+     * ConnectionException ({@see pongFailure()}), marked as ending the connection (#171).
      *
      * @return Future<null>
      */
@@ -5216,8 +5225,9 @@ final class NatsConnection
         $write = async(function (): null {
             try {
                 $this->transport->write($this->codec->encodePong())->await();
-            } catch (\Throwable $pongError) {
+            } catch (\Throwable $writeError) {
                 // A socket that will not take the PONG is gone (#171).
+                $pongError = $this->pongFailure($writeError);
                 $this->connectionEndingFailures[$pongError] = true;
 
                 throw $pongError;
@@ -5236,7 +5246,8 @@ final class NatsConnection
      * drain() (#149): a PONG stuck behind a stalled socket must not hold the drain past its budget, and past it
      * drain()'s teardown closes the socket. A socket that fails the write takes with it the PONG the drain's flush
      * waits for, and that flush ends now, whichever fiber's read met the PING, as when a read fails during a drain;
-     * the failure is thrown, not marked as ending the connection, which the drain closes anyway.
+     * the failure is thrown as a ConnectionException ({@see pongFailure()}), not marked as ending the connection, which
+     * the drain closes anyway.
      */
     private function writeDrainPong(float $drainDeadline): void
     {
@@ -5244,11 +5255,24 @@ final class NatsConnection
             $this->writeBounded($this->codec->encodePong(), $this->remainingBudgetCancellation($drainDeadline));
         } catch (CancelledException) {
             // Wedged: see above.
-        } catch (\Throwable $pongError) {
+        } catch (\Throwable $writeError) {
             $this->failPongWaiters(new ConnectionException('Connection lost before the server answered the PING'));
 
-            throw $pongError;
+            throw $this->pongFailure($writeError);
         }
+    }
+
+    /**
+     * What a PONG the socket would not take fails with (#470): a ConnectionException, as for every connection that
+     * went, with the socket's own error - Amp's StreamException, say, which is not a NatsThrowable - as its previous
+     * one. Recorded as a failed PONG, which tells it from a fatal -ERR ({@see $failedPongs}).
+     */
+    private function pongFailure(\Throwable $writeError): ConnectionException
+    {
+        $failure = new ConnectionException('Connection lost: the socket did not take the PONG', 0, $writeError);
+        $this->failedPongs[$failure] = true;
+
+        return $failure;
     }
 
     /**
@@ -8436,8 +8460,9 @@ final class NatsConnection
             // caller wait for all of it, and writes the PONG inline, in place.
             try {
                 $this->transport->write($this->codec->encodePong())->await();
-            } catch (\Throwable $pongError) {
+            } catch (\Throwable $writeError) {
                 // A socket that will not take the PONG is gone (#171).
+                $pongError = $this->pongFailure($writeError);
                 $this->connectionEndingFailures[$pongError] = true;
 
                 throw $pongError;
