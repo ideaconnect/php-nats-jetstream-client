@@ -47,16 +47,21 @@ trait ChecksForAPeerClose
     private int $takesThisTurn = 0;
 
     /**
-     * Whether the peer of $socket has closed it, whatever stands unread in front of the close. Does not wait: the
-     * socket is non-blocking.
+     * Whether the peer of $socket has closed it, whatever stands unread in front of the close, or with a read having met
+     * the close already. Does not wait: the socket is non-blocking.
      *
      * With nothing unread this is one peek at the socket (MSG_PEEK), about half a microsecond.
      */
     private function peerHasClosed(?Socket $socket): bool
     {
-        $resource = $socket instanceof ResourceSocket ? $socket->getResource() : null;
-        if (!\is_resource($resource)) {
+        if (!$socket instanceof ResourceSocket) {
             return false;
+        }
+
+        $resource = $socket->getResource();
+        if (!\is_resource($resource)) {
+            // A read has met the end of the stream, and let go of it. The socket would still take a write, and lose it.
+            return true;
         }
 
         $next = @\stream_socket_recvfrom($resource, 1, \STREAM_PEEK);

@@ -199,8 +199,43 @@ final class FailedSecondWriteTest extends TestCase
     }
 
     /**
+     * With the reconnect buffer off, that second failed write fails the publish. Its error is the one the publish
+     * carries as its previous, not the first write's: it is the connection the frame could not be sent on.
+     *
+     * @param class-string<\Throwable> $errorClass
+     */
+    #[DataProvider('errors')]
+    public function testAPublishTheReconnectBufferRefusesCarriesTheSecondWritesError(string $errorClass): void
+    {
+        $transport = new ReconnectingTransport();
+        $held = new HeldFailingWriteTransport($transport);
+        $connection = $this->own(new NatsConnection(
+            new NatsOptions(reconnectDelayMs: 5, reconnectMaxDelayMs: 20, reconnectJitterMs: 0, reconnectBufferSize: 0, pingIntervalSeconds: 0),
+            $held,
+        ));
+        $connection->connect()->await();
+        $held->holdNextWriteContaining('PUB orders');
+        $publish = $connection->publish('orders', 'x');
+        $publish->ignore();
+        $this->waitUntil(static fn(): bool => $held->writeHeld());
+        $this->replaceTheConnection($connection, $transport);
+        $second = new $errorClass('the second write failed');
+        $transport->failNextWriteContaining('PUB orders', $second);
+
+        $held->failHeldWrite(new $errorClass('the first write failed'));
+        $failure = self::failureOf($publish);
+
+        self::assertInstanceOf(ConnectionException::class, $failure);
+        self::assertSame('Connection is not open', $failure->getMessage());
+        self::assertSame($second, $failure->getPrevious());
+        $this->waitUntil(static fn(): bool => $transport->epoch() === 2 && $connection->state() === ConnectionState::Open);
+        self::assertSame([], $transport->controlLinesStartingWith('PUB orders'));
+    }
+
+    /**
      * With reconnect off, the application's own connect() is what replaces the connection. A publish whose write then
-     * fails on it too fails, and the connection closes as after any failed write.
+     * fails on it too fails, and the connection closes as after any failed write, with that write's error in its Closed
+     * event.
      *
      * @param class-string<\Throwable> $errorClass
      */
@@ -209,7 +244,14 @@ final class FailedSecondWriteTest extends TestCase
     {
         $transport = new ReconnectingTransport();
         $held = new HeldFailingWriteTransport($transport);
-        $connection = $this->own(new NatsConnection(new NatsOptions(reconnectEnabled: false, pingIntervalSeconds: 0), $held));
+        /** @var list<\Throwable|null> $closed What each Closed event carried. */
+        $closed = [];
+        $listener = static function (ConnectionEvent $event, ?\Throwable $error) use (&$closed): void {
+            if ($event === ConnectionEvent::Closed) {
+                $closed[] = $error;
+            }
+        };
+        $connection = $this->own(new NatsConnection(new NatsOptions(reconnectEnabled: false, pingIntervalSeconds: 0, connectionListener: $listener), $held));
         $connection->connect()->await();
         $held->holdNextWriteContaining('PUB orders');
         $publish = $connection->publish('orders', 'x');
@@ -226,7 +268,12 @@ final class FailedSecondWriteTest extends TestCase
         self::assertInstanceOf(ConnectionException::class, $failure);
         self::assertSame(self::MESSAGE, $failure->getMessage());
         self::assertSame($second, $failure->getPrevious());
-        $this->waitUntil(static fn(): bool => $connection->state() === ConnectionState::Closed);
+        // Not for the state: it is Closed before the event comes. The first event is the application's disconnect().
+        $this->waitUntil(static function () use (&$closed): bool {
+            return count($closed) === 2;
+        });
+        self::assertSame([null, $second], $closed);
+        self::assertSame(ConnectionState::Closed, $connection->state());
         self::assertCount(2, $transport->connectCalls, 'no reconnect of the client\'s own');
         self::assertSame([], $transport->controlLinesStartingWith('PUB orders'));
     }
