@@ -25,14 +25,17 @@ of the next release that names the release and the entry it corrects.
 - `[bugfix]` A push consumer lost most of the messages it had been sent ahead when the server went away while a handler
   blocked PHP (#472). With 300 messages of 1 KB waiting, 6 to 247 were handled in most runs, and the rest came again
   only after their `ack_wait`. The reconnect closed the old socket with the messages still in it. It now reads them
-  first, and they are handed over once the connection is back. The same goes for core subscriptions, whose messages
-  were gone for good.
+  first, and hands them over. The same goes for core subscriptions, whose messages were gone for good.
 - `[bugfix]` An `ack()`, a `nak()` or a `publish()` after a handler that had blocked PHP for more than about 4 minutes
   was lost without an error, with no restart involved (#472). The server gives up on such a client: it sends
   `-ERR 'Stale Connection'` and closes. That line hid the close from the check made before a write, and so did any
   unread message, or a `+OK` with `verbose` on. The check now sees a close behind anything, up to 4 MiB of it. The frame
   goes out on the next connection, and the `-ERR` goes to the `errorListener`. This ends the known limit in 2.52.21's
   entry.
+- `[bugfix]` A reconnect could lose the last messages of a subscription with `unsubscribe($sid, $max)`, without an error
+  (#472). The max counts messages as they are received. When it had been reached while some of them were still queued,
+  say behind a handler that waited for a `flush()`, the reconnect removed the subscription together with its queue. It
+  still does not subscribe it again, but keeps it until those messages are handed over.
 
 ### Upgrade notes
 
@@ -41,14 +44,15 @@ of the next release that names the release and the entry it corrects.
   the messages. They are now reported to the `errorListener` instead (`Connection closed: N parsed inbound message(s)
   were discarded undelivered`), since a handler could not ack them any more.
 - After a reconnect a subscription can be handed more than `maxPendingMessagesPerSubscription` messages at once: what a
-  lost connection left unread, at most 4 MiB, is not dropped for that bound.
+  lost connection left unread, at most 4 MiB, is not dropped for that bound. The queue of a `subscribeQueue()` keeps the
+  bound, and drops, reports and counts what exceeds it, as on an open connection.
 - A custom transport that implements `PeerCloseAwareTransportInterface` as documented up to 2.52.21 stays correct. To
   get the same protection, let `peerClosed()` answer true whatever stands unread in front of the close. `readLine()`
   must then return what is left, and fail with a `TransportClosedException` without waiting.
 
 ### Testing & CI
 
-- `[docs]` New `LostConnectionLastFramesTest` (19 cases, #472): what a server left unread in front of its close is
+- `[docs]` New `LostConnectionLastFramesTest` (24 cases, #472): what a server left unread in front of its close is
   handed over once and in order, or reported, and the writes behind it arrive. `PeerClosedBeforeWriteTest` has 74 cases
   (71 before), and the ones that pinned the old limit now expect the close to be seen.
   `tests/Support/PeerClosingTransport.php` can leave chunks, or a failing read, in front of its close.
