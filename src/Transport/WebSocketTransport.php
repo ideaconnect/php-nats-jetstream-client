@@ -243,39 +243,14 @@ final class WebSocketTransport implements TlsAwareTransportInterface, Cancellabl
     }
 
     /**
-     * Whether the server has closed the socket with nothing in front of the close that a read has to deliver
-     * ({@see PeerCloseAwareTransportInterface}): only control frames, a Close frame among them, and data frames with
-     * whole PING, PONG and INFO lines may stand there. What the check takes from the socket to find out, the next
-     * {@see readLine()} gets first. False with no socket, and while a read waits for the bytes that have come.
+     * Whether the server has closed the socket, whatever stands unread in front of the close
+     * ({@see PeerCloseAwareTransportInterface}): its Close frame, other control frames, data frames. What the check
+     * takes from the socket to find out, the next {@see readLine()} calls decode first. False with no socket, with more
+     * than 4 MiB in front of the close, and while a read waits for the bytes that have come.
      */
     public function peerClosed(): bool
     {
         return $this->peerHasClosed($this->socket);
-    }
-
-    private function onlyProtocolReadAhead(): bool
-    {
-        // The rest of a message a read has begun says nothing without its beginning.
-        if ($this->readFrameRequired !== null || $this->fragmenting) {
-            return false;
-        }
-
-        $buffer = $this->readBuffer . $this->readAhead;
-        $lines = '';
-        try {
-            foreach (WebSocketFrameCodec::decode($buffer, $violation) as $frame) {
-                // From OP_CLOSE on the opcodes are control frames.
-                if ($frame['opcode'] < WebSocketFrameCodec::OP_CLOSE) {
-                    $lines .= $frame['rsv1']
-                        ? WebSocketFrameCodec::inflate($frame['payload'], self::READ_AHEAD_LIMIT)
-                        : $frame['payload'];
-                }
-            }
-        } catch (ProtocolException) {
-            return false;
-        }
-
-        return $violation === null && self::isOnlyProtocol($lines);
     }
 
     /**
@@ -442,6 +417,7 @@ final class WebSocketTransport implements TlsAwareTransportInterface, Cancellabl
         return async(function (): void {
             $socket = $this->socket;
             $this->socket = null;
+            $this->forgetReadAhead();
             if ($socket === null) {
                 return;
             }

@@ -206,19 +206,14 @@ final class AmpSocketTransport implements TlsAwareTransportInterface, Cancellabl
     }
 
     /**
-     * Whether the server has closed the socket with nothing in front of the close that a read has to deliver
-     * ({@see PeerCloseAwareTransportInterface}): only whole PING, PONG and INFO lines may stand there, and over TLS the
-     * close_notify. What the check takes from the socket to find out, the next {@see readLine()} returns first. False
-     * with no socket, and while a read waits for the bytes that have come.
+     * Whether the server has closed the socket, whatever stands unread in front of the close
+     * ({@see PeerCloseAwareTransportInterface}). What the check takes from the socket to find out, the next
+     * {@see readLine()} calls return first. False with no socket, with more than 4 MiB in front of the close, and while
+     * a read waits for the bytes that have come.
      */
     public function peerClosed(): bool
     {
         return $this->peerHasClosed($this->socket);
-    }
-
-    private function onlyProtocolReadAhead(): bool
-    {
-        return self::isOnlyProtocol($this->readAhead);
     }
 
     /**
@@ -229,6 +224,7 @@ final class AmpSocketTransport implements TlsAwareTransportInterface, Cancellabl
         return async(function (): void {
             $this->socket?->close();
             $this->socket = null;
+            $this->forgetReadAhead();
         });
     }
 
