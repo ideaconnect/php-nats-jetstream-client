@@ -3018,7 +3018,7 @@ final class NatsConnection
      * the request waited for its reply on the recovered connection until its timeout.
      *
      * What nothing reads also stays in front of the close: the server's PING, from about 2 s after the connect on, a
-     * heartbeat's PONG behind it, over TLS the close_notify of every clean stop. Up to 2.52.19 any such byte hid the
+     * heartbeat's PONG behind it, over TLS the close_notify of every clean stop. Up to 2.52.20 any such byte hid the
      * close (#469). A close behind a delivery or an -ERR is still seen only by the next read, and the write is lost
      * (#472).
      *

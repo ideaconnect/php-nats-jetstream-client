@@ -253,7 +253,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
     /**
      * What stays in front of the close of a server nobody reads means nothing once that server is gone: the first PING,
      * sent 2 s after the connect, a heartbeat's PONG behind it, the INFO of a server in lame duck mode (#469). An ACK and
-     * a publish behind it reach the server on the next connection, once each. Up to 2.52.19 any byte in front of the
+     * a publish behind it reach the server on the next connection, once each. Up to 2.52.20 any byte in front of the
      * close hid it, and the ACK was lost without an error.
      */
     #[DataProvider('linesOfNoUseWithoutTheServer')]
