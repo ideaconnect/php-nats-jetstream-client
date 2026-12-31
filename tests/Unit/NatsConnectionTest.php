@@ -10776,6 +10776,7 @@ final class NatsConnectionTest extends TestCase
         async(static fn(): mixed => $method->invoke($connection))->await();
 
         self::assertStringNotContainsString('SUB foo', implode('', $transport->writes), 'an exhausted auto-unsub must not be re-SUBbed on reconnect');
+        self::assertSame([], (new \ReflectionProperty(NatsConnection::class, 'subscriptionMeta'))->getValue($connection), 'with nothing queued for it, it is dropped at once');
     }
 
     /**

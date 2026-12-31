@@ -7944,9 +7944,10 @@ final class NatsConnection
      * publishes made at once one would find the connection still Open and write into the closed socket.
      *
      * They are frames of a server the connection leaves, for {@see handleStaleFrame()}: the messages are queued, behind
-     * those queued before them, and handed over once the reconnect is done, or reported with the rest of the backlog
-     * when the connection ends instead. An -ERR is reported, and PING, PONG and INFO are dropped. The parser is the old
-     * connection's, which can hold the beginning of a message.
+     * those queued before them. A delivery under way, such as the one whose handler made the write that noticed the
+     * loss, goes on and hands them over while the reconnect runs. The rest are handed over once it is done, or reported
+     * with the rest of the backlog when the connection ends instead. An -ERR is reported, and PING, PONG and INFO are
+     * dropped. The parser is the old connection's, which can hold the beginning of a message.
      *
      * Does nothing when the server has not closed the connection, or the transport cannot tell
      * ({@see PeerCloseAwareTransportInterface}): a read could then wait. Nor while another fiber's read waits on the
@@ -8132,9 +8133,11 @@ final class NatsConnection
 
             if ($remaining !== null && $remaining <= 0) {
                 // The auto-unsubscribe max was already reached (all counted at receive, so slow-consumer
-                // drops are included); nothing remains to deliver on this sid, and re-SUBbing would
-                // over-deliver live messages past the intended max. Drop it instead of replaying (#112).
-                $this->dropSubscriptionState($sid);
+                // drops are included): re-SUBbing would over-deliver live messages past the intended max, so
+                // the sid is not replayed (#112). Its last messages may still be queued, behind a handler that
+                // waits for this reconnect or read by it from the lost connection: it stays until they are handed
+                // over, and is dropped now only when there are none (#472).
+                $this->completeAutoUnsubIfSatisfied($sid);
 
                 continue;
             }
@@ -8168,7 +8171,7 @@ final class NatsConnection
             }
         }
 
-        // Nothing to replay (no subscriptions, or all were dropped above): no write, no drain.
+        // Nothing to replay (no subscriptions, or all have reached their max): no write, no drain.
         if ($buffer === '') {
             return [];
         }
@@ -8787,9 +8790,10 @@ final class NatsConnection
         $queue = $this->pendingMessages[$sid];
 
         if ($stale || isset($this->unboundedSids[$sid])) {
-            // What a lost connection left unread (#472): nothing is delivered before the reconnect is done, so the
-            // count bound would drop all but the last 1,024. They are bounded all the same, by the 4 MiB that the
-            // built-in transports read ahead.
+            // What a lost connection left unread (#472): the recovery reads it in one go, faster than a delivery under
+            // way takes it, and nothing else is delivered before the reconnect is done, so the count bound would drop
+            // most of a long backlog. It is bounded all the same, by the 4 MiB that the built-in transports read ahead.
+            //
             // Mux request inbox (#118): every in-flight reply shares this single sid's queue, so the
             // per-subscription count bound must NOT apply - dropping here would silently break whichever
             // request owns the dropped reply, and there is no backpressure path (the server already sent

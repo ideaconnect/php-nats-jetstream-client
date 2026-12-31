@@ -33,7 +33,7 @@ use function Amp\delay;
  * Such bytes used to hide the close from the check before a write ({@see PeerClosedBeforeWriteTest}), so that an ACK was
  * taken by the closed socket and lost without an error, and the reconnect that the next write started closed the socket
  * with the deliveries still in it. The check now sees the close behind them, and the recovery reads them before it closes
- * the socket: the messages are handed over once the connection is back, the -ERR is reported.
+ * the socket: the messages are handed over, the -ERR is reported.
  *
  * Most tests run on a real loopback socket (`tests/Support/LoopbackNatsServer.php`); those that need the server's last
  * words in chunks of their own use `tests/Support/PeerClosingTransport.php`. A timeout given to an await only ends a
@@ -198,7 +198,7 @@ final class LostConnectionLastFramesTest extends TestCase
         self::assertSame([], $this->errors);
     }
 
-    /** More messages than a subscription's queue holds (1,024): nothing is delivered before the reconnect is done. */
+    /** More messages than a subscription's queue holds (1,024): the recovery reads them all before one is delivered. */
     public function testMoreMessagesThanTheQueueBoundAreAllHandedOver(): void
     {
         [$server, $client] = $this->connected();
@@ -357,6 +357,116 @@ final class LostConnectionLastFramesTest extends TestCase
         self::assertSame([], $this->errors);
     }
 
+    /**
+     * The last messages of an auto-unsubscribe, unread in front of the close, are handed over. A subscription that has
+     * reached its max with them is not subscribed again; one that has not is, for what is left.
+     *
+     * @param list<string> $replayed What the next connection is told about the subscription.
+     * @param list<string> $handedOver What the handler has got once two more messages have come.
+     */
+    #[DataProvider('autoUnsubscribes')]
+    public function testTheLastMessagesOfAnAutoUnsubscribeAreHandedOver(int $max, array $replayed, array $handedOver): void
+    {
+        [$transport, $client] = $this->connectedToScriptedServer();
+        $client->unsubscribe(1, $max)->await(new TimeoutCancellation(self::WATCHDOG));
+        $transport->closeUnread($this->msg('m1') . $this->msg('m2'));
+
+        $client->publish('orders', 'x')->await(new TimeoutCancellation(self::WATCHDOG));
+        $client->flush()->await(new TimeoutCancellation(self::WATCHDOG));
+        self::assertSame(['m1', 'm2'], $this->got);
+        self::assertSame(['PUB orders 1'], $transport->inner->controlLinesStartingWith('PUB', 1));
+        self::assertSame($replayed, [...$transport->inner->controlLinesStartingWith('SUB', 1), ...$transport->inner->controlLinesStartingWith('UNSUB', 1)]);
+
+        $transport->inner->pushFrame($this->msg('later 1') . $this->msg('later 2'));
+        $client->flush()->await(new TimeoutCancellation(self::WATCHDOG));
+        self::assertSame($handedOver, $this->got);
+        self::assertSame([], $this->errors);
+    }
+
+    /** @return iterable<string, array{int, list<string>, list<string>}> */
+    public static function autoUnsubscribes(): iterable
+    {
+        yield 'its max reached by what was unread' => [2, [], ['m1', 'm2']];
+        yield 'one more to come' => [3, ['SUB in 1', 'UNSUB 1 1'], ['m1', 'm2', 'later 1']];
+    }
+
+    /**
+     * The last message of an auto-unsubscribe waits behind a handler that itself waits for the reconnect. The reconnect
+     * used to drop the subscription, which had reached its max, together with that message.
+     */
+    public function testTheLastMessageBehindAHandlerThatWaitsForTheReconnectIsHandedOver(): void
+    {
+        $handler = function (NatsMessage $message) use (&$transport, &$client): void {
+            self::assertInstanceOf(PeerClosingTransport::class, $transport);
+            self::assertInstanceOf(NatsClient::class, $client);
+            if ($message->payload === 'm1') {
+                $transport->closeUnread();
+                $client->publish('orders', 'x')->await(new TimeoutCancellation(self::WATCHDOG));
+                $client->flush()->await(new TimeoutCancellation(self::WATCHDOG));
+            }
+        };
+        [$transport, $client] = $this->connectedToScriptedServer(handler: $handler);
+        $client->unsubscribe(1, 2)->await(new TimeoutCancellation(self::WATCHDOG));
+        $transport->inner->pushFrame($this->msg('m1') . $this->msg('m2'));
+        $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await();
+
+        self::assertSame(['m1', 'm2'], $this->got);
+        self::assertSame(['PUB orders 1'], $transport->inner->controlLinesStartingWith('PUB', 1));
+        self::assertSame([], $transport->inner->controlLinesStartingWith('SUB', 1));
+        self::assertSame([], $this->errors);
+    }
+
+    /**
+     * The delivery whose handler noticed the loss goes on while the reconnect runs: what was queued behind its message and
+     * what was unread is handled before a new connection is there, and the ACKs go out on it.
+     */
+    public function testADeliveryUnderWayGoesOnWhileTheReconnectRuns(): void
+    {
+        $handler = function (NatsMessage $message) use (&$transport, &$client): void {
+            self::assertInstanceOf(PeerClosingTransport::class, $transport);
+            self::assertInstanceOf(NatsClient::class, $client);
+            if ($message->payload === 'm1') {
+                $transport->inner->holdNextDial();
+                $transport->closeUnread($this->msg('m3'));
+            }
+
+            $client->publish('ack.' . $message->payload, 'x')->await(new TimeoutCancellation(self::WATCHDOG));
+        };
+        [$transport, $client] = $this->connectedToScriptedServer(handler: $handler);
+        $transport->inner->pushFrame($this->msg('m1') . $this->msg('m2'));
+        $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await();
+
+        self::assertSame(['m1', 'm2', 'm3'], $this->got);
+        self::assertSame(['Connected', 'Disconnected'], $this->events);
+        self::assertSame(ConnectionState::Connecting, $client->state());
+
+        $transport->inner->releaseDial();
+        $client->flush()->await(new TimeoutCancellation(self::WATCHDOG));
+        self::assertSame(['PUB ack.m1 1', 'PUB ack.m2 1', 'PUB ack.m3 1'], $transport->inner->controlLinesStartingWith('PUB', 1));
+        self::assertSame(['m1', 'm2', 'm3'], $this->got);
+        self::assertSame([], $this->errors);
+    }
+
+    /**
+     * An -ERR that ends the connection starts the recovery while the server still holds the socket open: there is no close
+     * to read up to, and a read would wait for the server.
+     */
+    public function testTheRecoveryDoesNotWaitForAServerThatHasNotClosed(): void
+    {
+        [$server, $client] = $this->connected();
+        $server->send(self::STALE);
+
+        try {
+            $client->processIncoming()->await(new TimeoutCancellation(1));
+            self::fail('the read did not fail with the -ERR');
+        } catch (ConnectionException $stale) {
+            self::assertStringContainsString('Stale Connection', $stale->getMessage());
+        }
+
+        self::assertSame(['Connected', 'Disconnected', 'Reconnected'], $this->events);
+        self::assertSame(2, $server->connections());
+    }
+
     /** A chunk that cannot be parsed is reported. What it held before the broken line, and the next chunk, still count. */
     public function testABrokenChunkIsReportedAndTheNextOneIsStillRead(): void
     {
@@ -435,13 +545,16 @@ final class LostConnectionLastFramesTest extends TestCase
         return [$server, $client, $transport];
     }
 
-    /** @return array{PeerClosingTransport, NatsClient} */
-    private function connectedToScriptedServer(int $attempts = 100): array
+    /**
+     * @param (\Closure(NatsMessage): void)|null $handler Called with each message of "in", once it is recorded.
+     * @return array{PeerClosingTransport, NatsClient}
+     */
+    private function connectedToScriptedServer(int $attempts = 100, ?\Closure $handler = null): array
     {
         $transport = new PeerClosingTransport(new ReconnectingTransport());
         $client = $this->client(self::fastReconnect($attempts), $transport);
         $client->connect()->await();
-        $this->subscribe($client, null);
+        $this->subscribe($client, $handler);
 
         return [$transport, $client];
     }
