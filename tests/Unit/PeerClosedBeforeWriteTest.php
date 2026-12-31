@@ -416,6 +416,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
             $peer->write($backlog);
             $peer->close();
         });
+        $sent->ignore(); // A test that fails before the end must not fail the next one as well.
         $this->waitUntil(static function () use ($transport, $sent): bool {
             $transport->peerClosed();
 
@@ -536,9 +537,10 @@ final class PeerClosedBeforeWriteTest extends TestCase
         self::assertFalse($transport->peerClosed());
         $message = "MSG a 1 1000\r\n" . str_repeat('x', 1_000) . "\r\n";
         $flood = async(static function () use ($peer, $message): void {
-            $peer->write(str_repeat($message, 12_000));
+            $peer->write(str_repeat($message, 6_000));
             $peer->close();
         });
+        $flood->ignore(); // A test that fails before the end must not fail the next one as well.
         $held = static fn(): int => strlen((string) (new \ReflectionProperty(AmpSocketTransport::class, 'readAhead'))->getValue($transport));
         $this->waitUntil(static function () use ($transport, $held): bool {
             self::assertFalse($transport->peerClosed());
@@ -551,7 +553,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
         }
 
         self::assertSame(4_194_304, $held());
-        self::assertTrue("PING\r\n" . str_repeat($message, 12_000) === self::readToTheEnd($transport), 'the reads give every byte, in order');
+        self::assertTrue("PING\r\n" . str_repeat($message, 6_000) === self::readToTheEnd($transport), 'the reads give every byte, in order');
         $flood->await();
     }
 

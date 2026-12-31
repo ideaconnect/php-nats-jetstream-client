@@ -516,6 +516,7 @@ final class LostConnectionLastFramesTest extends TestCase
         $server = $this->server;
         self::assertNotNull($server);
         $sent = async(static fn() => $server->send($bytes));
+        $sent->ignore(); // A test that fails before the end must not fail the next one as well.
         $this->waitUntil(static function () use ($transport, $sent): bool {
             self::assertFalse($transport->peerClosed());
 

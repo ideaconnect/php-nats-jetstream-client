@@ -8767,7 +8767,7 @@ final class NatsConnection
      * @param bool $stale Whether the server the connection left sent it ({@see handleStaleFrame()}).
      * @param-out list<array{\Throwable, string}> $reports
      */
-    private function enqueueMessage(int $sid, NatsMessage $message, array &$reports, bool $stale): void
+    private function enqueueMessage(int $sid, NatsMessage $message, array &$reports, bool $stale = false): void
     {
         // Count the message toward auto-unsubscribe accounting at intake - before any slow-consumer
         // drop below - so a dropped message still advances toward the max exactly as it does on the
