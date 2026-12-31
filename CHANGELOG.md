@@ -18,6 +18,34 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `drain()` on a connection the server had already closed handed over none of the messages that still waited
+  unread in the socket, and did not say so (#477). Core messages were gone, and JetStream messages came again after
+  their `ack_wait`. `drain()` now looks for the close before it writes anything, reconnects within its budget, and
+  drains the new connection: the messages are handed over, and their acks go out. A client that may not reconnect, or
+  not wait for it, gets the messages without a connection, and an `ack()` made there fails.
+- `[bugfix]` `drainSubscription()` lost such messages over TLS and `wss://`, and over plain TCP when two ran at once
+  (#477). It now looks for the close as well, and an UNSUB whose write fails starts the reconnect.
+- `[bugfix]` A `publish()` or an `ack()` made while `drain()` holds the connection threw the transport's own error when
+  its write failed (#480): Amp's `StreamException`, say, which `catch (NatsThrowable)` does not catch. It now fails with
+  a `ConnectionException`, `Connection lost during the drain: the publish was not sent`, with that error as its previous
+  one.
+- `[bugfix]` A loop of `processIncoming()` beside a `drain()` whose connection was gone kept the event loop from running
+  any timer, so a handler that waited never went on and the drain never ended (#477).
+
+### Upgrade notes
+
+- With messages waiting and a server that does not come back, `drain()` now takes up to `requestTimeoutMs`. It used to
+  return at once, with the messages lost. It hands over the first one and reports the others: `drain deadline exceeded:
+  N buffered message(s) were not delivered before close`.
+- The `connectionListener` can hear `Disconnected` and `Reconnected` before the `Closed` of a `drain()`.
+- Code that catches `Amp\ByteStream\StreamException` or `TransportClosedException` around a publish in a handler that
+  runs during a `drain()` no longer catches this failure: catch `ConnectionException` or `NatsThrowable`. The old error
+  is `getPrevious()`.
+
 ## [2.52.23] - 2026-12-31
 
 ### Fixed

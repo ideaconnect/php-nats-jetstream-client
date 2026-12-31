@@ -1826,6 +1826,12 @@ final class NatsConnection
      * reconnecting, rather than leaving the reconnect to reopen a connection the application is shutting
      * down.
      *
+     * A connection the server has closed, with nothing having read that yet, is reconnected first as well, within the
+     * same budget (#477): what the server had sent before is read, and handed over on the new connection, where the
+     * handlers' acks go out. With nothing to hand over and nothing to send, no server is dialled. A client that may not
+     * reconnect, or not wait for it, gets the messages without a connection: what a handler publishes then fails. Such a
+     * drain used to resolve with none of them handed over, and no word of it.
+     *
      * Every drain ends with the connection Closed and one {@see ConnectionEvent::Closed} event - emitted
      * by the drain, or by what closed the connection before it could (a reconnect that gave up, a
      * disconnect() issued meanwhile). connect() is refused until the drain is over. A full subscription
@@ -2793,7 +2799,7 @@ final class NatsConnection
      *     open until drain() closes it, and a handler's ack/reply (a JetStream ack, respond(), a
      *     request reply) MUST reach the wire - nats.go drains by publishing then closing. Buffering
      *     is wrong (no reconnect will flush it) and refusing would redeliver the just-acked message;
-     *     recovery is not attempted (drain is tearing down). #150
+     *     recovery is not attempted (drain is tearing down). #150 A write that fails there fails the publish (#480).
      *   - otherwise: buffer while a reconnect is in flight (flushed on reconnect) and yield one
      *     event-loop tick so a synchronous publisher drives that reconnect, else fail loudly - a
      *     publish after the connection has Closed still throws (#146).
@@ -3151,7 +3157,8 @@ final class NatsConnection
      * close ({@see PeerCloseAwareTransportInterface}), so that the caller handles it as the write that fails there: a
      * publish hands its frame to the reconnect buffer ({@see handOverFailedPublish()}), or, guarded or with reconnect
      * off, recovers inline first; a request recovers and writes again within its budget
-     * ({@see publishFrameWithin()}). The recovery then reads what stood there ({@see queueTheServersLastFrames()}).
+     * ({@see publishFrameWithin()}); a drain() reconnects before it begins ({@see reconnectForDrain()}), and a publish made
+     * while it drains fails. The recovery then reads what stood there ({@see queueTheServersLastFrames()}).
      *
      * The connection reads the socket only while an operation waits for a reply, so a close the server sends while
      * nothing reads - a restart, a rolling upgrade, `docker stop` - stays unread. A frame that waits for no reply, an
@@ -3824,6 +3831,11 @@ final class NatsConnection
      * the server sends on it before the reconnect's UNSUB lands are then dropped. During a drain() the
      * drain takes the subscription over: drain() has already unsubscribed it, its flush may still bring
      * messages for it, and it delivers those, and what is queued, before it removes every subscription.
+     *
+     * A connection the server has closed is looked for before the UNSUB. That, or an UNSUB that fails, starts the
+     * reconnect, which reads what the server had sent before it closed, and this waits for it within the budget (#477).
+     * With waiting disabled it gives the reconnect one turn of the event loop to read it: a Disconnected listener that
+     * suspends takes that turn, and what stood unread is then lost. With reconnect off the messages are reported.
      *
      * A failed UNSUB or flush and a handler that throws are reported through the error listener: like
      * drain(), it does not reject for them, and a throwing handler does not cost the messages behind it.
@@ -6625,14 +6637,15 @@ final class NatsConnection
     }
 
     /**
+     * When the write on the connection that follows a failed one fails too, it fails with what
+     * {@see secondWriteFailure()} returns (#471).
+     *
      * @param \Closure():?array{string,string} $makeFrame
      * @param bool $issuedDuringRecovery Whether the operation was issued inside the active recovery fiber.
      * @param \Closure():void $guard
      * @param bool $duringDrainDelivery Whether the frame may go out on a connection a drain() holds while that drain
      *        still delivers (a request's, #213). A write that fails on such a connection is not retried: close-intent
      *        forbids the reconnect, and {@see recoverAfterFailedWrite()} fails it, the drain closing the connection.
-     *        When the write on the connection that follows a failed one fails too, it fails with what
-     *        {@see secondWriteFailure()} returns (#471).
      * @return int|null The {@see $connectionGeneration} of the connection the frame went out on, or null when
      *         $makeFrame had nothing to send.
      */
