@@ -282,10 +282,17 @@ final class FailedRequestWriteTest extends TestCase
         try {
             self::issue($connection, $variant, 2_000)->await();
             self::fail('expected the retry write failure');
-        } catch (TransportClosedException) {
-            self::assertSame(1, $transport->epoch(), 'only one recovery and one retry');
+        } catch (ConnectionException $error) {
+            self::assertInstanceOf(TransportClosedException::class, $error->getPrevious());
+            self::assertSame(1, $transport->epoch(), 'only one recovery and one retry before the request fails');
         }
 
+        // The second failure starts a reconnect of its own (#471), which sends nothing of the request. It dials for
+        // the third time in all, so epoch() goes from 1 to 2.
+        $this->waitUntil(static fn(): bool => count($transport->connectCalls) === 3);
+        $this->waitUntilOpen($connection);
+        delay(0.01);
+        self::assertSame([], $transport->controlLinesStartingWith(self::publishPrefix($variant)), 'not written a third time');
         self::assertSame(0, $connection->statistics()->outMsgs);
         self::assertNoMuxWaiters($connection);
     }

@@ -20,6 +20,29 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` A request, a JetStream call, a fetch or a pull whose write failed on the new connection too threw that
+  write's error and left the connection Open on the dead socket (#471): Amp's `StreamException`, which
+  `catch (NatsThrowable)` does not catch, or a `TransportClosedException`. The call now fails with a
+  `ConnectionException`, `Connection lost again: the write failed on the new connection too`, with that error as its
+  previous one, and the client reconnects without waiting for the next call.
+- `[bugfix]` An Object Store `put()`, `putStream()`, `putFast()`, `putStreamFast()` or `delete()` that was stored could
+  be reported as failed, or fail before it wrote anything, when the purge of the old chunks or the lookup of the
+  previous revision failed that way (#471). Both are best-effort again (#325). A failed `put()` could also end in an
+  `UnhandledFutureError` thrown out of the event loop.
+- `[bugfix]` A `publish()` or an `ack()` whose connection was replaced while its first write failed no longer fails when
+  its write on the new connection fails too: the frame waits in the reconnect buffer (#471). Nor is it lost without an
+  error any more when the server has closed that new connection and nothing has read the close yet.
+
+### Upgrade notes
+
+- Code that catches `Amp\ByteStream\StreamException` or `TransportClosedException` around these calls no longer
+  catches this failure: catch `ConnectionException` or `NatsThrowable`. The old error is `getPrevious()`.
+- When the meta record of an upload fails this way, the new chunks are no longer purged: a `ConnectionException` leaves
+  open whether the record was stored, as for every other lost connection. Chunks that no record names can stay in the
+  bucket.
+
 ### Testing & CI
 
 - `[docs]` `testAPlainAckWhoseWriteMeetsTheDeadSocketReachesTheRestoredServer` could fail on a busy machine (#475). The

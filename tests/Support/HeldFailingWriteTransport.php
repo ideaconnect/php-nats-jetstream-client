@@ -8,6 +8,7 @@ use Amp\Cancellation;
 use Amp\DeferredFuture;
 use Amp\Future;
 use IDCT\NATS\Transport\CancellableDialTransportInterface;
+use IDCT\NATS\Transport\PeerCloseAwareTransportInterface;
 
 /**
  * Holds back the next write containing a needle, for a test that has to act in the very tick the write fails: the
@@ -16,9 +17,10 @@ use IDCT\NATS\Transport\CancellableDialTransportInterface;
  * starts right after it - a disconnect(), a queued callback - runs once the writer's catch has run and suspended,
  * and before what that catch queued (#244).
  *
- * Everything else is passed through.
+ * Everything else is passed through, the question whether the peer has closed included: it answers false when the
+ * wrapped transport cannot tell.
  */
-final class HeldFailingWriteTransport implements CancellableDialTransportInterface
+final class HeldFailingWriteTransport implements CancellableDialTransportInterface, PeerCloseAwareTransportInterface
 {
     private ?string $needle = null;
 
@@ -45,6 +47,11 @@ final class HeldFailingWriteTransport implements CancellableDialTransportInterfa
         $held = $this->held;
         $this->held = null;
         $held?->error($error);
+    }
+
+    public function peerClosed(): bool
+    {
+        return $this->inner instanceof PeerCloseAwareTransportInterface && $this->inner->peerClosed();
     }
 
     public function connect(string $dsn, int $timeoutMs, ?Cancellation $cancellation = null): Future

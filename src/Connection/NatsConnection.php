@@ -602,7 +602,9 @@ final class NatsConnection
     /**
      * The failures of PONGs the socket would not take ({@see pongFailure()}), a drain's included. A request goes on
      * past one where it can ({@see requestInternal()}), never past a fatal -ERR, which can be the server's answer to
-     * the request's own frame. Weak: an entry goes away with its exception.
+     * the request's own frame. One exception: when the PING comes first and the -ERR behind it in the same read, the
+     * failed PONG is the one thrown, so a publish that may go out again does, and the -ERR is reported. Weak: an
+     * entry goes away with its exception.
      *
      * @var \WeakMap<\Throwable, true>
      */
@@ -1158,6 +1160,9 @@ final class NatsConnection
      * ({@see recoverConnection()}). With reconnect off it closes the connection for good, and the caller gets
      * its "Reconnect is disabled".
      *
+     * A request's PUB/HPUB that fails again, on the connection this brought back, does not come here a second time:
+     * it fails, and starts the next recovery without waiting for it ({@see secondWriteFailure()}, #471).
+     *
      * @param int $generation The {@see $connectionGeneration} the failed write ran on.
      * @param bool $issuedDuringRecovery Whether the operation was issued inside the active recovery fiber.
      * @param bool $duringDrainDelivery Whether the operation, a request's, may go on on a connection a drain() took
@@ -1201,6 +1206,25 @@ final class NatsConnection
                 throw new ConnectionException('Connection is not open', 0, $writeError);
             }
         }
+    }
+
+    /**
+     * What a call whose write failed on the new connection too fails with (#471): a ConnectionException, with that
+     * write's own error - Amp's StreamException, say, which is not a NatsThrowable - as its previous one. The
+     * recovery of the connection the write ran on is started in a fiber of its own and not waited for, since the call
+     * fails either way; without it the connection stayed Open on the dead socket. It joins a recovery another fiber
+     * already runs, and starts none for a connection since replaced or one the user is closing
+     * ({@see recoverConnection()}). With reconnect off it closes the connection for good.
+     *
+     * @param int $generation The {@see $connectionGeneration} the failed write ran on.
+     */
+    private function secondWriteFailure(int $generation, \Throwable $writeError): ConnectionException
+    {
+        async(function () use ($generation, $writeError): void {
+            $this->recoverConnection(failedGeneration: $generation, cause: $writeError);
+        })->ignore();
+
+        return new ConnectionException('Connection lost again: the write failed on the new connection too', 0, $writeError);
     }
 
     /**
@@ -2698,6 +2722,9 @@ final class NatsConnection
      * own. It is never called inside a try whose catch recovers a failed write, so that what it throws fails the
      * publish as it is, with no recovery run for it.
      *
+     * When the retry after an inline recovery fails too, the publish fails with a ConnectionException, and the
+     * recovery of that connection is started without being waited for ({@see secondWriteFailure()}, #471).
+     *
      * @param (\Closure():void)|null $beforeWrite Must not suspend.
      */
     private function writePublishFrame(string $frame, ?\Closure $beforeWrite = null): void
@@ -2757,7 +2784,14 @@ final class NatsConnection
                 // The recovery ran other fibers' reads and the replay of every subscription: a guarded publish's inbox
                 // can have been rejected meanwhile (#206).
                 $beforeWrite?->__invoke();
-                $this->transport->write($frame)->await();
+                // Read again: a failure of this write is one of the connection it runs on, which the recovery, or the
+                // application's own connect(), brought in.
+                $generation = $this->connectionGeneration;
+                try {
+                    $this->transport->write($frame)->await();
+                } catch (\Throwable $retryError) {
+                    throw $this->secondWriteFailure($generation, $retryError);
+                }
             }
 
             return;
@@ -2840,7 +2874,8 @@ final class NatsConnection
      *     of its own, and the frame is accepted, or refused, in that recovery's claim, right as it leaves Open and
      *     before any listener or log call ({@see claimRecoveryForFailedPublish()}).
      *   - Open on a newer connection: that connection is healthy and left alone; the frame gets the single direct
-     *     retry it got before, and a failure of that write fails the publish.
+     *     retry it got before, after the same look for a closed socket as the first write. When that fails too, the
+     *     frame is routed again by the state, as after any failed write on that connection (#471).
      *   - Connecting for a connect() of the application's, with no reconnect: refused, since the frame would wait in
      *     a buffer that nothing flushes.
      *
@@ -2895,7 +2930,15 @@ final class NatsConnection
             }
 
             if ($this->connectionGeneration !== $generation) {
-                $this->transport->write($frame)->await();
+                $generation = $this->connectionGeneration;
+                try {
+                    $this->failIfThePeerHasClosed();
+                    $this->transport->write($frame)->await();
+                } catch (\Throwable $retryError) {
+                    $writeError = $retryError;
+
+                    continue;
+                }
 
                 return;
             }
@@ -6455,6 +6498,8 @@ final class NatsConnection
      * @param bool $duringDrainDelivery Whether the frame may go out on a connection a drain() holds while that drain
      *        still delivers (a request's, #213). A write that fails on such a connection is not retried: close-intent
      *        forbids the reconnect, and {@see recoverAfterFailedWrite()} fails it, the drain closing the connection.
+     *        When the write on the connection that follows a failed one fails too, it fails with what
+     *        {@see secondWriteFailure()} returns (#471).
      * @return int|null The {@see $connectionGeneration} of the connection the frame went out on, or null when
      *         $makeFrame had nothing to send.
      */
@@ -6503,7 +6548,7 @@ final class NatsConnection
 
             [$generation, $writeError] = $failure;
             if ($attempt === 1) {
-                throw $writeError;
+                throw $this->secondWriteFailure($generation, $writeError);
             }
 
             $this->recoverAfterFailedWrite($generation, $writeError, $budget, $issuedDuringRecovery, $duringDrainDelivery);
