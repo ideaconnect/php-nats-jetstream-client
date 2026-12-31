@@ -50,6 +50,14 @@ of the next release that names the release and the entry it corrects.
   runs during a `drain()` no longer catches this failure: catch `ConnectionException` or `NatsThrowable`. The old error
   is `getPrevious()`.
 
+### Testing & CI
+
+- `[docs]` `testAnOmittedWireHeartbeatAlsoDisablesTheLocalMissTimer` and
+  `testTheWireExpiryFitsTheRemainingBudgetWithoutTheOldCutoff` could fail on a busy machine (#479). Each set the timer
+  that releases the reconnect before it issued the pull, so a pause between the two sent the pull too early. The pull
+  now goes first. The heartbeat test could send too late as well: it now asks for a 500 ms heartbeat with nothing
+  answering, which gives its send 1 s of room instead of 0.2 s. The client is unchanged.
+
 ## [2.52.23] - 2026-12-31
 
 ### Fixed
