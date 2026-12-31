@@ -66,6 +66,7 @@ final class PullConsumerConnectionEndingFrameTest extends TestCase
     private const STALE_CONNECTION = "-ERR 'Stale Connection'\r\n";
     private const STALE_CONNECTION_ERROR = "Server sent error frame: 'Stale Connection'";
     private const PONG_FAILURE = 'a PING whose PONG write fails';
+    private const PONG_FAILURE_ERROR = 'Connection lost: the socket did not take the PONG';
 
     protected function tearDown(): void
     {
@@ -79,7 +80,7 @@ final class PullConsumerConnectionEndingFrameTest extends TestCase
             'EOF' => 'Socket closed by peer (EOF)',
             "-ERR 'Stale Connection'" => self::STALE_CONNECTION_ERROR,
             "-ERR 'User Authentication Expired'" => "Server sent error frame: 'User Authentication Expired'",
-            self::PONG_FAILURE => 'The connection is gone',
+            self::PONG_FAILURE => self::PONG_FAILURE_ERROR,
         ];
         foreach ($endings as $ending => $reported) {
             yield $ending . ', nothing buffered' => [$ending, false, $reported];
@@ -669,8 +670,8 @@ final class PullConsumerConnectionEndingFrameTest extends TestCase
      * up later ends the run as after an EOF instead, with the reconnect's error,
      * testAReconnectThatGivesUpAfterThePumpReadStoppedWaitingEndsTheRunAsAfterAnEof). The pull holds m-1 when a fatal
      * -ERR, or a PING whose PONG write fails, ends the connection: the handler gets m-1, handle() throws the frame's
-     * error, the ConnectionException of the -ERR or the TransportClosedException of the failed write, the run pulled
-     * once, and the engine reports nothing, since the run throws the error.
+     * error, the ConnectionException of the -ERR or of the failed write (the write's own error its previous one), the
+     * run pulled once, and the engine reports nothing, since the run throws the error.
      */
     #[DataProvider('runsThatEndAtTheFrame')]
     public function testARunThatCannotGoOnPastTheFrameStillHandsOverAndThrowsItsError(string $run, string $ending): void
@@ -701,12 +702,13 @@ final class PullConsumerConnectionEndingFrameTest extends TestCase
         self::endTheConnection($transport, $ending);
         [$processed, $error] = self::settle($handling);
 
-        [$class, $message] = $ending === self::PONG_FAILURE
-            ? [TransportClosedException::class, 'The connection is gone']
-            : [ConnectionException::class, self::STALE_CONNECTION_ERROR];
+        $message = $ending === self::PONG_FAILURE ? self::PONG_FAILURE_ERROR : self::STALE_CONNECTION_ERROR;
         self::assertNull($processed, 'the run fails');
-        self::assertInstanceOf($class, $error, sprintf('handle() threw %s', self::describe($error)));
+        self::assertInstanceOf(ConnectionException::class, $error, sprintf('handle() threw %s', self::describe($error)));
         self::assertSame($message, $error->getMessage());
+        if ($ending === self::PONG_FAILURE) {
+            self::assertInstanceOf(TransportClosedException::class, $error->getPrevious());
+        }
         self::assertSame(['m-1'], $handled->getArrayCopy(), 'the handler got what the pull held before handle() threw');
         self::assertSame([0], $server->epochs, 'one pull, on the first connection');
         self::assertSame(match ($run) {
@@ -915,7 +917,7 @@ final class PullConsumerConnectionEndingFrameTest extends TestCase
     {
         yield 'an EOF, the control' => ['EOF', 'Socket closed by peer (EOF)'];
         yield "-ERR 'Stale Connection'" => ["-ERR 'Stale Connection'", self::STALE_CONNECTION_ERROR];
-        yield self::PONG_FAILURE => [self::PONG_FAILURE, 'The connection is gone'];
+        yield self::PONG_FAILURE => [self::PONG_FAILURE, self::PONG_FAILURE_ERROR];
     }
 
     /**

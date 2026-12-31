@@ -40,6 +40,30 @@ of the next release that names the release and the entry it corrects.
   close over TCP, TLS and WebSocket, and that no byte the check takes is lost, reordered or kept for another
   connection. `tests/Support/LoopbackNatsServer.php` also records the `PONG`s it receives.
 
+## [2.52.20] - 2026-12-31
+
+### Fixed
+
+- `[bugfix]` A server `PING` whose `PONG` the socket would not take failed the call whose read brought it with Amp's
+  `StreamException`, which `catch (NatsThrowable)` does not catch (#470). The first call after a server restart meets
+  this on a connection that sat idle for a few seconds: `request()`, `requestMany()`, `flush()`, `rtt()`, a Key/Value
+  `get()` or a JetStream `publish()`. The call now fails with a `ConnectionException`, `Connection lost: the socket did
+  not take the PONG`, with the socket's error as its previous one.
+- `[bugfix]` Under `resendJetStreamPublishOnReconnect`, a JetStream `publish()` with a `msgId` failed that way instead
+  of going out again. It is now written once more on the new connection (#470).
+- `[bugfix]` `requestMany()` and `fetchBatch()` (and so `fetchNext()`) lost the replies or messages they had received
+  when that happened, and `request()` lost a reply that came in the same read as the `PING`. They now return them (#470).
+
+### Upgrade notes
+
+- Code that catches `Amp\ByteStream\StreamException` around these calls no longer catches this failure: catch
+  `ConnectionException` or `NatsThrowable`. What the transport's write threw, a `TransportClosedException` from your own
+  transport included, is now `getPrevious()`.
+- A failed `PONG` that a request goes on past, because its reply is in or its publish goes out again, goes to the
+  `errorListener` and the logger.
+- A publish that goes out again waits for the reconnect within its own timeout, and throws a `TimeoutException` when
+  that runs out first.
+
 ## [2.52.19] - 2026-12-30
 
 ### Fixed

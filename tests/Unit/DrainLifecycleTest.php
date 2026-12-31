@@ -1479,7 +1479,7 @@ final class DrainLifecycleTest extends TestCase
 
         self::assertLessThan(2.0, $this->secondsSince($start));
         self::assertSame(ConnectionState::Closed, $connection->state());
-        self::assertSame(['Simulated write failure'], $recorder->errors, 'reported once');
+        self::assertSame(['Connection lost: the socket did not take the PONG'], $recorder->errors, 'reported once');
     }
 
     /**
@@ -1520,7 +1520,11 @@ final class DrainLifecycleTest extends TestCase
 
         self::assertLessThan(1.0, $this->secondsSince($start));
         self::assertSame(ConnectionState::Closed, $client->state());
-        self::assertSame(['The connection is gone'], $recorder->errorsContaining('The connection is gone'), 'reported once');
+        self::assertSame(
+            ['Connection lost: the socket did not take the PONG'],
+            $recorder->errorsContaining('did not take the PONG'),
+            'reported once',
+        );
         $run->await(new TimeoutCancellation(3));
     }
 

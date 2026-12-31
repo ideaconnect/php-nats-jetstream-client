@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use Amp\ByteStream\StreamException;
 use Amp\CancelledException;
 use Amp\TimeoutCancellation;
 use IDCT\NATS\Connection\Enum\ConnectionEvent;
@@ -11,6 +12,8 @@ use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\Enum\SlowConsumerPolicy;
 use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
+use IDCT\NATS\Core\NatsClient;
+use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\SlowConsumerException;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
@@ -20,6 +23,7 @@ use IDCT\NATS\Transport\TransportClosedException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
+use function Amp\async;
 use function Amp\delay;
 
 /**
@@ -38,6 +42,8 @@ final class ConnectionEndingFrameTest extends TestCase
     use ReconnectScenarios;
 
     private const STALE = "-ERR 'Stale Connection'\r\n";
+
+    private const PONG_FAILED = 'Connection lost: the socket did not take the PONG';
 
     protected function tearDown(): void
     {
@@ -235,24 +241,153 @@ final class ConnectionEndingFrameTest extends TestCase
     }
 
     /**
-     * A PONG the socket will not take ends the connection too. The read fails with the socket's error, as
-     * before, but the connection no longer stays Open on that socket.
+     * A PONG the socket will not take ends the connection too. The read fails with a ConnectionException, the
+     * socket's error its previous one, and the connection no longer stays Open on that socket.
      */
     public function testServerPingWhosePongWriteFailsClosesTheConnectionWithReconnectOff(): void
     {
         $transport = new ReconnectingTransport();
         $connection = $this->connectWithReconnectOff($transport, new LifecycleRecorder());
-        $transport->failNextWriteContaining('PONG');
+        $socketError = new StreamException('Broken pipe');
+        $transport->failNextWriteContaining('PONG', $socketError);
         $transport->pushFrame("PING\r\n");
 
         try {
             $connection->processIncoming()->await();
-            self::fail('expected TransportClosedException');
-        } catch (TransportClosedException $e) {
-            self::assertSame('The connection is gone', $e->getMessage());
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertSame(self::PONG_FAILED, $e->getMessage());
+            self::assertSame($socketError, $e->getPrevious());
         }
 
         self::assertSame(ConnectionState::Closed, $connection->state());
+    }
+
+    /** @return iterable<string, array{string, bool}> */
+    public static function operationsWhoseReadBringsAPing(): iterable
+    {
+        foreach (['request', 'requestMany', 'flush', 'rtt', 'processIncoming'] as $operation) {
+            yield $operation . ', reconnect on' => [$operation, true];
+            yield $operation . ', reconnect off' => [$operation, false];
+        }
+    }
+
+    /**
+     * The socket takes no PONG any more and says so with Amp's StreamException, which is not a NatsThrowable (#470):
+     * each operation fails with a ConnectionException that carries it, so a caller's catch of the library's errors
+     * holds. It used to fail with the StreamException itself. The connection recovers, or closes with reconnect off.
+     */
+    #[DataProvider('operationsWhoseReadBringsAPing')]
+    public function testAPongTheSocketWouldNotTakeFailsTheOperationWithAConnectionException(string $operation, bool $reconnect): void
+    {
+        $transport = new ReconnectingTransport();
+        $connection = $reconnect ? $this->connect($transport) : $this->connectWithReconnectOff($transport, new LifecycleRecorder());
+        $socketError = new StreamException('Broken pipe');
+        $transport->failNextWriteContaining('PONG', $socketError);
+        if ($operation === 'request' || $operation === 'requestMany') {
+            $transport->responder = static fn(): array => ["PING\r\n"];
+        } else {
+            $transport->pushFrame("PING\r\n");
+        }
+
+        $failure = null;
+        try {
+            match ($operation) {
+                'request' => $connection->request('svc', 'one')->await(),
+                'requestMany' => $connection->requestMany('svc', 'one')->await(),
+                'flush' => $connection->flush()->await(),
+                'rtt' => $connection->rtt()->await(),
+                default => $connection->processIncoming()->await(),
+            };
+        } catch (\Throwable $e) {
+            $failure = $e;
+        }
+
+        self::assertInstanceOf(ConnectionException::class, $failure, $failure === null ? 'no failure' : $failure::class . ': ' . $failure->getMessage());
+        self::assertSame(self::PONG_FAILED, $failure->getMessage());
+        self::assertSame($socketError, $failure->getPrevious());
+        self::assertSame($reconnect ? ConnectionState::Open : ConnectionState::Closed, $connection->state());
+        self::assertSame($reconnect ? 1 : 0, $transport->epoch());
+    }
+
+    /** @return iterable<string, array{string, bool}> */
+    public static function collectionsWithOneMessageBeforeThePing(): iterable
+    {
+        foreach (['requestMany', 'fetchBatch'] as $operation) {
+            yield $operation . ', reconnect on' => [$operation, true];
+            yield $operation . ', reconnect off' => [$operation, false];
+        }
+    }
+
+    /**
+     * A collection that has received a message returns it when the PONG fails, as for any connection that went
+     * (#196). Both catch only ConnectionException, so the socket's own error went past them and the message was
+     * lost (#470).
+     */
+    #[DataProvider('collectionsWithOneMessageBeforeThePing')]
+    public function testACollectionReturnsWhatItReceivedWhenThePongFails(string $operation, bool $reconnect): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->own(new NatsClient(
+            new NatsOptions(connectTimeoutMs: 500, requestTimeoutMs: 2_000, reconnectEnabled: $reconnect, reconnectDelayMs: 5, pingIntervalSeconds: 0),
+            $transport,
+        ));
+        $this->opened[] = $client;
+        $client->connect()->await();
+        $transport->failNextWriteContaining('PONG', new StreamException('Broken pipe'));
+        // The message and, behind it, the server's PING, in one read. A reply to requestMany() goes to its reply
+        // subject; a fetched message keeps the stream's subject.
+        $transport->responder = static fn(string $subject, ?string $replyTo): array => [
+            ReconnectingTransport::msgFrame(
+                $operation === 'requestMany' ? (string) $replyTo : 'orders.created',
+                (int) $transport->sidFor((string) $replyTo),
+                'm-1',
+            ) . "PING\r\n",
+        ];
+
+        $messages = $operation === 'requestMany'
+            ? $client->requestMany('svc', 'one', maxResponses: 2)->await()
+            : $client->jetStream()->fetchBatch('ORDERS', 'worker', 2)->await();
+
+        self::assertSame(['m-1'], array_map(static fn(NatsMessage $message): string => $message->payload, $messages));
+    }
+
+    /**
+     * The application's own read while drain() runs: its PONG fails with the same ConnectionException, and the
+     * drain, which closes the connection anyway, ends Closed without a reconnect.
+     */
+    public function testAPongTheSocketWouldNotTakeFailsTheApplicationsReadDuringADrain(): void
+    {
+        $transport = new ReconnectingTransport();
+        $connection = $this->connect($transport);
+        $connection->subscribe('orders', static function (): void {})->await();
+        $read = async(static fn(): int => $connection->processIncoming()->await());
+        // The application's read is the one on the socket when the drain starts.
+        delay(0.05);
+        $socketError = new StreamException('Broken pipe');
+        $transport->answerPings = false;
+        $transport->failNextWriteContaining('PONG', $socketError);
+        $transport->afterWrite = static function (string $bytes) use ($transport): void {
+            if (str_contains($bytes, "PING\r\n")) {
+                $transport->afterWrite = null;
+                $transport->pushFrame("PING\r\n");
+            }
+        };
+        $drain = $connection->drain();
+
+        $failure = null;
+        try {
+            $read->await(new TimeoutCancellation(5));
+        } catch (\Throwable $e) {
+            $failure = $e;
+        }
+        $drain->await(new TimeoutCancellation(5));
+
+        self::assertInstanceOf(ConnectionException::class, $failure, $failure === null ? 'no failure' : $failure::class . ': ' . $failure->getMessage());
+        self::assertSame(self::PONG_FAILED, $failure->getMessage());
+        self::assertSame($socketError, $failure->getPrevious());
+        self::assertSame(ConnectionState::Closed, $connection->state());
+        self::assertCount(1, $transport->connectCalls, 'no reconnect dial');
     }
 
     /** @return iterable<string, array{string, string}> */
@@ -320,14 +455,15 @@ final class ConnectionEndingFrameTest extends TestCase
             }
         }
 
+        self::assertInstanceOf(ConnectionException::class, $failure, $failure === null ? 'no failure' : $failure::class . ': ' . $failure->getMessage());
         if ($order === 'ping first') {
-            self::assertInstanceOf(TransportClosedException::class, $failure, $failure === null ? 'no failure' : $failure::class . ': ' . $failure->getMessage());
-            self::assertSame('The connection is gone', $failure->getMessage());
+            self::assertSame(self::PONG_FAILED, $failure->getMessage());
+            self::assertInstanceOf(TransportClosedException::class, $failure->getPrevious());
+            self::assertSame('The connection is gone', $failure->getPrevious()->getMessage());
             self::assertNotSame([], $recorder->errorsContaining('Stale Connection'), 'the -ERR is reported');
         } else {
-            self::assertInstanceOf(ConnectionException::class, $failure, $failure === null ? 'no failure' : $failure::class . ': ' . $failure->getMessage());
             self::assertSame("Server sent error frame: 'Stale Connection'", $failure->getMessage());
-            self::assertContains('The connection is gone', $recorder->errors, "the PONG's failure is reported");
+            self::assertContains(self::PONG_FAILED, $recorder->errors, "the PONG's failure is reported");
         }
         self::assertSame(ConnectionState::Closed, $connection->state());
         self::assertSame(1, $recorder->closedEvents(), 'closed once');

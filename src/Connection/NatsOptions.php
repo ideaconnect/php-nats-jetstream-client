@@ -184,7 +184,8 @@ final class NatsOptions
       *        `duplicate` is true. A `409 duplicate message id is in process` (err_code 10158, NATS 2.11+) answering
       *        that second frame is not the outcome: the first frame is still being stored, and the publish waits
       *        for its ack. Only a reconnect triggers it, never a slow reply. With {@see $waitForReconnect} off, a
-      *        publish whose read notices the lost connection still fails at once with "Connection is not open".
+      *        publish whose read notices the lost connection still fails at once, with "Connection is not open", or
+      *        with "Connection lost: the socket did not take the PONG" when it noticed by a PONG it could not write.
       *        Publishes without a `$msgId`, plain requests, JetStream API calls, atomic batches and Key/Value or
       *        Object Store writes are never sent again. The stream's `duplicate_window` must be longer than the
       *        request timeout (the 2-minute default is). On a NATS 2.10 cluster a new stream leader can take a
