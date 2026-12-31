@@ -18,6 +18,28 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` An `ack()`, a `nak()` or a `publish()` was lost without an error when the server restarted while nothing
+  read the connection, although 2.28.0 (#252) was to end that (#469). The check made before such a write missed the
+  server's close when anything was unread in front of it. That is the normal state of an idle connection: nats-server
+  sends its first `PING` about 2 s after the connect, and a heartbeat's `PONG` can stay behind it. So since 2.28.0 the
+  check has missed a stop from about 2 s after the connect on, and over TLS and WebSocket every clean stop, because the
+  `close_notify` or the Close frame is always in front. An unread `PING`, `PONG` or `INFO` no longer hides the close.
+  The frame goes out on the next connection, and with reconnect off the write fails with `Reconnect is disabled`.
+- `[bugfix]` Over TLS, a close without a `close_notify` counted as "nothing left to read" while the rest of a message was
+  still in OpenSSL's buffer, and a write then gave that message up with the connection (#469). It is now read first.
+- Known limit: a close behind an unread delivery or `-ERR` is still found only by the next read, and a frame written
+  before that is lost (#472). The same holds for a `+OK`, which the server sends with `verbose` on.
+
+### Testing & CI
+
+- `[docs]` `PeerClosedBeforeWriteTest` grew from 18 to 71 cases (#469): what may and what may not stand in front of a
+  close over TCP, TLS and WebSocket, and that no byte the check takes is lost, reordered or kept for another
+  connection. `tests/Support/LoopbackNatsServer.php` also records the `PONG`s it receives.
+
 ## [2.52.19] - 2026-12-30
 
 ### Fixed
