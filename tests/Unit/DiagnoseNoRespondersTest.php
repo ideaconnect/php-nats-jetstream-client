@@ -183,9 +183,9 @@ final class DiagnoseNoRespondersTest extends TestCase
 
     /**
      * With reconnect, a question whose write meets a dead socket, and whose write on the connection that follows fails
-     * too, ends with the transport's own error (TransportClosedException here, Amp's StreamException on a real socket),
-     * which is not a NatsException. The diagnosis still returns a cause: the connection the pull came on is gone. It
-     * used to throw that error.
+     * too, ends with a ConnectionException that carries the transport's error (#471). The diagnosis returns a cause:
+     * the connection the pull came on is gone. It used to throw the transport's error. The second failure starts
+     * another reconnect, so the last two assertions hold only until that one has dialled.
      */
     public function testAQuestionWhoseWriteFailsOnTheNewConnectionTooIsServerGoingAway(): void
     {

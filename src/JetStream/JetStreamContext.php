@@ -3372,10 +3372,9 @@ final class JetStreamContext
             try {
                 $answer = $question->await();
             } catch (\Exception $failure) {
-                // The question ended unanswered: with the connection's exception, the request's timeout, its inbox
-                // refused, or a write that failed on the new connection too (the raw transport error then). The
-                // server had no responder for the question either when it says so: JetStream is not there to
-                // answer it.
+                // The question ended unanswered: with the connection's exception (a write that failed on the new
+                // connection too included), the request's timeout, or its inbox refused. The server had no responder
+                // for the question either when it says so: JetStream is not there to answer it.
                 if ($failure instanceof PermissionViolationException) {
                     return $this->watchTheConnectionUntil($generation, $questionTime);
                 }
