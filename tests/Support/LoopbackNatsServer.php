@@ -47,6 +47,12 @@ final class LoopbackNatsServer
     /** @var Future<void> */
     private Future $serving;
 
+    /** Whether an INFO follows the first PONG of each connection, in one write, as nats-server sends it from 2.12 on. */
+    public bool $infoAfterFirstPong = false;
+
+    /** The latest connection (counted from 0) that got its first PONG. */
+    private int $lastGreeted = -1;
+
     /** @param string|null $certificateFile The certificate and key it upgrades connections with; null without TLS. */
     private function __construct(private readonly ServerSocket $server, private readonly ?string $certificateFile)
     {
@@ -180,7 +186,9 @@ final class LoopbackNatsServer
             $inbound = substr($inbound, $skip);
 
             if ($op === 'PING') {
-                $peer->write("PONG\r\n");
+                $first = $connection > $this->lastGreeted;
+                $this->lastGreeted = max($this->lastGreeted, $connection);
+                $peer->write("PONG\r\n" . ($first && $this->infoAfterFirstPong ? self::INFO : ''));
             } elseif ($op === 'PONG') {
                 $this->pongs[] = $connection;
             } elseif ($op === 'SUB') {

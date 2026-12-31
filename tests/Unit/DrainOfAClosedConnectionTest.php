@@ -101,6 +101,58 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
+     * A handler that waits for a reply, as ackSync() does, gets it: the messages are handed over once the reconnect is
+     * over. From nats-server 2.12 on an INFO follows the first PONG, and the handlers used to run right behind it,
+     * inside the reconnect that their requests waited for. Without a drain as well, after a publish() that found the
+     * close.
+     */
+    #[DataProvider('callsThatFindTheClose')]
+    public function testAHandlerThatWaitsForAReplyGetsItAfterTheReconnect(bool $drain): void
+    {
+        /** @var list<string> $replies */
+        $replies = [];
+        [$server, $client] = $this->connected(handler: static function (NatsMessage $message, NatsClient $client) use (&$replies): void {
+            $replies[] = $client->request('confirm.' . $message->payload, 'x', 1_000)->await()->payload;
+        });
+        $server->infoAfterFirstPong = true;
+        $answers = async(function () use ($server): void {
+            foreach (['m1', 'm2'] as $payload) {
+                $request = null;
+                $this->waitUntil(static function () use ($server, $payload, &$request): bool {
+                    foreach ($server->published() as [, $line]) {
+                        $parts = explode(' ', $line);
+                        $request = $parts[1] === 'confirm.' . $payload ? $parts[2] : $request;
+                    }
+
+                    return $request !== null;
+                });
+                $sid = $server->sidFor(substr((string) $request, 0, (int) strrpos((string) $request, '.')) . '.*');
+                self::assertNotNull($sid);
+                $server->send(ReconnectingTransport::msgFrame((string) $request, $sid, 'ok ' . $payload));
+            }
+        });
+        $answers->ignore();
+        $this->closeBehind($server, $this->msg('m1') . $this->msg('m2'));
+
+        $call = $drain ? $client->drain() : $client->publish('orders', 'x');
+        $call->await(new TimeoutCancellation(self::WATCHDOG));
+        $this->waitUntil(static function () use (&$replies): bool {
+            return count($replies) === 2;
+        });
+
+        self::assertSame(['ok m1', 'ok m2'], $replies);
+        self::assertSame([], $this->errors);
+        $answers->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function callsThatFindTheClose(): iterable
+    {
+        yield 'drain()' => [true];
+        yield 'publish()' => [false];
+    }
+
+    /**
      * A client that may not reconnect, or not wait for it, gets the messages all the same: the application asked for
      * them, and a core message exists nowhere else. The acks fail, with an error of this library.
      */

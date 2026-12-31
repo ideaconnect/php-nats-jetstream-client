@@ -33,6 +33,10 @@ of the next release that names the release and the entry it corrects.
   its write failed (#480): Amp's `StreamException`, say, which `catch (NatsThrowable)` does not catch. It now fails with
   a `ConnectionException`, `Connection lost during the drain: the publish was not sent`, with that error as its previous
   one.
+- `[bugfix]` After a reconnect to nats-server 2.12 or later, a handler that waited for a reply, an `ackSync()` say, timed
+  out when its message had come from the previous connection (#477): the handler ran inside the reconnect that its
+  request waited for, and the reconnect took that much longer. Such messages are now handed over once the reconnect is
+  over.
 - `[bugfix]` A loop of `processIncoming()` beside a `drain()` whose connection was gone kept the event loop from running
   any timer, so a handler that waited never went on and the drain never ended (#477).
 

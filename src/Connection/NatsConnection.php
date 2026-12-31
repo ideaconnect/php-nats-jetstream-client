@@ -7473,7 +7473,13 @@ final class NatsConnection
                 $dispatchError = $e;
             }
 
-            $this->deliverReportingFailures();
+            // A reconnect delivers once it is over ({@see recoverConnection()}): what the previous connection left
+            // is queued as well, and a handler that waits for a reply, an ackSync() say, waits for this reconnect,
+            // which waited for the handler. Every server from 2.12 on sends an INFO here. An attempt that fails
+            // delivers all the same: it may be the last one (#157).
+            if ($this->reconnecting === null || $dispatchError !== null) {
+                $this->deliverReportingFailures();
+            }
 
             if ($dispatchError !== null) {
                 throw $dispatchError;
