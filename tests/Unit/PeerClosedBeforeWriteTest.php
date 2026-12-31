@@ -6,6 +6,7 @@ namespace IDCT\NATS\Tests\Unit;
 
 use Amp\ByteStream\PendingReadError;
 use Amp\CancelledException;
+use Amp\DeferredFuture;
 use Amp\Future;
 use Amp\Socket\BindContext;
 use Amp\Socket\Certificate;
@@ -229,7 +230,8 @@ final class PeerClosedBeforeWriteTest extends TestCase
 
     /**
      * The socket transport's check on a real loopback socket: false with no socket, on an idle one and while the peer's
-     * bytes wait unread, which the next read still gets; true once the peer has closed; false again after close().
+     * bytes wait unread, which the next read still gets; true once the peer has closed, also when a read has met the end;
+     * false again after close().
      */
     public function testTheSocketTransportSeesAPeerCloseWithNothingLeftUnread(): void
     {
@@ -246,6 +248,9 @@ final class PeerClosedBeforeWriteTest extends TestCase
         $peer->close();
         $this->waitUntil(static fn(): bool => $transport->peerClosed());
         self::assertTrue($transport->peerClosed(), 'asking again changes nothing');
+
+        self::assertSame('', self::readToTheEnd($transport));
+        self::assertTrue($transport->peerClosed(), 'a read has met the end, and the socket would still take a write');
 
         $transport->close()->await();
         self::assertFalse($transport->peerClosed(), 'closed on our side: no socket');
@@ -841,6 +846,8 @@ final class PeerClosedBeforeWriteTest extends TestCase
         self::assertFalse($transport->peerClosed(), 'an idle socket');
         $peer->close();
         $this->waitUntil(static fn(): bool => $transport->peerClosed());
+        self::assertSame('', self::readToTheEnd($transport));
+        self::assertTrue($transport->peerClosed(), 'a read has met the end, and the socket would still take a write');
 
         $socket->setValue($transport, new WedgedWriteSocket());
         self::assertFalse($transport->peerClosed(), 'a socket without a stream resource cannot tell');
@@ -862,6 +869,44 @@ final class PeerClosedBeforeWriteTest extends TestCase
 
         self::assertSame([[1, 'PUB $JS.ACK.ORDERS.worker.1.1.1.0.0 4']], $server->published());
         self::assertSame(2, $server->connections());
+    }
+
+    /**
+     * A read has met the close, and the error listener that hears of it suspends: the connection is still Open, on a
+     * socket that takes a write and loses it. A publish made then goes out on the next connection. It used to resolve with
+     * its message lost.
+     */
+    public function testAPublishMadeWhileTheErrorListenerHearsOfTheCloseGoesOutOnTheNextConnection(): void
+    {
+        /** @var list<string> $heard */
+        $heard = [];
+        $listener = new DeferredFuture();
+        $this->resources()->onRelease(static function () use ($listener): void {
+            if (!$listener->isComplete()) {
+                $listener->complete();
+            }
+        }, 'the error listener');
+        [$server, $client] = $this->connectedToLoopbackServer(errorListener: static function (\Throwable $error) use (&$heard, $listener): void {
+            $heard[] = $error->getMessage();
+            $listener->getFuture()->await();
+        });
+        $read = async(static fn(): int => $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await());
+        $read->ignore();
+        delay(0.02);
+        $server->closeClient();
+        $this->waitUntil(static function () use (&$heard): bool {
+            return $heard !== [];
+        });
+        self::assertSame(ConnectionState::Open, $client->state());
+
+        $client->publish('orders', 'x')->await(new TimeoutCancellation(self::WATCHDOG));
+        $this->waitUntil(static fn(): bool => $server->published() !== []);
+        $listener->complete();
+        $read->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame([[1, 'PUB orders 1']], $server->published());
+        self::assertSame(2, $server->connections());
+        self::assertSame(['Socket closed by peer (EOF)'], $heard);
     }
 
     /**
@@ -916,9 +961,10 @@ final class PeerClosedBeforeWriteTest extends TestCase
     /**
      * A client connected over AmpSocketTransport to a loopback server, with nothing left unread.
      *
+     * @param (\Closure(\Throwable): void)|null $errorListener
      * @return array{LoopbackNatsServer, NatsClient}
      */
-    private function connectedToLoopbackServer(bool $reconnect = true): array
+    private function connectedToLoopbackServer(bool $reconnect = true, ?\Closure $errorListener = null): array
     {
         $server = LoopbackNatsServer::start();
         $this->teardowns[] = $server->close(...);
@@ -930,6 +976,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
             reconnectMaxDelayMs: 2,
             reconnectJitterMs: 0,
             pingIntervalSeconds: 0,
+            errorListener: $errorListener,
         );
         $client = $this->own(new NatsClient($options, new AmpSocketTransport($options)));
         $client->connect()->await();

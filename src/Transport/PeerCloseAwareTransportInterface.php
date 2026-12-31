@@ -33,8 +33,12 @@ interface PeerCloseAwareTransportInterface extends TransportInterface
      * waiting: a recovery reads until then. An implementation may still answer false when something a read has to
      * deliver stands in front of the close, as this interface asked up to 2.52.21; the write that asked is then lost.
      *
-     * The connection asks while it is open or draining, and once more as it recovers, or as a drain() whose flush failed
-     * gives it up, before it closes the socket. Never during a handshake.
+     * Stays true once a readLine() has met that end, until close(): the connection does not close the socket in the same
+     * moment - an error listener can suspend in between - and a write made then is as lost as one made before (#477).
+     * After close() there is no connection, and the answer is false.
+     *
+     * The connection asks while it is open or draining, and once more as it recovers, or as a drain() gives it up, before
+     * it closes the socket. Never during a handshake.
      */
     public function peerClosed(): bool;
 }

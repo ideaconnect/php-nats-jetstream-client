@@ -188,6 +188,38 @@ final class DrainOfAClosedConnectionTest extends TestCase
         }
     }
 
+    /**
+     * Such a client, and publishes made beside the drain, each one turn of the event loop later than the one before: none
+     * resolves. One of them comes when the drain's read has met the end of the socket and the drain has not closed it yet.
+     * That socket still takes a write, and the publish used to say so, its message lost.
+     */
+    #[DataProvider('clientsThatStayWithoutAConnection')]
+    public function testNoPublishMadeBesideTheDrainIsLostInTheClosedSocket(bool $tls, bool $reconnect, int $attempts, bool $wait): void
+    {
+        [$server, $client] = $this->connected($tls, $reconnect, $attempts, $wait);
+        $this->closeBehind($server, $this->msg('m1') . $this->msg('m2'));
+
+        $drain = $client->drain();
+        $publishes = [];
+        for ($turns = 0; $turns < 10; $turns++) {
+            $publishes[] = async(static function () use ($client, $turns): void {
+                for ($turn = 0; $turn < $turns; $turn++) {
+                    delay(0);
+                }
+
+                $client->publish('orders', 'x')->await();
+            });
+        }
+
+        [$failures, $resolved] = Future\awaitAll($publishes, new TimeoutCancellation(self::WATCHDOG));
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame([], array_keys($resolved), 'the turns after which a publish resolved');
+        self::assertContainsOnlyInstancesOf(ConnectionException::class, $failures);
+        self::assertSame(['m1', 'm2'], $this->got);
+        self::assertSame([], $server->published());
+    }
+
     /** The drain goes on once the reconnect is over, while the Reconnected listener still runs. */
     public function testTheDrainDoesNotWaitForTheReconnectedListener(): void
     {

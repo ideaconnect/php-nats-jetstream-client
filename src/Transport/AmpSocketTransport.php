@@ -208,8 +208,8 @@ final class AmpSocketTransport implements TlsAwareTransportInterface, Cancellabl
     /**
      * Whether the server has closed the socket, whatever stands unread in front of the close
      * ({@see PeerCloseAwareTransportInterface}). What the check takes from the socket to find out, the next
-     * {@see readLine()} calls return first. False with no socket, with more than 4 MiB in front of the close, and while
-     * a read waits for the bytes that have come.
+     * {@see readLine()} calls return first. Still true once a read has met the close. False with no socket, with more
+     * than 4 MiB in front of the close, and while a read waits for the bytes that have come.
      */
     public function peerClosed(): bool
     {
