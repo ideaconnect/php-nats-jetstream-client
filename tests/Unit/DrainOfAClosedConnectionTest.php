@@ -559,6 +559,39 @@ final class DrainOfAClosedConnectionTest extends TestCase
         self::assertCount(1, $inner->connectCalls, 'nothing reconnects while the connection drains');
     }
 
+    /**
+     * The drain's own write has failed, over a transport that cannot tell whether the server has closed the socket: the
+     * drain closes it before it delivers, so that a publish made meanwhile fails instead of going into it.
+     */
+    public function testAPublishFailsOnceTheDrainsOwnWriteHasFailed(): void
+    {
+        $inner = new ReconnectingTransport();
+        $transport = new HeldFailingWriteTransport($inner);
+        $gate = new DeferredFuture();
+        $client = $this->client($this->options(), $transport);
+        $this->subscribe($client, static function () use ($gate): void {
+            $gate->getFuture()->await();
+        });
+        $inner->pushFrame($this->msg('m1'));
+        $read = async(static fn(): int => $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await());
+        $this->waitUntil(fn(): bool => $this->got !== []);
+        $transport->holdNextWriteContaining('UNSUB');
+
+        $drain = $client->drain();
+        $this->waitUntil(static fn(): bool => $transport->writeHeld());
+        $transport->failHeldWrite(new StreamException('Broken pipe'));
+        $this->waitUntil(static fn(): bool => !$inner->sessionLive());
+        $failure = self::failureOf($client->publish('orders', 'x'));
+        $gate->complete();
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+        $read->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertInstanceOf(ConnectionException::class, $failure);
+        self::assertSame(self::NOT_SENT, $failure->getMessage());
+        self::assertSame(['Broken pipe'], $this->errors);
+        self::assertSame(['Connected', 'Closed'], $this->events);
+    }
+
     /** The server closes the connection while it drains: a publish made then is not written into the closed socket. */
     public function testAPublishDuringTheDrainLooksForAClosedSocketBeforeItWrites(): void
     {

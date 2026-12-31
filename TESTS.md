@@ -372,6 +372,7 @@ drain() and drainSubscription() where they meet reconnects and closes, over the 
 - `testAReconnectThatGivesUpEndsTheDrain` - The one attempt allowed fails: the messages are reported as discarded, and the events end with one Closed.
 - `testAPublishWhoseWriteFailsDuringTheDrainFailsWithAConnectionException` - (Amp's StreamException / a TransportClosedException) The publish fails with a ConnectionException that carries the write's error, and nothing reconnects.
 - `testAPublishWhoseWriteFailsAsTheDrainBeginsFailsWithAConnectionException` - The publish's first write is held as the drain begins, then fails, and so does the write on the draining connection that follows it: the same exception, with the second write's error.
+- `testAPublishFailsOnceTheDrainsOwnWriteHasFailed` - The drain's UNSUB fails over a transport that cannot tell whether the server has closed the socket, while a handler waits: the drain closes the socket at once, and a publish made then fails that way.
 - `testAPublishDuringTheDrainLooksForAClosedSocketBeforeItWrites` - The server closes the connection while it drains: the publish fails that way, and nothing is written into the closed socket.
 - `testDrainSubscriptionHandsOverWhatStoodInFrontOfTheClose` - (TCP / TLS; one / two at once / `waitForReconnect` off) Both messages are handed over, each call reports the close it found, and there is one reconnect.
 - `testDrainSubscriptionWithReconnectOffReportsTheMessages` - With reconnect off the connection closes, and the two messages are reported as discarded.
