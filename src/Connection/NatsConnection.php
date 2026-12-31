@@ -2079,6 +2079,10 @@ final class NatsConnection
      * the budget runs out first, or the reconnect gives up, the drain winds down without a connection. A recovery with
      * nothing to reconnect for closes the connection without a dial ({@see nothingIsLeftForADrain()}).
      *
+     * The budget can run out while a Disconnected listener still holds the recovery up. Nothing has read the old socket
+     * then, and the drain reads it here: what stood there is counted, and the first message handed over, as after a
+     * reconnect that took too long. Once the recovery has begun to dial, it has read that socket itself.
+     *
      * Does nothing for a client that may not reconnect, or not wait for it: {@see unsubscribeAndFlushForDrain()} looks
      * then, and the messages are handed over without a connection.
      */
@@ -2096,6 +2100,12 @@ final class NatsConnection
                 $this->recoverAfterFailedOperationRead($generation, $peerClosed, $this->remainingBudgetCancellation($drainDeadline));
             } catch (\Throwable) {
                 // The budget ran out, or the reconnect gave up and said so: the drain winds down without a connection.
+                if ($this->connectionGeneration === $generation) {
+                    // Stopped first: reading can suspend, and a recovery that dialled meanwhile would leave this read
+                    // on the new socket.
+                    $this->setCloseIntent();
+                    $this->queueTheServersLastFrames();
+                }
             }
         }
     }

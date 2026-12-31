@@ -408,6 +408,83 @@ final class DrainOfAClosedConnectionTest extends TestCase
         self::assertSame(['Connected', 'Disconnected', 'Closed'], $this->events);
     }
 
+    /**
+     * A Disconnected listener that takes longer than the drain's budget holds the reconnect up before it has read the old
+     * socket. The drain then reads it itself: the first message is handed over and the others are counted, where all of
+     * them went with the socket and nothing said so.
+     */
+    public function testADisconnectedListenerThatOutlastsTheBudgetDoesNotHideTheMessages(): void
+    {
+        [$server, $client] = $this->connected(
+            requestTimeoutMs: 200,
+            // The budget's timer can fire a moment before the deadline. The first message takes the drain past it.
+            handler: static function (): void {
+                delay(0.005);
+            },
+            onEvent: static function (ConnectionEvent $event): void {
+                if ($event === ConnectionEvent::Disconnected) {
+                    delay(0.4);
+                }
+            },
+        );
+        $this->closeBehind($server, $this->msg('m1') . $this->msg('m2') . $this->msg('m3'));
+
+        $client->drain()->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame(['m1'], $this->got);
+        self::assertSame(['drain deadline exceeded: 2 buffered message(s) were not delivered before close'], $this->errors);
+        self::assertSame(['Connected', 'Disconnected', 'Closed'], $this->events);
+        self::assertSame(1, $server->connections());
+    }
+
+    /**
+     * The same with an -ERR behind the messages, whose error listener suspends the drain in that read until the
+     * Disconnected listener is done. The reconnect must not dial then: the drain would read the new connection, and wait
+     * there for ever.
+     */
+    public function testAReconnectDoesNotDialWhileTheDrainReadsTheOldSocket(): void
+    {
+        [$server, $client] = $this->connected(
+            requestTimeoutMs: 200,
+            onEvent: static function (ConnectionEvent $event): void {
+                if ($event === ConnectionEvent::Disconnected) {
+                    delay(0.3);
+                }
+            },
+            onError: static function (string $error): void {
+                if ($error === self::STALE_REPORT) {
+                    delay(0.3);
+                }
+            },
+        );
+        $this->closeBehind($server, $this->msg('m1') . $this->msg('m2') . self::STALE);
+
+        $client->drain()->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame(['m1'], $this->got);
+        self::assertSame([self::STALE_REPORT, 'drain deadline exceeded: 1 buffered message(s) were not delivered before close'], $this->errors);
+        self::assertSame(['Connected', 'Disconnected', 'Closed'], $this->events);
+        self::assertSame(1, $server->connections());
+    }
+
+    /** A drain whose budget runs out while the reconnect dials leaves the socket alone: it is the new connection's. */
+    public function testADrainThatGivesUpOnADialDoesNotAskTheNewSocket(): void
+    {
+        [$transport, $client] = $this->connectedToScriptedServer(requestTimeoutMs: 200);
+        $transport->inner->holdNextDial();
+        $this->resources()->onRelease($transport->inner->releaseDial(...), 'the held reconnect dial');
+        $transport->closeUnread($this->msg('m1') . $this->msg('m2'));
+
+        $drain = $client->drain();
+        $this->waitUntil(static fn(): bool => count($transport->inner->connectCalls) === 2);
+        $asked = $transport->peerChecks;
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame($asked, $transport->peerChecks);
+        self::assertSame(['m1'], $this->got);
+        self::assertSame(['drain deadline exceeded: 1 buffered message(s) were not delivered before close'], $this->errors);
+    }
+
     /** A reconnect that gives up within the budget reports the messages, as it does without a drain, and ends the drain. */
     public function testAReconnectThatGivesUpEndsTheDrain(): void
     {
@@ -451,6 +528,35 @@ final class DrainOfAClosedConnectionTest extends TestCase
     {
         yield 'StreamException' => [StreamException::class];
         yield 'TransportClosedException' => [TransportClosedException::class];
+    }
+
+    /**
+     * The same for a publish whose first write was under way as the drain began: that write fails, the one that follows on
+     * the draining connection fails too, and the publish carries the second error.
+     */
+    public function testAPublishWhoseWriteFailsAsTheDrainBeginsFailsWithAConnectionException(): void
+    {
+        $inner = new ReconnectingTransport();
+        $transport = new HeldFailingWriteTransport($inner);
+        $client = $this->client($this->options(requestTimeoutMs: 200), $transport);
+        $this->subscribe($client, null);
+        $inner->answerPings = false;
+        $transport->holdNextWriteContaining('PUB orders');
+        $publish = $client->publish('orders', 'x');
+        $this->waitUntil(static fn(): bool => $transport->writeHeld());
+        $drain = $client->drain();
+        $this->waitUntil(static fn(): bool => $client->state() === ConnectionState::Draining);
+        $second = new StreamException('Broken pipe, again');
+        $inner->failNextWriteContaining('PUB orders', $second);
+
+        $transport->failHeldWrite(new StreamException('Broken pipe'));
+        $failure = self::failureOf($publish);
+
+        self::assertInstanceOf(ConnectionException::class, $failure);
+        self::assertSame(self::NOT_SENT, $failure->getMessage());
+        self::assertSame($second, $failure->getPrevious());
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+        self::assertCount(1, $inner->connectCalls, 'nothing reconnects while the connection drains');
     }
 
     /** The server closes the connection while it drains: a publish made then is not written into the closed socket. */
@@ -604,6 +710,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
      *
      * @param (\Closure(NatsMessage, NatsClient): void)|null $handler Called with each message of "in", once it is recorded.
      * @param (\Closure(ConnectionEvent): void)|null $onEvent
+     * @param (\Closure(string): void)|null $onError
      * @return array{LoopbackNatsServer, NatsClient}
      */
     private function connected(
@@ -613,13 +720,15 @@ final class DrainOfAClosedConnectionTest extends TestCase
         bool $wait = true,
         ?\Closure $handler = null,
         ?\Closure $onEvent = null,
+        ?\Closure $onError = null,
+        int $requestTimeoutMs = 10_000,
     ): array {
         if ($tls && !\extension_loaded('openssl')) {
             self::markTestSkipped('ext-openssl is required to generate the self-signed test certificate');
         }
 
         $server = $this->server = LoopbackNatsServer::start($tls);
-        $options = $this->options($server->url(), $reconnect, $attempts, $wait, onEvent: $onEvent);
+        $options = $this->options($server->url(), $reconnect, $attempts, $wait, $requestTimeoutMs, $onEvent, $onError);
         $client = $this->client($options, new AmpSocketTransport($options));
         $this->subscribe($client, $handler);
 
@@ -642,6 +751,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
     /**
      * @param int $requestTimeoutMs The drain's budget: by default far beyond {@see self::WATCHDOG}.
      * @param (\Closure(ConnectionEvent): void)|null $onEvent
+     * @param (\Closure(string): void)|null $onError Called with the message of each error, once it is recorded.
      */
     private function options(
         string $url = 'nats://127.0.0.1:4222',
@@ -650,6 +760,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
         bool $wait = true,
         int $requestTimeoutMs = 10_000,
         ?\Closure $onEvent = null,
+        ?\Closure $onError = null,
     ): NatsOptions {
         return new NatsOptions(
             servers: [$url],
@@ -661,8 +772,9 @@ final class DrainOfAClosedConnectionTest extends TestCase
             reconnectJitterMs: 0,
             pingIntervalSeconds: 0,
             tlsVerifyPeer: false,
-            errorListener: function (\Throwable $error): void {
+            errorListener: function (\Throwable $error) use ($onError): void {
                 $this->errors[] = $error->getMessage();
+                $onError?->__invoke($error->getMessage());
             },
             connectionListener: function (ConnectionEvent $event) use ($onEvent): void {
                 $this->events[] = $event->name;
