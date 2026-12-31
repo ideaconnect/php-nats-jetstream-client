@@ -4879,8 +4879,9 @@ final class JetStreamIntegrationTest extends TestCase
     /**
      * A plain ack() whose own write meets the dead socket - no heartbeat noticed it first - resolves while the server
      * still refuses connections, and reaches the server once it is back (#244): the reconnect flushes it, and the
-     * consumer, asked after a flush, has nothing waiting for an ack. The ack used to run the reconnect inline and
-     * resolve only once the server was back: through the Symfony Messenger transport, 103 s at the default policy.
+     * consumer then has nothing waiting for an ack. The server can answer a flush before it has recorded the ack, so
+     * the test asks again for up to 5 s (#475). The ack used to run the reconnect inline and resolve only once the
+     * server was back: through the Symfony Messenger transport, 103 s at the default policy.
      * A plain ack() is not a confirmation: ackSync() is the one that waits for the server to record it.
      */
     public function testAPlainAckWhoseWriteMeetsTheDeadSocketReachesTheRestoredServer(): void
@@ -4922,8 +4923,12 @@ final class JetStreamIntegrationTest extends TestCase
             $client->flush()->await(new TimeoutCancellation(5));
 
             self::assertSame(1, $client->statistics()->reconnects);
+            // The server records an ack after it has read it, which can be after it answered the flush (#475).
+            $this->waitFor(
+                static fn(): bool => ($adminJs->getConsumer($stream, $consumer)->await()->raw['num_ack_pending'] ?? null) === 0,
+                'the server to record the ack',
+            );
             $info = $adminJs->getConsumer($stream, $consumer)->await();
-            self::assertSame(0, (int) ($info->raw['num_ack_pending'] ?? -1), 'the server recorded the ack');
             self::assertSame(0, (int) ($info->raw['num_redelivered'] ?? -1));
         } finally {
             $client->disconnect()->await();

@@ -18,6 +18,14 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` `testAPlainAckWhoseWriteMeetsTheDeadSocketReachesTheRestoredServer` could fail on a busy machine (#475). The
+  server can answer a `flush()` before it has recorded the `ack()` sent in front of it, and the test looked at the
+  consumer once. It now asks until the ack is recorded, for 5 s at most. The client is unchanged.
+
 ## [2.52.21] - 2026-12-31
 
 ### Fixed
