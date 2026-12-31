@@ -185,9 +185,12 @@ final class JetStreamBatchBudgetTest extends TestCase
         } else {
             $transport->failNextWriteContaining('PUB $JS.API.');
         }
+        $pending = self::issue($client, 'fetchBatch', 1000);
+        // The fetch's deadline has to start before the timer: a busy loop can then only make the dial later.
+        delay(0);
         $gate = EventLoop::delay($wait, $transport->releaseDial(...));
         try {
-            self::assertSame(['message'], self::issue($client, 'fetchBatch', 1000)->await(new TimeoutCancellation(2.5)));
+            self::assertSame(['message'], $pending->await(new TimeoutCancellation(2.5)));
         } finally {
             EventLoop::cancel($gate);
         }
@@ -207,8 +210,6 @@ final class JetStreamBatchBudgetTest extends TestCase
     public function testAnOmittedWireHeartbeatAlsoDisablesTheLocalMissTimer(bool $retry): void
     {
         $transport = new ReconnectingTransport();
-        self::answer($transport);
-        $transport->responseDelay = 0.22;
         $body = null;
         $transport->afterWrite = static function (string $bytes) use (&$body): void {
             if (str_starts_with($bytes, 'PUB $JS.API.')) {
@@ -223,22 +224,25 @@ final class JetStreamBatchBudgetTest extends TestCase
         if ($retry) {
             $transport->failNextWriteContaining('PUB $JS.API.');
         }
-        $gate = EventLoop::delay(1.73, $transport->releaseDial(...));
+        $pending = $client->jetStream()->fetchBatch('S', 'C', 1, 1000, ['idle_heartbeat' => 500_000_000]);
+        // The pull is issued, and its 2 s deadline started, before the timer: a busy loop can then only send it later,
+        // never early enough for the heartbeat to fit again. From 0.90 s on two heartbeats no longer fit into the time
+        // left. A miss timer armed by a send at 0.92 s would fire at 1.92 s, 80 ms before the deadline, and end the
+        // fetch with its own error. Nothing answers, so without that timer the fetch ends with its 408.
+        delay(0);
+        $gate = EventLoop::delay(0.92, $transport->releaseDial(...));
         try {
-            $messages = $client->jetStream()->fetchBatch('S', 'C', 1, 1000, ['idle_heartbeat' => 100_000_000])->await(new TimeoutCancellation(2.5));
-            self::assertSame('message', $messages[0]->payload);
+            $pending->await(new TimeoutCancellation(5));
+            self::fail('expected the unanswered fetch to time out');
         } catch (JetStreamException $error) {
-            // The answer lands 0.22 s after the shortened send, about 50 ms before the fetch's deadline: the 100 ms
-            // response margin is all there is once the answer has to come after two heartbeats. A runner slowed down by
-            // coverage can spend those 50 ms on the reconnect, and the fetch then ends with its 408. An armed local miss
-            // timer ends it with its own error instead, as it does whenever the reconnect is quick.
             self::assertSame(408, $error->getCode(), $error->getMessage());
         } finally {
             EventLoop::cancel($gate);
         }
+        self::assertSame($retry ? 2 : 1, $transport->epoch());
         self::assertIsArray($body);
         self::assertArrayNotHasKey('idle_heartbeat', $body);
-        self::assertLessThan(200_000_000, $body['expires']);
+        self::assertLessThan(1_000_000_000, $body['expires']);
     }
 
     public function testLateSubCompletionIsReleasedInOrderAndLeavesPongCorrelationIntact(): void
