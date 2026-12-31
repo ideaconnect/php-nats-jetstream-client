@@ -255,29 +255,24 @@ final class WebSocketTransport implements TlsAwareTransportInterface, Cancellabl
 
     private function onlyProtocolReadAhead(): bool
     {
-        // A read left a message unfinished, or a Close frame it has still to report: the bytes may be the rest of that.
-        if ($this->readFrameRequired !== null || $this->fragmenting || $this->pendingTerminal !== null) {
+        // The rest of a message a read has begun says nothing without its beginning.
+        if ($this->readFrameRequired !== null || $this->fragmenting) {
             return false;
         }
 
         $buffer = $this->readBuffer . $this->readAhead;
         $lines = '';
-        foreach (WebSocketFrameCodec::decode($buffer, $violation) as $frame) {
-            if ($frame['opcode'] >= WebSocketFrameCodec::OP_CLOSE) {
-                continue;
+        try {
+            foreach (WebSocketFrameCodec::decode($buffer, $violation) as $frame) {
+                // From OP_CLOSE on the opcodes are control frames.
+                if ($frame['opcode'] < WebSocketFrameCodec::OP_CLOSE) {
+                    $lines .= $frame['rsv1']
+                        ? WebSocketFrameCodec::inflate($frame['payload'], self::READ_AHEAD_LIMIT)
+                        : $frame['payload'];
+                }
             }
-
-            if (!$frame['fin']) {
-                return false;
-            }
-
-            try {
-                $lines .= $frame['rsv1']
-                    ? WebSocketFrameCodec::inflate($frame['payload'], self::READ_AHEAD_LIMIT)
-                    : $frame['payload'];
-            } catch (ProtocolException) {
-                return false;
-            }
+        } catch (ProtocolException) {
+            return false;
         }
 
         return $violation === null && self::isOnlyProtocol($lines);

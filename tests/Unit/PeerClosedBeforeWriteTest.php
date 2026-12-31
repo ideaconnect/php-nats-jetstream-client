@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\NATS\Tests\Unit;
 
 use Amp\ByteStream\PendingReadError;
+use Amp\CancelledException;
 use Amp\Future;
 use Amp\Socket\BindContext;
 use Amp\Socket\Certificate;
@@ -690,7 +691,11 @@ final class PeerClosedBeforeWriteTest extends TestCase
         yield 'a part of a large frame' => [substr(self::frame(str_repeat('x', 200_000)), 0, 60_000)];
     }
 
-    /** The rest of a message a read has begun is left for the next read, close or no close. */
+    /**
+     * The rest of a message that earlier reads have begun is left for the next read, close or no close. It says nothing
+     * on its own: the second fragment here looks like a PING, and the large frame looks unfinished without the part that
+     * the second read has queued.
+     */
     #[DataProvider('messagesReadInPart')]
     public function testTheRestOfAMessageAReadHasBegunIsLeftForTheNextRead(string $wire, int $begun, string $text): void
     {
@@ -698,6 +703,18 @@ final class PeerClosedBeforeWriteTest extends TestCase
         $peer->write(self::frame("PING\r\n") . substr($wire, 0, $begun));
         delay(0.02);
         self::assertSame("PING\r\n", $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await());
+
+        $more = intdiv(strlen($wire) - $begun, 2);
+        if ($more > 1_000) {
+            $peer->write(substr($wire, $begun, $more));
+            $begun += $more;
+            try {
+                $transport->readLine(new TimeoutCancellation(0.02))->await();
+                self::fail('the message is not complete');
+            } catch (CancelledException) {
+                // The read has queued what came.
+            }
+        }
 
         $peer->write(substr($wire, $begun));
         $peer->close();
@@ -709,10 +726,10 @@ final class PeerClosedBeforeWriteTest extends TestCase
     /** @return iterable<string, array{string, int, string}> */
     public static function messagesReadInPart(): iterable
     {
-        // Each rest would pass on its own: the second fragment is a PING, the last bytes of the large frame as well.
-        yield 'a fragmented message' => [self::fragmented("MSG a 1 6\r\nPING\r\n\r\n", 11), 13, "MSG a 1 6\r\nPING\r\n\r\n"];
-        $large = "MSG a 1 60000\r\n" . str_repeat('x', 60_000) . "\r\n" . str_repeat("PING\r\n", 2_000);
+        yield 'a fragmented message' => [self::fragmented("MSG a 1 4\r\nPING\r\n", 11), 13, "MSG a 1 4\r\nPING\r\n"];
+        $large = "MSG a 1 80000\r\n" . str_repeat('x', 80_000) . "\r\n";
         yield 'a large frame' => [self::frame($large), 30_000, $large];
+        yield 'a small frame' => [self::frame("MSG a 1 2\r\nhi\r\n"), 5, "MSG a 1 2\r\nhi\r\n"];
     }
 
     /**
