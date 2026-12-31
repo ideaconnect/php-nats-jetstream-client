@@ -502,10 +502,12 @@ final class PeerClosedBeforeWriteTest extends TestCase
         yield 'WebSocketTransport' => [true];
     }
 
-    /** A flood nobody reads stays in the socket, however often the check is asked. */
+    /** A flood nobody reads stays in the socket, however often the check is asked. What the check holds already counts. */
     public function testChecksHoldABoundedPartOfAFlood(): void
     {
         [$transport, $peer] = $this->connectedSocketTransport();
+        $peer->write("PING\r\n");
+        self::assertFalse($transport->peerClosed());
         $flood = async(static function () use ($peer): void {
             try {
                 $peer->write(str_repeat("MSG a 1 1000\r\n" . str_repeat('x', 1_000) . "\r\n", 4_000));
@@ -527,13 +529,19 @@ final class PeerClosedBeforeWriteTest extends TestCase
     /**
      * Before the event loop has had a turn, checks take bytes ten times and no more: Amp's read gives the loop its turn,
      * and a read that only returns what a check took would keep the timers of a busy connection waiting. After the turn
-     * they take again.
+     * they take again. A check that finds nothing does not count, and nor does what was taken in an earlier turn.
      */
     #[DataProvider('takesInOneTurn')]
     public function testChecksLeaveTheEventLoopItsTurn(int $takes, bool $seen): void
     {
         [$transport, $peer] = $this->connectedSocketTransport();
+        $peer->write("PING\r\n");
+        self::assertFalse($transport->peerClosed());
         delay(0.01);
+        for ($idle = 0; $idle < 20; $idle++) {
+            self::assertFalse($transport->peerClosed());
+        }
+
         for ($take = 1; $take < $takes; $take++) {
             $peer->write("PING\r\n");
             self::assertFalse($transport->peerClosed());
@@ -545,7 +553,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
 
         delay(0.01);
         self::assertTrue($transport->peerClosed());
-        self::assertSame(str_repeat("PING\r\n", $takes), self::readToTheEnd($transport));
+        self::assertSame(str_repeat("PING\r\n", 1 + $takes), self::readToTheEnd($transport));
     }
 
     /** @return iterable<string, array{int, bool}> */
