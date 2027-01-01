@@ -18,6 +18,24 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` A `connect()` made while your `connectionListener` still waited over the `connect()` before it did not keep
+  its own outcome (#504). When the listener returned, the first `connect()` finished the second one with its own result:
+  a `connect()` that had joined the second one failed, although the connection opened, and the next `connect()` dialled
+  beside it, so that the server got more connections than it should. With reconnect off, the client could end `Closed`
+  in front of a healthy server. It took a listener that awaits at the `Closed` of a refused `connect()`, or at a
+  `Connected` while a `disconnect()` closed that connection.
+
+### Testing & CI
+
+- `[docs]` New `ConnectBehindASlowListenerTest` (10 cases, #504): the `connect()` behind a listener that still waits,
+  for each way the first `connect()` can end; a `connect()` from the second one's listener, which stays refused; and a
+  `disconnect()` of a `connect()` that has handed over to a reconnect. `ZeroReconnectAttemptsTest` lost the 2 cases that
+  needed this fault to set their scene.
+
 ## [2.52.31] - 2027-01-01
 
 ### Fixed
