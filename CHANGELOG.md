@@ -18,6 +18,32 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.32] - 2027-01-01
+
+### Fixed
+
+- `[bugfix]` A `drain()` whose budget ran out lost messages without counting them (#500). "drain deadline exceeded" named
+  only what was queued at the deadline, and left out what the drain, or a `processIncoming()` loop beside it, read after
+  that. With handlers that compute without awaiting, that was most of a backlog, also on a healthy server with the default
+  options: of 2,000 messages of 1 kB, with 1 ms per message and a budget of 150 ms, about 1,870 were not handed over, and
+  about 120 of those were counted. Each message that is read is now handed over or counted.
+- `[bugfix]` A `drain()` that did not get the server's `PONG` within its budget did not say so (#500), although more
+  messages may have been on their way: over a slow link it could lose thousands of them without any report. Your
+  `errorListener` now hears `Flush timed out waiting for server PONG`, as it does from `drainSubscription()`.
+
+### Upgrade notes
+
+- The number in "drain deadline exceeded" can be much higher than before. The same messages were lost before, without
+  being counted.
+- A `drain()` that does not get its `PONG` within its budget now makes a report, also next to that count. The count is
+  then the least that was lost.
+
+### Testing & CI
+
+- `[docs]` New `DrainPastItsBudgetTest` (21 cases, #500): 300 unread messages and a `drain()` past its budget, behind a
+  close and on a healthy connection, over TCP and TLS, and a flush without its `PONG`. One case of `ServiceDrainTest` now
+  expects the second report.
+
 ## [2.52.31] - 2027-01-01
 
 ### Fixed
