@@ -112,6 +112,7 @@ final class OneClosedPerConnectionTest extends TestCase
             self::fail('the read met no error');
         } catch (ConnectionException $failure) {
             self::assertSame('Reconnect is disabled', $failure->getMessage());
+            self::assertSame(0, $failure->getCode(), 'the code of a read that fails first');
             self::assertSame('Socket closed by peer (EOF)', $failure->getPrevious()?->getMessage());
         }
 
