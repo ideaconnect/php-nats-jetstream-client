@@ -2118,9 +2118,9 @@ final class NatsConnection
      * (SlowConsumerPolicy::Error), a handler that throws and an -ERR the server keeps the connection open
      * for are reported without ending the flush: the deliveries still in flight are behind them.
      *
-     * A connection the server has closed is looked for before the first UNSUB. That, and any other failure that ends the
-     * phase, is reported, and what the server had sent before it closed is then read, for the delivery that follows
-     * ({@see takeTheLastFramesForDrain()}, #477).
+     * A connection the server has closed is looked for before the first UNSUB. After that, and after any other failure
+     * that ends the phase, what the server had sent before it closed is read, for the delivery that follows
+     * ({@see takeTheLastFramesForDrain()}, #477), and the failure is then reported.
      *
      * The reply inbox stays subscribed through the delivery phase that follows, for the requests a handler makes
      * meanwhile - a pull consumer handler's ackSync(), a JetStream publish, a Key/Value read or write - whose replies
@@ -2210,9 +2210,11 @@ final class NatsConnection
             // A failed drain write (dead socket) or a frame's failure that ends the connection (a fatal
             // -ERR) surfaced here. Route it to the error listener (a swallowed failure during the lossless
             // path was invisible before) and return to drain()'s cleanup so it still closes
-            // rather than leaving the connection wedged in Draining with the socket open (#150).
-            $this->emitErrorSafely($flushError);
+            // rather than leaving the connection wedged in Draining with the socket open (#150). Once the
+            // last frames are queued: an error listener that outlasts the budget would leave them unread
+            // and uncounted (#485).
             $this->takeTheLastFramesForDrain($drainDeadline);
+            $this->emitErrorSafely($flushError);
         }
     }
 

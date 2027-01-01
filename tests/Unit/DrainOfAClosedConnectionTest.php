@@ -173,7 +173,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
             self::assertSame(self::NOT_SENT, $refused->getMessage());
             self::assertInstanceOf(TransportClosedException::class, $refused->getPrevious());
         }
-        self::assertSame([self::FOUND_CLOSED, self::STALE_REPORT], $this->errors);
+        self::assertSame([self::STALE_REPORT, self::FOUND_CLOSED], $this->errors);
         self::assertSame(['Connected', 'Closed'], $this->events);
         self::assertSame(1, $server->connections());
     }
@@ -465,6 +465,34 @@ final class DrainOfAClosedConnectionTest extends TestCase
         self::assertSame([self::STALE_REPORT, 'drain deadline exceeded: 1 buffered message(s) were not delivered before close'], $this->errors);
         self::assertSame(['Connected', 'Disconnected', 'Closed'], $this->events);
         self::assertSame(1, $server->connections());
+    }
+
+    /**
+     * A client that may not reconnect, or not wait for it, whose error listener takes longer than the drain's budget to
+     * hear of the close: the drain has read the messages by then, and counts them.
+     */
+    #[DataProvider('clientsThatStayWithoutAConnection')]
+    public function testAnErrorListenerThatOutlastsTheBudgetDoesNotHideTheMessages(bool $tls, bool $reconnect, int $attempts, bool $wait): void
+    {
+        [$server, $client] = $this->connected(
+            $tls,
+            $reconnect,
+            $attempts,
+            $wait,
+            onError: static function (string $error): void {
+                if ($error === self::FOUND_CLOSED) {
+                    delay(0.4);
+                }
+            },
+            requestTimeoutMs: 200,
+        );
+        $this->closeBehind($server, $this->msg('m1') . $this->msg('m2') . $this->msg('m3'));
+
+        $client->drain()->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame([], $this->got);
+        self::assertSame([self::FOUND_CLOSED, 'drain deadline exceeded: 3 buffered message(s) were not delivered before close'], $this->errors);
+        self::assertSame(['Connected', 'Closed'], $this->events);
     }
 
     /** A drain whose budget runs out while the reconnect dials leaves the socket alone: it is the new connection's. */
