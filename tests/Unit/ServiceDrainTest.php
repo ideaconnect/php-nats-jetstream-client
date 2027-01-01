@@ -698,7 +698,11 @@ final class ServiceDrainTest extends TestCase
         self::assertGreaterThan(0.25, $took);
         self::assertLessThan(1.5, $took);
         $draining->await(new TimeoutCancellation(5));
-        self::assertSame(['drain deadline exceeded: 1 buffered message(s) were not delivered before close'], $this->errors, 'request b');
+        // The handler also held up the read of the drain's flush until the budget was over, so the PONG stayed unread (#500).
+        self::assertSame([
+            'drain deadline exceeded: 1 buffered message(s) were not delivered before close',
+            'Flush timed out waiting for server PONG',
+        ], $this->errors, 'request b');
     }
 
     /**

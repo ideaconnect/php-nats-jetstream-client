@@ -533,7 +533,8 @@ final class NatsConnection
      * ({@see sealDrainDelivery()}, #213), for the drain's "drain deadline exceeded" report: null while nothing was
      * counted. Counted at the seal, before the requests waiting are woken, rather than once the drain looks again: a
      * pull consumer run whose handler a woken request lets go on hands over, or discards, what it holds and ends, and
-     * the count made then missed it.
+     * the count made then missed it. What is read behind the seal is added as it comes ({@see enqueueMessage()}, #500);
+     * up to 2.52.30 it was in no count.
      */
     private ?int $drainDiscarded = null;
     /** The timer that seals the delivery phase at the drain's deadline ({@see armDrainSeal()}, #213), while it waits. */
@@ -1882,12 +1883,15 @@ final class NatsConnection
      * ({@see releaseMuxAfterDrainDelivery()}). The delivery phase ends once everything is delivered and every
      * hand-over done, or at the drain's deadline, wherever the drain is then ({@see sealDrainDelivery()}): no handler
      * gets another message from there, the first of a new pass included; at the deadline what is left is counted,
-     * where it is, for the "drain deadline exceeded" report; and every request still waiting ends with "Connection is
-     * not open", whichever fiber made it, so that the drain closes within its budget. A request of another fiber is
-     * taken while the drain delivers but does not extend it: its reply can come too late although the server acted on
-     * it. Subscriptions, and the operations that need one of their own, stay refused while Draining. A drain without a
-     * connection has no delivery phase: its final backlog pass may still hand over its first message past the
-     * deadline, and requests are refused.
+     * where it is, for the "drain deadline exceeded" report, and what is read from then on is added to it (#500); and
+     * every request still waiting ends with "Connection is not open", whichever fiber made it, so that the drain closes
+     * within its budget. A request of another fiber is taken while the drain delivers but does not extend it: its reply
+     * can come too late although the server acted on it. Subscriptions, and the operations that need one of their own,
+     * stay refused while Draining. A drain without a connection has no delivery phase: its final backlog pass may still
+     * hand over its first message past the deadline, and requests are refused.
+     *
+     * When the server's PONG was not read within the budget, the drain reports that as well, behind the count if there is
+     * one (#500): it has not read everything the server had sent, and how much is missing is not known.
      *
      * @return Future<void>
      */
@@ -1982,8 +1986,9 @@ final class NatsConnection
 
         // Without a connection there is nothing to unsubscribe or flush: only the backlog pass and the
         // teardown below apply.
+        $flushSlot = null;
         if ($connected) {
-            $this->unsubscribeAndFlushForDrain($drainDeadline);
+            $flushSlot = $this->unsubscribeAndFlushForDrain($drainDeadline);
             $this->drainFlushed = true;
         }
 
@@ -2058,6 +2063,10 @@ final class NatsConnection
         $this->disarmDrainSeal();
         $this->sealDrainDelivery(expired: false);
 
+        // Looked at before the count is reported (#500): while an error listener awaits in that report, another fiber can
+        // read on, up to the PONG, and what it reads then is in no report.
+        $pongMissing = $flushSlot !== null && !$flushSlot->isComplete();
+
         // Made by the drain's own fiber, once delivery is sealed: an error listener that awaits, or makes a request,
         // runs with nothing more handed over and nothing taken (#213).
         if ($this->drainDiscarded !== null && $this->drainDiscarded > 0) {
@@ -2065,6 +2074,11 @@ final class NatsConnection
                 'drain deadline exceeded: ' . $this->drainDiscarded
                 . ' buffered message(s) were not delivered before close',
             ));
+        }
+
+        // The server's PONG was not read within the budget: more messages may have been on their way, in no count (#500).
+        if ($pongMissing) {
+            $this->emitErrorSafely(new TimeoutException('Flush timed out waiting for server PONG'));
         }
 
         if ($connected) {
@@ -2148,9 +2162,14 @@ final class NatsConnection
      * ({@see releaseMuxAfterDrainDelivery()}). nats.go keeps its response mux out of the first phase of its drain the
      * same way. A set-up a request began just before is recognised too: the inbox is recorded before its SUB is
      * written.
+     *
+     * @return DeferredFuture<null>|null The slot of the flush's PONG, for {@see drain()} to report when it is not
+     *         complete at the deadline (#500). Null when the flush failed: that is reported, and what the server had
+     *         sent before is read.
      */
-    private function unsubscribeAndFlushForDrain(float $drainDeadline): void
+    private function unsubscribeAndFlushForDrain(float $drainDeadline): ?DeferredFuture
     {
+        $flushSlot = $this->newPongSlot();
         try {
             // Before the first write: after a failed one, what stands unread may be out of reach (#477).
             $this->failIfThePeerHasClosed();
@@ -2181,7 +2200,6 @@ final class NatsConnection
             // leaves it queued, since its bytes may still reach the wire when the queue drains (or
             // die with drain()'s socket close), and the epoch teardown clears it; a failed write,
             // whose PING never hit the wire, takes it out again.
-            $flushSlot = $this->newPongSlot();
             $this->writeBounded($this->codec->encodePing(), $this->remainingBudgetCancellation($drainDeadline), $flushSlot);
 
             // Read until the server's PONG for THIS ping confirms the flush (handleFrame completes
@@ -2220,7 +2238,7 @@ final class NatsConnection
                     }
                 }
             } catch (CancelledException) {
-                // Flush deadline reached; close with whatever was delivered.
+                // Flush deadline reached; close with whatever was delivered. drain() reports the missing PONG (#500).
             }
         } catch (CancelledException) {
             // A drain WRITE wedged past the deadline (backpressure-stalled peer): the socket is
@@ -2235,7 +2253,11 @@ final class NatsConnection
             // and uncounted (#485).
             $this->takeTheLastFramesForDrain($drainDeadline);
             $this->emitErrorSafely($flushError);
+
+            return null;
         }
+
+        return $flushSlot;
     }
 
     /**
@@ -2467,9 +2489,10 @@ final class NatsConnection
      * at the deadline, what is still undelivered is counted for the drain's report ({@see $drainDiscarded}), the queued
      * messages of the connection's subscriptions and what every participant holds, asked yet or not, each where it is;
      * and only then do the requests still waiting end ({@see $requestLifetime}), since a handler whose request ends goes
-     * on and a run that ends then takes what it held with it. The message a handler has already is not counted, nor the
-     * replies queued on the reply inbox, which go to requests that end. Never calls an application listener: the drain's
-     * own fiber reports the count.
+     * on and a run that ends then takes what it held with it. A message read after that, by the drain's flush or by
+     * another fiber, is added to the count ({@see enqueueMessage()}, #500). The message a handler has already is not
+     * counted, nor the replies queued on the reply inbox, which go to requests that end. Never calls an application
+     * listener: the drain's own fiber reports the count.
      */
     private function sealDrainDelivery(bool $expired): void
     {
@@ -9055,6 +9078,8 @@ final class NatsConnection
      * subscription (nats.go's pending limits are both count- and byte-based) (#159). What one read brings, up to
      * {@see NatsOptions::$readChunkSizeBytes}, comes on top of the count.
      *
+     * Behind the deadline of a drain() nothing is queued any more: the message is counted for the drain's report (#500).
+     *
      * @param list<array{\Throwable, string}> $reports Collects a drop policy's report ({@see handleFrame()}).
      * @param bool $stale Whether the server the connection left sent it ({@see handleStaleFrame()}).
      * @param-out list<array{\Throwable, string}> $reports
@@ -9069,6 +9094,13 @@ final class NatsConnection
         // desynchronises the count and completeAutoUnsubIfSatisfied() would never fire, leaking the
         // subscription (the #112 invariant it relies on) (#112/#159).
         $this->receivedCounts[$sid] = ($this->receivedCounts[$sid] ?? 0) + 1;
+
+        if ($this->drainDeliverySealed && $sid !== $this->muxSid) {
+            // The drain's deadline has passed: no handler gets this message, and the drain's report counts it (#500).
+            $this->drainDiscarded = ($this->drainDiscarded ?? 0) + 1;
+
+            return;
+        }
 
         if (!isset($this->pendingMessages[$sid])) {
             // Defensive only: subscribe() creates the queue and it persists (empty between drains,
