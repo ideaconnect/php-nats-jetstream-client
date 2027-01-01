@@ -2148,7 +2148,9 @@ to know:
 Up to 2.52.23 such a `drain()` resolved with none of these messages handed over, and reported a failed
 write at most. They are still lost with more than 4 MiB in front of the close. And when another fiber's read
 waits on the socket as the close comes, the messages are handed over, but the drain does not reconnect,
-so their acks fail. _Verified by: [DrainOfAClosedConnectionTest](tests/Unit/DrainOfAClosedConnectionTest.php)._
+so their acks fail. Beside a loop of such reads whose handlers await nothing, what stands behind the first
+15 or so reads can still be lost (`readChunkSizeBytes` each, so about 2 MB by default).
+_Verified by: [DrainOfAClosedConnectionTest](tests/Unit/DrainOfAClosedConnectionTest.php)._
 
 A `drain()` issued while the client is reconnecting first waits for the reconnect within that same
 budget: the reconnect flushes the publishes buffered during the outage, then the new connection is
@@ -2188,8 +2190,8 @@ reconnect never re-subscribes a subscription that is being drained - but one tha
 re-subscribed it keeps it until just before it goes live, and the server can still deliver on it until
 then (a queue group's share, say); draining on the new connection delivers those messages too. It looks
 for a connection the server has closed before it writes the UNSUB, as `drain()` does: that, or an UNSUB
-that fails, starts the reconnect, and what the server had sent before it closed is handed over (#477).
-With `waitForReconnect: false` that holds unless your `Disconnected` listener suspends, and with reconnect
+that fails, starts the reconnect, and what the server had sent before it closed is handed over (#477),
+within the same limits as for `drain()`. With `waitForReconnect: false` that holds unless your `Disconnected` listener suspends, and with reconnect
 off the messages are reported as discarded. When it
 cannot wait - `waitForReconnect: false`, called from a listener inside the reconnect, or the budget ran out
 - it delivers what already arrived and removes the subscription; messages the server sends on a
