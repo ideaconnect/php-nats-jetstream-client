@@ -1051,17 +1051,25 @@ final class NatsConnection
                 $this->performConnect();
             } catch (\Throwable $e) {
                 // performConnect() settles $connecting before each of its own emissions; this covers
-                // the owned-recovery hand-off, whose failure leaves $connecting pending. Idempotent.
-                $this->settleConnecting($e);
+                // the owned-recovery hand-off, whose failure leaves $connecting pending. Only while it is
+                // still this call's: a listener that awaited may have let the next connect() set its own.
+                if ($this->connecting === $deferred) {
+                    $this->settleConnecting($e);
+                }
 
                 throw $e;
             } finally {
-                $this->connectFiber = null;
+                // The next connect() may have made itself the connecting fiber while this one's listener awaited.
+                if ($this->connectFiber === \Fiber::getCurrent()) {
+                    $this->connectFiber = null;
+                }
             }
 
             // A success, direct or through the owned recovery hand-off, already settled $connecting before
-            // emitting Connected; it is still pending here only when a close stopped the hand-off.
-            $this->settleConnecting(null);
+            // emitting Connected; this call's is still pending here only when a close stopped the hand-off.
+            if ($this->connecting === $deferred) {
+                $this->settleConnecting(null);
+            }
             // The dial can RESOLVE without the connection opening: an owned recovery aborted by a
             // concurrent disconnect()/drain() returns without throwing, leaving state Closed. Callers
             // treat a resolved connect() as "connected", so a not-Open outcome must surface as a
@@ -1522,8 +1530,8 @@ final class NatsConnection
      * listener re-opens the join deadlock (a listener's connect() awaiting a deferred only the
      * suspended emitting fiber can complete) and the swallowed-recovery window (#145). The
      * owned-recovery hand-off settles it before its Connected as well ({@see recoverConnection()}).
-     * Idempotent - connect() settles it again after performConnect() returns, for a hand-off that a
-     * close stopped or that failed.
+     * Idempotent. After performConnect() returns, connect() settles its own deferred if it is still
+     * pending, for a hand-off that a close stopped or that failed.
      */
     private function settleConnecting(?\Throwable $error): void
     {
@@ -8009,10 +8017,9 @@ final class NatsConnection
 
         // Reconnect off, or no attempt allowed (maxReconnectAttempts 0, #268): the connection ends here, the same way.
         if (!$this->reconnectsAfterLoss()) {
-            // Ended and announced already: another call met the loss first, and this one only fails. It takes both to
-            // know: a refused connect() can announce its Closed once another one has opened this connection, and a
-            // disconnect() made before the connect() can close this connection without announcing it.
-            if ($this->closedAnnounced && $this->state === ConnectionState::Closed) {
+            // Ended and announced already: another call met the loss first, and this one only fails. The state would
+            // not tell: a disconnect() made before the connect() can close this connection without announcing it.
+            if ($this->closedAnnounced) {
                 throw new ConnectionException('Reconnect is disabled', 0, $cause);
             }
 
