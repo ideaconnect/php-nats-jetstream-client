@@ -156,6 +156,48 @@ final class PendingBoundPerReadTest extends TestCase
         self::assertSame([self::droppedOldest($queue->sid)], $this->errors);
     }
 
+    /**
+     * A queue that nobody polls, with room for one more: a read of three is kept whole, as the first read was. The
+     * message of the read after that finds four, and the oldest goes.
+     */
+    public function testAQueueWithRoomForOneMoreTakesAWholeRead(): void
+    {
+        [$transport, $client] = $this->open();
+        $queue = $client->subscribeQueue('jobs')->await();
+        $dropped = [];
+        foreach ([[1, 1], [2, 4], [5, 5]] as [$from, $to]) {
+            $transport->pushFrame(self::messages('jobs', $queue->sid, $from, $to));
+            $client->processIncoming()->await(new TimeoutCancellation(2));
+            $dropped[] = $queue->droppedCount();
+        }
+
+        self::assertSame([0, 0, 1], $dropped);
+        self::assertSame(['m2', 'm3', 'm4', 'm5'], self::payloads($queue->fetchAll(4)));
+    }
+
+    /**
+     * Messages that arrive before subscribeQueue() has made its queue keep the number of their own read: one read brings
+     * five while the SUB is on its way to the server, and the queue holds all five once it is there.
+     */
+    public function testOneReadBeforeTheQueueExistsDoesNotOverflowIt(): void
+    {
+        [$transport, $client] = $this->open();
+        $sid = $client->subscribe('a', static function (): void {})->await() + 1;
+        $transport->holdCompletionOfNextWriteContaining('SUB jobs', 3.0);
+        $subscribing = $client->subscribeQueue('jobs');
+        $this->waitUntil(static fn(): bool => $transport->completionsHeld() > 0);
+
+        $transport->pushFrame(self::messages('jobs', $sid, 1, 5));
+        $client->processIncoming()->await(new TimeoutCancellation(2));
+        $transport->releaseHeldCompletions();
+        $queue = $subscribing->await(new TimeoutCancellation(2));
+
+        self::assertSame($sid, $queue->sid);
+        self::assertSame(['m1', 'm2', 'm3', 'm4', 'm5'], self::payloads($queue->fetchAll(5)));
+        self::assertSame(0, $queue->droppedCount());
+        self::assertSame([], $this->errors);
+    }
+
     /** @return iterable<string, array{bool}> */
     public static function orders(): iterable
     {
