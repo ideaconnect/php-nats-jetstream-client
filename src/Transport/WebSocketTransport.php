@@ -245,9 +245,9 @@ final class WebSocketTransport implements TlsAwareTransportInterface, Cancellabl
     /**
      * Whether the server has closed the socket, whatever stands unread in front of the close
      * ({@see PeerCloseAwareTransportInterface}): its Close frame, other control frames, data frames. What the check
-     * takes from the socket to find out, the next {@see readLine()} calls decode first. Still true once a read has met
-     * the end of the socket. False with no socket, with more than 4 MiB in front of the close, and while a read waits for
-     * the bytes that have come.
+     * takes from the socket to find out, the next {@see readLine()} calls decode first, one that already waits included.
+     * Still true once a read has met the end of the socket. False with no socket, and with more than 4 MiB in front of the
+     * close.
      */
     public function peerClosed(): bool
     {

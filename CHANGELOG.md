@@ -18,6 +18,41 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.28] - 2027-01-01
+
+### Fixed
+
+- `[bugfix]` Messages and publishes were lost when the server closed the connection while another fiber's read waited on
+  the socket, that of a `processIncoming()` loop say (#489). The bytes that read waited for hid the close. A
+  `publish()`, a `request()` or a `subscribe()` then wrote into the closed socket: the publish resolved and never
+  arrived, and most of the unread messages were lost, over TLS and `wss://` all of them. `drain()` and
+  `drainSubscription()` waited a moment for the read since 2.52.26, and lost what stood behind the first 15 or so reads.
+  Nothing reported any of it. The client now finds the close although a read waits, reconnects, and hands over all the
+  messages.
+- `[bugfix]` A `drainSubscription()` with `waitForReconnect: false` lost its messages when another call had just found
+  the close (#489). It removed its subscription before the reconnect had read them.
+
+### Upgrade notes
+
+- `drain()` beside such a read now reconnects when it finds the server gone, as it does without one. Your
+  `connectionListener` hears `Disconnected` and `Reconnected` before `Closed`, and the handlers' acks arrive. When the
+  server does not come back, the drain takes its whole budget (`requestTimeoutMs`).
+- With reconnect off, a `publish()` beside such a read now fails with `Reconnect is disabled`, where it resolved with
+  its message lost. The connection is closed by then. What the loop has not handed over is reported to the
+  `errorListener`: `Connection closed: N parsed inbound message(s) were discarded undelivered`.
+- During a `drain()` a `publish()` goes out at once again. The two turns of the event loop that it waited since
+  2.52.26 are gone.
+- A transport of your own that implements `PeerCloseAwareTransportInterface` has to wake a `readLine()` that waits when
+  `peerClosed()` takes bytes or finds the close. One that answers `false` while a read waits still works. Beside such a
+  read it loses what 2.52.25 lost, since `drain()` and `drainSubscription()` no longer wait for the read.
+
+### Testing & CI
+
+- `[docs]` New `CloseBesideAReadLoopTest` (44 cases, #489): a loop of reads, 300 unread messages and the close, and then
+  publishes, `drain()` or `drainSubscription()`, over TCP and TLS. `PeerClosedBeforeWriteTest` grew from 75 to 89 cases:
+  what a check does to a read that waits. `DrainOfAClosedConnectionTest` has 74 cases now. `LateReadTransport` passes
+  `peerClosed()` on while a read waits, and `CountingCancellation` counts its subscriptions.
+
 ## [2.52.27] - 2027-01-01
 
 ### Fixed
