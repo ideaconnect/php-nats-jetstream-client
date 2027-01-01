@@ -36,6 +36,10 @@ final class SubscriptionQueue
     /** Monotonic count of messages discarded by the slow-consumer policy; never resets. */
     private int $droppedCount = 0;
 
+    /** The read that brought the latest message, and how many messages the buffer held before that read (#490). */
+    private ?int $read = null;
+    private int $bufferedBeforeTheRead = 0;
+
     /**
      * @param NatsClient $client Client used to drive processIncoming polling while waiting for queued deliveries.
      * @param int $sid Subscription ID backing this queue instance.
@@ -53,15 +57,28 @@ final class SubscriptionQueue
      * Enqueues a message received from the subscription callback.
      *
      * @internal Called by the subscribe handler.
+     *
+     * @param int|null $read Which read brought the message ({@see \IDCT\NATS\Connection\NatsConnection::chunksDispatched()}):
+     *        the messages of one read do not count against one another, only those that earlier reads left do (#490).
+     *        Null counts every message.
      */
-    public function enqueue(NatsMessage $message): void
+    public function enqueue(NatsMessage $message, ?int $read = null): void
     {
         // Bound the polling backlog with the same cap + slow-consumer policy as the connection's
         // callback queue. Without this the connection's per-chunk drain empties its (capped) queue
         // into this one unbounded, so a queue fed faster than it is polled would grow until OOM.
         $limit = max(1, $this->maxPending);
 
-        if ($this->messages->count() >= $limit) {
+        // As there, only what earlier reads left counts (#490): one read can bring more small messages than the cap, and
+        // the application could not have polled one of them yet.
+        if ($read === null || $read !== $this->read) {
+            $this->read = $read;
+            $this->bufferedBeforeTheRead = $this->messages->count();
+        }
+
+        // The buffer is looked at as well: an error listener that polls the queue when it hears of a drop makes room for
+        // the rest of the read.
+        if ($this->bufferedBeforeTheRead >= $limit && $this->messages->count() >= $limit) {
             // A drop must never be silent (#134): this queue is where connection-level drains land
             // for polling consumers, so overflow here is the real slow-consumer signal. Count it and
             // route it through the client's error listener exactly like the connection layer does

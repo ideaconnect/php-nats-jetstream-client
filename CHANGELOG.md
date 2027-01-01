@@ -18,6 +18,31 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.29] - 2027-01-01
+
+### Fixed
+
+- `[bugfix]` A subscription lost small messages although its handler kept up (#490). One read brings up to 128 KiB, more
+  messages than `maxPendingMessagesPerSubscription` (1,024) when they are small, and what was above that was dropped
+  before the handler got the first one: 2,952 of 5,000 messages of 20 bytes that had waited for 100 ms. Service endpoints
+  lost requests this way, and push consumers with `ack_policy: none` lost messages. A message is now dropped only when
+  the subscription's queue was full before the read that brought it.
+- `[bugfix]` The queue of `subscribeQueue()` lost the same messages, while its `droppedCount()` stayed at 0 (#490). It
+  keeps them now, and so it does with what a lost connection left unread.
+
+### Upgrade notes
+
+- A subscription's queue can hold what one read brings on top of `maxPendingMessagesPerSubscription`. A subscriber that
+  has fallen behind still loses messages, by its `slowConsumerPolicy`.
+- With a small bound and `DropOldest`, a program could get only the newest message of each read. It now gets all of them.
+
+### Testing & CI
+
+- `[docs]` New `PendingBoundPerReadTest` (26 cases, #490). 81 cases and an integration test made an overflow out of one
+  read. They now queue the first messages as an earlier read leaves them (`queueByHand()` in
+  `tests/Support/DispatchesByHand.php`), keep the handler busy, or build the `SubscriptionQueue` by hand, with the same
+  assertions. So do 17 cases of what is exempt from the bound, which one read no longer puts to the test.
+
 ## [2.52.28] - 2027-01-01
 
 ### Fixed

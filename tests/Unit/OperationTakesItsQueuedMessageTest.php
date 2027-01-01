@@ -220,7 +220,8 @@ final class OperationTakesItsQueuedMessageTest extends TestCase
      * An overflow of the operation's own subscription met this way still fails the operation, as it did when the read
      * delivered the message (SlowConsumerPolicy::Error). The chunk holds "trigger" and then two messages for its own
      * queue, whose buffer of one overflows on the second: the poll from trigger's handler throws the overflow for its
-     * own sid.
+     * own sid. The queue is built by hand, so that every message counts: what one read brings does not overflow a queue
+     * from subscribeQueue() (#490).
      */
     public function testAnOverflowOfTheOwnSubscriptionMetThisWayFailsThePoll(): void
     {
@@ -245,7 +246,10 @@ final class OperationTakesItsQueuedMessageTest extends TestCase
                 $box->thrown = 'overflow sid ' . $overflow->sid;
             }
         })->await();
-        $box->queue = $client->subscribeQueue('jobs')->await();
+        $jobs = $client->subscribe('jobs', static function (NatsMessage $message) use ($box): void {
+            $box->queue?->enqueue($message);
+        })->await();
+        $box->queue = new SubscriptionQueue($client, $jobs, 1, SlowConsumerPolicy::Error);
         // Leave the connection-level queue unbounded so both j1 and j2 reach the poll's delivery; the queue's own
         // polling buffer (one message) is what overflows when the poll delivers them.
         $client->markSubscriptionUnbounded($box->queue->sid);
@@ -354,7 +358,8 @@ final class OperationTakesItsQueuedMessageTest extends TestCase
      * An own-sid overflow met by the take follows deliverPending()'s rules for the option that governs it: it is thrown
      * to the poll either way, and reported through the error listener as well only with
      * {@see NatsOptions::$slowConsumerErrorsFailOperations}, as a SubscriptionQueue's overflow always was before that
-     * option existed. The first message stays in the buffer; the second is the one dropped.
+     * option existed. The first message stays in the buffer; the second is the one dropped. The queue is built by hand,
+     * as in {@see testAnOverflowOfTheOwnSubscriptionMetThisWayFailsThePoll()}.
      */
     #[DataProvider('failOperationsOption')]
     public function testAnOwnSidOverflowTakenThisWayIsThrownAndReportedOnlyWithTheOption(bool $option): void
@@ -387,7 +392,10 @@ final class OperationTakesItsQueuedMessageTest extends TestCase
                 $box->thrown = 'overflow sid ' . $overflow->sid;
             }
         })->await();
-        $box->queue = $client->subscribeQueue('jobs')->await();
+        $jobs = $client->subscribe('jobs', static function (NatsMessage $message) use ($box): void {
+            $box->queue?->enqueue($message);
+        })->await();
+        $box->queue = new SubscriptionQueue($client, $jobs, 1, SlowConsumerPolicy::Error);
         $client->markSubscriptionUnbounded($box->queue->sid);
 
         $transport->pushFrame(

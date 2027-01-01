@@ -1114,9 +1114,9 @@ final class JetStreamContext
                     throw $e;
                 }
                 // Slow-consumer exemption (#118/#120 twin): a batch reply burst can exceed the per-sub
-                // pending cap within ONE read chunk (readIncoming enqueues every frame of a chunk before
-                // draining), and a dropped Direct Get reply is never redelivered - the 204 end-of-batch
+                // pending cap, and a dropped Direct Get reply is never redelivered - the 204 end-of-batch
                 // marker still arrives, so the call would return a TRUNCATED result presented as complete.
+                // One read alone does not reach the cap (#490), replies that several reads leave queued do.
                 // Memory stays bounded by the requested batch size.
                 $this->client->markSubscriptionUnbounded($sid);
                 // Watched before the request is published (#260): nats-server answers a Direct Get the connection's user
@@ -3084,10 +3084,9 @@ final class JetStreamContext
 
                     throw $e;
                 }
-                // Slow-consumer exemption (#118/#120 twin): one default 128 KiB read chunk can carry well
-                // over the 1024-frame per-sub cap in small-payload pull deliveries, and readIncoming
-                // enqueues every frame of a chunk before draining - without the exemption the head of the
-                // batch is DropOldest-discarded silently. The server counted those as delivered: on an
+                // Slow-consumer exemption (#118/#120 twin): a batch can hold more than the 1024-frame per-sub
+                // cap. One read alone does not reach it (#490), but without the exemption the head of a batch
+                // that several reads leave queued is DropOldest-discarded. The server counted those as delivered: on an
                 // explicit-ack consumer they redeliver late (skewed order, inflated num_delivered); with
                 // max_deliver=1 they are lost permanently. Memory stays bounded by the requested batch.
                 $this->client->markSubscriptionUnbounded($sid);

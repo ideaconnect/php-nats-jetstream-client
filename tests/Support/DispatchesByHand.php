@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\NATS\Tests\Support;
 
 use IDCT\NATS\Connection\NatsConnection;
+use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Protocol\ProtocolParser;
 
 /**
@@ -20,6 +21,21 @@ use IDCT\NATS\Protocol\ProtocolParser;
  */
 trait DispatchesByHand
 {
+    /**
+     * Dispatches each of $reads as a read of its own, without the delivery behind it: what they bring stays queued for
+     * its subscriptions, as what an earlier read left for a subscriber that has fallen behind does. The bound of a
+     * subscription's queue counts only what earlier reads left (#490), so a test of an overflow queues the first
+     * messages with this, and its own read then brings the one that finds the queue full. An operation takes what is
+     * queued for its own inbox before it reads: a test of an inbox that is exempt from the bound queues two reads.
+     */
+    private static function queueByHand(NatsConnection|NatsClient $on, string ...$reads): void
+    {
+        $connection = $on instanceof NatsConnection ? $on : (new \ReflectionProperty(NatsClient::class, 'connection'))->getValue($on);
+        foreach ($reads as $bytes) {
+            (new \ReflectionMethod(NatsConnection::class, 'dispatchFrames'))->invoke($connection, (new ProtocolParser())->push($bytes));
+        }
+    }
+
     /**
      * Dispatches the frames of $bytes on $connection and delivers what they queued. Returns what the dispatch threw,
      * which a read throws once it has delivered.

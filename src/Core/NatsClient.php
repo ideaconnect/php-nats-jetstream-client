@@ -352,21 +352,22 @@ final class NatsClient
         return async(function () use ($subject, $queue): SubscriptionQueue {
             /** @var SubscriptionQueue|null $subscriptionQueue */
             $subscriptionQueue = null;
-            /** @var \SplQueue<NatsMessage> $early */
+            /** @var \SplQueue<array{NatsMessage, int}> $early Each message with the number of its read. */
             $early = new \SplQueue();
-            $sid = $this->connection->subscribe(
+            $connection = $this->connection;
+            $sid = $connection->subscribe(
                 $subject,
-                static function (NatsMessage $msg) use (&$subscriptionQueue, $early): void {
+                static function (NatsMessage $msg) use (&$subscriptionQueue, $early, $connection): void {
                     // The sid is routable the moment SUB hits the wire - before the queue object
                     // exists. A delivery in that window (a concurrent read or the heartbeat
                     // self-read) must be buffered, not silently dropped (#129).
                     if ($subscriptionQueue === null) {
-                        $early->enqueue($msg);
+                        $early->enqueue([$msg, $connection->chunksDispatched()]);
 
                         return;
                     }
 
-                    $subscriptionQueue->enqueue($msg);
+                    $subscriptionQueue->enqueue($msg, $connection->chunksDispatched());
                 },
                 $queue,
             )->await();
@@ -377,13 +378,14 @@ final class NatsClient
                 $this->options->slowConsumerPolicy,
             );
 
-            // Replay through enqueue() so the cap and slow-consumer policy apply as usual. A message that does
+            // Replay through enqueue() so the cap and slow-consumer policy apply as usual, each message with the
+            // number of its own read: what one read brought early does not overflow the queue (#490). A message that does
             // not fit (SlowConsumerPolicy::Error) is counted and reported: the caller does not have the queue
             // yet, so there is nobody to throw it to, and failing here would leave the subscription feeding a
             // queue nobody holds.
             while (!$early->isEmpty()) {
                 try {
-                    $subscriptionQueue->enqueue($early->dequeue());
+                    $subscriptionQueue->enqueue(...$early->dequeue());
                 } catch (SlowConsumerException $overflow) {
                     $this->connection->emitError($overflow);
                 }

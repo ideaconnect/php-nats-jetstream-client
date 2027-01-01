@@ -18,6 +18,7 @@ use IDCT\NATS\Exception\SubscriptionLimitException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\FastPublisher;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
@@ -35,6 +36,7 @@ use function Amp\delay;
  */
 final class FastPublisherTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     private const INFO_2_14 = 'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true,"proto":1}';
@@ -1912,7 +1914,8 @@ final class FastPublisherTest extends TestCase
 
     /**
      * With `slowConsumerPolicy: Error` and `slowConsumerErrorsFailOperations: true`, another subscription's overflow
-     * read in a stall fails the stalled add() on the same open connection, as before #322: the SlowConsumerException
+     * read in a stall (the second of two reads for a queue of one that nobody polls) fails the stalled add() on the same
+     * open connection, as before #322: the SlowConsumerException
      * is thrown and the batch stays open with the call's message in it, so the commit counts 3.
      */
     public function testAnOverflowThatTheOptionsMakeFailOperationsFailsAStalledAddWithItsMessageInTheBatch(): void
@@ -1933,7 +1936,10 @@ final class FastPublisherTest extends TestCase
         $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
         $batchId = $fast->batchId();
         $fast->add('fi.events', 'm-1')->await();
-        $transport->enqueueOnWriteContaining['.2.1.$FI'] = [sprintf("MSG backlog %1\$d 2\r\nb1\r\nMSG backlog %1\$d 2\r\nb2\r\n", $queue->sid)];
+        $transport->enqueueOnWriteContaining['.2.1.$FI'] = [
+            sprintf("MSG backlog %d 2\r\nb1\r\n", $queue->sid),
+            sprintf("MSG backlog %d 2\r\nb2\r\n", $queue->sid),
+        ];
 
         try {
             $fast->add('fi.events', 'm-2')->await();
@@ -2260,8 +2266,8 @@ final class FastPublisherTest extends TestCase
 
     /**
      * The control inbox is exempt from the slow-consumer bound: with a pending bound of one message per subscription,
-     * a gap notice and the PubAck read in one chunk both reach the publisher, and the batch ends with the PubAck and
-     * the gap notice as its previous.
+     * a gap notice still queued when the next read brings the PubAck reaches the publisher as well, and the batch ends
+     * with the PubAck and the gap notice as its previous.
      */
     public function testTheControlInboxIsExemptFromTheSlowConsumerBound(): void
     {
@@ -2274,10 +2280,11 @@ final class FastPublisherTest extends TestCase
 
         $second = $fast->add('fi.events', 'm-2');
         self::settle();
-        $server->replyInOneChunk($server->replySubject(2, 1), [
-            '{"type":"gap","last_seq":2,"seq":3}',
-            self::pubAck(7, $fast->batchId(), 1),
-        ]);
+        self::queueByHand(
+            $client,
+            $server->frame($server->replySubject(2, 1), '{"type":"gap","last_seq":2,"seq":3}'),
+            $server->frame($server->replySubject(2, 1), self::pubAck(7, $fast->batchId(), 1)),
+        );
 
         try {
             $second->await();

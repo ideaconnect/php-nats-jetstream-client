@@ -11,6 +11,7 @@ use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\AuthenticationException;
 use IDCT\NATS\Exception\ConnectionException;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 
@@ -20,6 +21,7 @@ use IDCT\NATS\Tests\Support\OwnsTestResources;
  */
 final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     protected function tearDown(): void
@@ -76,8 +78,9 @@ final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
     /**
      * kills Concat + ConcatOperandRemoval @ line 1617 (drop-oldest slow-consumer message text).
      *
-     * With maxPending=1 and two messages for the same sid, the second triggers DropOldest: dequeue the
-     * first, emit a debug error, enqueue the second. The error message must be the exact, in-order text
+     * With maxPending=1 and two messages for the same sid, the second, brought by a later read than the first
+     * (#490), triggers DropOldest: dequeue the first, emit a debug error, enqueue the second. The error message must be
+     * the exact, in-order text
      * including the sid; reordering/removing operands changes it.
      */
     public function testDropOldestEmitsExactMessageWithSid(): void
@@ -86,7 +89,7 @@ final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
         $transport = new FakeTransport([
             sprintf(self::INFO_TEMPLATE, 1048576),
             "PONG\r\n",
-            "MSG updates 1 1\r\nA\r\nMSG updates 1 1\r\nB\r\n",
+            "MSG updates 1 1\r\nB\r\n",
         ]);
 
         $connection = $this->own(new NatsConnection(
@@ -106,6 +109,7 @@ final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
             $delivered[] = $m->payload;
         })->await();
 
+        self::queueByHand($connection, "MSG updates 1 1\r\nA\r\n");
         $connection->processIncoming()->await();
 
         self::assertCount(1, $errors);
@@ -126,7 +130,7 @@ final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
         $transport = new FakeTransport([
             sprintf(self::INFO_TEMPLATE, 1048576),
             "PONG\r\n",
-            "MSG updates 1 1\r\nA\r\nMSG updates 1 1\r\nB\r\n",
+            "MSG updates 1 1\r\nB\r\n",
         ]);
 
         $connection = $this->own(new NatsConnection(
@@ -146,6 +150,7 @@ final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
             $delivered[] = $m->payload;
         })->await();
 
+        self::queueByHand($connection, "MSG updates 1 1\r\nA\r\n");
         $connection->processIncoming()->await();
 
         self::assertCount(1, $errors);
@@ -169,7 +174,7 @@ final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
         $transport = new FakeTransport([
             sprintf(self::INFO_TEMPLATE, 1048576),
             "PONG\r\n",
-            "MSG updates 1 1\r\nA\r\nMSG updates 1 1\r\nB\r\n",
+            "MSG updates 1 1\r\nB\r\n",
         ]);
 
         $connection = $this->own(new NatsConnection(
@@ -185,6 +190,7 @@ final class NatsConnection_6MutationTest extends \PHPUnit\Framework\TestCase
         $connection->connect()->await();
         $connection->subscribe('updates', static function (NatsMessage $m): void {})->await();
 
+        self::queueByHand($connection, "MSG updates 1 1\r\nA\r\n");
         $thrown = null;
         try {
             $connection->processIncoming()->await();

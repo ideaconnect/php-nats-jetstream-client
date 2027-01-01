@@ -11,6 +11,7 @@ use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\JetStream\Consumers\PullPipelineConfig;
 use IDCT\NATS\JetStream\Consumers\PullPipelineControl;
 use IDCT\NATS\JetStream\JetStreamContext;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use PHPUnit\Framework\TestCase;
@@ -24,6 +25,7 @@ use PHPUnit\Framework\TestCase;
  */
 final class JetStreamContext_8MutationTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     protected function tearDown(): void
@@ -326,16 +328,23 @@ final class JetStreamContext_8MutationTest extends TestCase
     }
 
     // kills MethodCallRemoval @ 2231 ($this->client->markSubscriptionUnbounded($sid))
-    // With the pull inbox bounded (limit 2, DropOldest) three messages in one chunk lose the oldest 'a'
-    // before the router runs, so a batch=1 pull delivers 'b'. The unbounded mark keeps all three, so the
-    // real router delivers 'a' (and drops 'b','c' after the batch completes).
+    // With the pull inbox bounded (limit 2, DropOldest) a third message, which a read brings while the first
+    // two are still queued, drops the oldest 'a' before the router runs, so a batch=1 pull delivers 'b'. The
+    // unbounded mark keeps all three, so the real router delivers 'a' (and drops 'b','c' after the batch completes).
     public function testPullInboxIsExemptFromSlowConsumerBound(): void
     {
         $transport = new FakeTransport($this->infoPong());
-        $this->packedPullServer($transport, 'S', 'C', [
-            [['msg' => 'a'], ['msg' => 'b'], ['msg' => 'c']],
-        ]);
-        $js = $this->context($transport, new NatsOptions(maxPendingMessagesPerSubscription: 2));
+        $client = $this->own(new NatsClient(new NatsOptions(maxPendingMessagesPerSubscription: 2), $transport));
+        $client->connect()->await();
+        $js = $client->jetStream();
+        $transport->onWrite = static function (string $bytes) use ($client): array {
+            if (str_starts_with($bytes, 'PUB $JS.API.CONSUMER.MSG.NEXT.S.C ')) {
+                [$a, $b, $c] = array_map(static fn(string $payload): string => self::wireFrame('', 1, ['msg' => $payload]), ['a', 'b', 'c']);
+                self::queueByHand($client, $a . $b, $c);
+            }
+
+            return [];
+        };
 
         $received = [];
         $processed = $js->pullConsumer('S', 'C')

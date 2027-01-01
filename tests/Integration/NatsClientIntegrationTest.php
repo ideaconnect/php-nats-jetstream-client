@@ -22,6 +22,7 @@ use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Services\BasicJsonSchemaValidator;
 use IDCT\NATS\Services\Service;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\SeveringTransport;
 use IDCT\NATS\Transport\AmpSocketTransport;
@@ -33,6 +34,7 @@ use function Amp\Future\awaitAll;
 
 final class NatsClientIntegrationTest extends TestCase
 {
+    use DispatchesByHand;
     use IntegrationTestBootstrap;
 
     /**
@@ -1162,7 +1164,7 @@ final class NatsClientIntegrationTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            "MSG updates 1 5\r\nfirst\r\nMSG updates 1 6\r\nsecond\r\n",
+            "MSG updates 1 6\r\nsecond\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -1176,6 +1178,8 @@ final class NatsClientIntegrationTest extends TestCase
         $client->subscribe('updates', static function (NatsMessage $message): void {
             // Intentionally no-op: overflow is driven by pending queue constraints.
         })->await();
+        // An earlier read left the first message in the queue: only such messages count toward the bound (#490).
+        self::queueByHand($client, "MSG updates 1 5\r\nfirst\r\n");
 
         $this->expectException(ConnectionException::class);
         $this->expectExceptionMessage('Subscription queue overflow');

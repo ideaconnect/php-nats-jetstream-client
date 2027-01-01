@@ -26,6 +26,7 @@ use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Exception\SlowConsumerException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Protocol\ProtocolCodec;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\FixedNonceSigner;
 use IDCT\NATS\Tests\Support\FlakyTransport;
@@ -41,6 +42,7 @@ use function Amp\delay;
 
 final class NatsConnectionTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     protected function tearDown(): void
@@ -618,15 +620,16 @@ final class NatsConnectionTest extends TestCase
 
     public function testAutoUnsubscribeCompletesAndCleansUpEvenWhenSlowConsumerDropsMessages(): void
     {
-        // A burst of 4 frames for one sid arrives in a SINGLE chunk while the pending cap is 2 with the
-        // default DropOldest policy, so 2 are dropped before the handler ever runs. The server sent all
+        // A burst of 4 frames for one sid arrives while the pending cap is 2 with the default DropOldest
+        // policy: an earlier read left the first 2 in the queue (by hand below), and the read that brings the
+        // other 2 finds it full, so 2 are dropped before the handler ever runs. The server sent all
         // 4 (its UNSUB max), so auto-unsub must still complete and drop the subscription even though the
         // handler only saw 2 - otherwise the sid leaks forever and a reconnect would re-arm a ghost
         // (#112, counting at receive not at delivery).
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            "MSG updates 1 2\r\nm1\r\nMSG updates 1 2\r\nm2\r\nMSG updates 1 2\r\nm3\r\nMSG updates 1 2\r\nm4\r\n",
+            "MSG updates 1 2\r\nm3\r\nMSG updates 1 2\r\nm4\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -644,6 +647,7 @@ final class NatsConnectionTest extends TestCase
         // Arm auto-unsub for the full burst of 4 before any message is pumped.
         $connection->unsubscribe($sid, 4)->await();
 
+        self::queueByHand($connection, "MSG updates 1 2\r\nm1\r\nMSG updates 1 2\r\nm2\r\n");
         $connection->processIncoming()->await();
 
         // DropOldest kept the two newest; the handler saw fewer than the max, but the subscription is
@@ -1144,7 +1148,7 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            "MSG updates 1 1\r\nA\r\nMSG updates 1 1\r\nB\r\n",
+            "MSG updates 1 1\r\nB\r\n",
         ]);
 
         $connection = $this->own(new NatsConnection(
@@ -1160,6 +1164,7 @@ final class NatsConnectionTest extends TestCase
         $connection->connect()->await();
         $connection->subscribe('updates', static function (NatsMessage $message): void {})->await();
 
+        self::queueByHand($connection, "MSG updates 1 1\r\nA\r\n");
         $connection->processIncoming()->await();
 
         self::assertCount(1, $errors);
@@ -2634,7 +2639,7 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            "MSG updates 1 5\r\nfirst\r\nMSG updates 1 6\r\nsecond\r\n",
+            "MSG updates 1 6\r\nsecond\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -2650,6 +2655,7 @@ final class NatsConnectionTest extends TestCase
             $delivered[] = $message->payload;
         })->await();
 
+        self::queueByHand($connection, "MSG updates 1 5\r\nfirst\r\n");
         $connection->processIncoming()->await();
 
         self::assertSame(['second'], $delivered);
@@ -2663,7 +2669,7 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            "MSG updates 1 5\r\nfirst\r\nMSG updates 1 6\r\nsecond\r\n",
+            "MSG updates 1 6\r\nsecond\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -2679,6 +2685,7 @@ final class NatsConnectionTest extends TestCase
             $delivered[] = $message->payload;
         })->await();
 
+        self::queueByHand($connection, "MSG updates 1 5\r\nfirst\r\n");
         $connection->processIncoming()->await();
 
         self::assertSame(['first'], $delivered);
@@ -2692,7 +2699,7 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            "MSG updates 1 5\r\nfirst\r\nMSG updates 1 6\r\nsecond\r\n",
+            "MSG updates 1 6\r\nsecond\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -2707,6 +2714,7 @@ final class NatsConnectionTest extends TestCase
         $this->expectException(ConnectionException::class);
         $this->expectExceptionMessage('Subscription queue overflow');
 
+        self::queueByHand($connection, "MSG updates 1 5\r\nfirst\r\n");
         $connection->processIncoming()->await();
     }
 
@@ -2720,7 +2728,7 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             self::HANDSHAKE_INFO,
             "PONG\r\n",
-            "MSG updates 1 5\r\nfirst\r\nMSG updates 1 6\r\nsecond\r\n",
+            "MSG updates 1 6\r\nsecond\r\n",
         ]);
         $connection = $this->own(new NatsConnection(
             new NatsOptions(maxPendingMessagesPerSubscription: 1, slowConsumerPolicy: SlowConsumerPolicy::Error),
@@ -2729,6 +2737,7 @@ final class NatsConnectionTest extends TestCase
         $connection->connect()->await();
         $sid = $connection->subscribe('updates', static function (NatsMessage $message): void {})->await();
 
+        self::queueByHand($connection, "MSG updates 1 5\r\nfirst\r\n");
         try {
             $connection->processIncoming()->await();
             self::fail('expected the overflow to surface');
@@ -2749,8 +2758,8 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            // sid 1 gets two messages (second overflows with maxPending=1); sid 2's message follows.
-            "MSG a 1 2\r\nm1\r\nMSG a 1 2\r\nm2\r\nMSG b 2 2\r\nm3\r\n",
+            // sid 1's queue holds m1 already (by hand below): m2 overflows with maxPending=1; sid 2's message follows.
+            "MSG a 1 2\r\nm2\r\nMSG b 2 2\r\nm3\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -2770,6 +2779,7 @@ final class NatsConnectionTest extends TestCase
             $receivedB[] = $message->payload;
         })->await();
 
+        self::queueByHand($connection, "MSG a 1 2\r\nm1\r\n");
         try {
             $connection->processIncoming()->await();
             self::fail('expected the overflow to surface after dispatch');
@@ -2795,10 +2805,10 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            // m1 fills the cap-1 queue and is delivered; m2 overflows under Error (dropped + surfaced)
-            // in the SAME chunk. A conformant server, having written both toward `UNSUB sid 2`, sends
-            // no third message - so the test never asserts an impossible follow-up delivery.
-            "MSG updates 1 2\r\nm1\r\nMSG updates 1 2\r\nm2\r\n",
+            // m1 (by hand below) fills the cap-1 queue and is delivered; m2, which the next read brings,
+            // overflows under Error (dropped + surfaced). A conformant server, having written both toward
+            // `UNSUB sid 2`, sends no third message - so the test never asserts an impossible follow-up delivery.
+            "MSG updates 1 2\r\nm2\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -2817,6 +2827,7 @@ final class NatsConnectionTest extends TestCase
         // as sent, so it considers the max reached and stops after them.
         $connection->unsubscribe($sid, 2)->await();
 
+        self::queueByHand($connection, "MSG updates 1 2\r\nm1\r\n");
         // The Error-policy overflow surfaces loudly: processIncoming() throws the overflow exception
         // (its single surfacing point) rather than dropping m2 silently.
         try {
@@ -2855,9 +2866,9 @@ final class NatsConnectionTest extends TestCase
         $transport = new FakeTransport([
             'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
             "PONG\r\n",
-            // One chunk, three frames: m1 fills the cap-1 queue, m2 overflows (first error -> rethrown),
-            // m3 overflows again (second error -> reported via the error listener by dispatchFrames).
-            "MSG updates 1 2\r\nm1\r\nMSG updates 1 2\r\nm2\r\nMSG updates 1 2\r\nm3\r\n",
+            // m1 fills the cap-1 queue (by hand below). Then one chunk, two frames: m2 overflows (first error ->
+            // rethrown), m3 overflows again (second error -> reported via the error listener by dispatchFrames).
+            "MSG updates 1 2\r\nm2\r\nMSG updates 1 2\r\nm3\r\n",
         ]);
 
         $options = new NatsOptions(
@@ -2875,6 +2886,7 @@ final class NatsConnectionTest extends TestCase
             $received[] = $message->payload;
         })->await();
 
+        self::queueByHand($connection, "MSG updates 1 2\r\nm1\r\n");
         // The first overflow (m2) is rethrown to the caller; m1 still drains.
         try {
             $connection->processIncoming()->await();

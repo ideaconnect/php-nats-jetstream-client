@@ -10,6 +10,7 @@ use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
@@ -32,6 +33,7 @@ use function Amp\delay;
  */
 final class ServerErrorKeepingConnectionTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     protected function tearDown(): void
@@ -251,7 +253,8 @@ final class ServerErrorKeepingConnectionTest extends TestCase
         ), $transport));
         $connection->connect()->await();
         $sid = $connection->subscribe('updates', static function (): void {})->await();
-        $overflow = "MSG updates {$sid} 5\r\nfirst\r\nMSG updates {$sid} 6\r\nsecond\r\n";
+        self::queueByHand($connection, "MSG updates {$sid} 5\r\nfirst\r\n");
+        $overflow = "MSG updates {$sid} 6\r\nsecond\r\n";
         $error = "-ERR 'maximum subscriptions exceeded'\r\n";
         $transport->pushReadChunk($overflowFirst ? $overflow . $error : $error . $overflow);
 

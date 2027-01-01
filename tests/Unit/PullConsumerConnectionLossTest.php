@@ -19,6 +19,7 @@ use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Exception\SlowConsumerException;
 use IDCT\NATS\JetStream\Consumers\PullConsumerIterator;
 use IDCT\NATS\JetStream\JetStreamContext;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
 use IDCT\NATS\Tests\Support\WatchedTransport;
@@ -62,6 +63,7 @@ use PHPUnit\Framework\TestCase;
  */
 final class PullConsumerConnectionLossTest extends TestCase
 {
+    use DispatchesByHand;
     use ReconnectScenarios;
 
     private const PULL_SUBJECT = '$JS.API.CONSUMER.MSG.NEXT.S.C';
@@ -232,7 +234,7 @@ final class PullConsumerConnectionLossTest extends TestCase
      * own, on a connection that stays open. With handlerErrorsFailOperations the read that delivers a message to another
      * subscription whose handler throws fails with what it threw, an exception or an \Error; with
      * slowConsumerErrorsFailOperations, under the Error policy with room for two messages per subscription, the read
-     * that brings a SubscriptionQueue a third fails with a SlowConsumerException. The pull holds m-1 and m-2 then: the
+     * that brings a SubscriptionQueue's subscription a third fails with a SlowConsumerException. The pull holds m-1 and m-2 then: the
      * handler gets both, and handle() throws the read's failure, the connection still Open. The handler used to get
      * nothing.
      */
@@ -269,10 +271,13 @@ final class PullConsumerConnectionLossTest extends TestCase
         $this->waitUntil(static fn(): bool => $server->sid !== null && $watched->readsUnderWay === 1);
         $this->sendEachInAReadOfItsOwn($transport, $watched, $server, ['m-1', 'm-2']);
 
+        if ($failure === 'overflow') {
+            // Left by an earlier read: only such messages count toward the bound (#490).
+            self::queueByHand($client, ReconnectingTransport::msgFrame('backlog', $otherSid, 'b1') . ReconnectingTransport::msgFrame('backlog', $otherSid, 'b2'));
+        }
         $transport->pushFrame($failure !== 'overflow'
             ? ReconnectingTransport::msgFrame('other', $otherSid, 'x')
-            : ReconnectingTransport::msgFrame('backlog', $otherSid, 'b1') . ReconnectingTransport::msgFrame('backlog', $otherSid, 'b2')
-                . ReconnectingTransport::msgFrame('backlog', $otherSid, 'b3'));
+            : ReconnectingTransport::msgFrame('backlog', $otherSid, 'b3'));
         [, $error] = self::settle($run);
 
         if ($failure !== 'overflow') {

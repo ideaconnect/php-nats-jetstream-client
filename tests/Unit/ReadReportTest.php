@@ -9,6 +9,7 @@ use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsMessage;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
@@ -29,6 +30,7 @@ use Psr\Log\LoggerInterface;
  */
 final class ReadReportTest extends TestCase
 {
+    use DispatchesByHand;
     use ReconnectScenarios;
 
     protected function tearDown(): void
@@ -76,7 +78,7 @@ final class ReadReportTest extends TestCase
         $listener->connection = $connection;
         $slow = $connection->subscribe('slow', static function (): void {})->await();
         $orders = $this->recordingSubscription($connection, 'orders');
-        $transport->pushFrame(self::framesFor($trigger, $slow) . ReconnectingTransport::msgFrame('orders', $orders->sid, 'x1'));
+        $transport->pushFrame(self::framesFor($trigger, $connection, $slow) . ReconnectingTransport::msgFrame('orders', $orders->sid, 'x1'));
         // The next read: the one the listener makes.
         $transport->pushFrame(ReconnectingTransport::msgFrame('orders', $orders->sid, 'x2'));
 
@@ -98,7 +100,7 @@ final class ReadReportTest extends TestCase
         $connection = $this->connection($transport, $policy, $recorder->errorListener(), new ThrowingLogger($report));
         $slow = $this->recordingSubscription($connection, 'slow');
         $orders = $this->recordingSubscription($connection, 'orders');
-        $transport->pushFrame(self::framesFor($trigger, $slow->sid) . ReconnectingTransport::msgFrame('orders', $orders->sid, 'x1'));
+        $transport->pushFrame(self::framesFor($trigger, $connection, $slow->sid) . ReconnectingTransport::msgFrame('orders', $orders->sid, 'x1'));
 
         $connection->processIncoming()->await();
 
@@ -184,7 +186,7 @@ final class ReadReportTest extends TestCase
         };
         $connection = $this->connection($transport, $policy, null, $logger);
         $slow = $connection->subscribe('slow', static function (): void {})->await();
-        $transport->pushFrame(self::framesFor($trigger, $slow));
+        $transport->pushFrame(self::framesFor($trigger, $connection, $slow));
 
         $connection->processIncoming()->await();
 
@@ -234,14 +236,18 @@ final class ReadReportTest extends TestCase
         return $subscription;
     }
 
-    private static function framesFor(string $trigger, int $slowSid): string
+    /**
+     * The frames that make the read report $trigger. For an overflow, the slow subscription's queue of two is filled
+     * first, as an earlier read does whose messages nobody has taken yet: only those count toward the bound (#490).
+     */
+    private static function framesFor(string $trigger, NatsConnection $connection, int $slowSid): string
     {
         if ($trigger !== 'overflow') {
             return $trigger;
         }
 
-        return ReconnectingTransport::msgFrame('slow', $slowSid, 's1')
-            . ReconnectingTransport::msgFrame('slow', $slowSid, 's2')
-            . ReconnectingTransport::msgFrame('slow', $slowSid, 's3');
+        self::queueByHand($connection, ReconnectingTransport::msgFrame('slow', $slowSid, 's1') . ReconnectingTransport::msgFrame('slow', $slowSid, 's2'));
+
+        return ReconnectingTransport::msgFrame('slow', $slowSid, 's3');
     }
 }
