@@ -1252,11 +1252,14 @@ final class PullConsumerClientDrainTest extends TestCase
     /**
      * Guard, passes on both: a drain whose deadline comes during its flush counts what the runs hold although it has not
      * asked them yet (#213): the pull (batch 3) holds m-1 and m-2, the server never answers the drain's PING, and the
-     * budget is a third of a second. The seal counts both, the report names them once, and the run, asked once the flush
-     * has ended, hands nothing over and returns 0, rather than fail at the close. On 2.24.3 the drain asked the run after
-     * its flush and counted it at its deadline, to the same effect. A seal that counted only the runs already asked
-     * reported nothing; a drain that asked no run once its delivery phase was sealed left the run to fail with
-     * "Connection is not open".
+     * budget is 300 ms. The seal counts both, the report names them once, and the run, asked once the flush has ended,
+     * hands nothing over and returns 0, rather than fail at the close. On 2.24.3 the drain asked the run after its flush
+     * and counted it at its deadline, to the same effect. A seal that counted only the runs already asked reported
+     * nothing; a drain that asked no run once its delivery phase was sealed left the run to fail with "Connection is not
+     * open".
+     *
+     * All of this needs the seal's timer to fire before the flush's, and both end at the drain's deadline. So the test
+     * blocks the event loop past the budget once the flush's PING is written (#491).
      */
     public function testADeadlineDuringTheFlushCountsWhatTheRunsHoldBeforeTheyAreAsked(): void
     {
@@ -1269,9 +1272,21 @@ final class PullConsumerClientDrainTest extends TestCase
         $this->sendEachInAReadOfItsOwn($transport, $watched, $server->sids['C'], 'C', ['m-1', 'm-2']);
 
         $transport->answerPings = false;
+        // The budget runs out before the flush sets its own timer, of 1 ms at least, so the seal's fires first. With the
+        // flush's first, both wrong drains above could pass; and when it also fired a moment before the deadline, the run
+        // was asked in time and handed both messages over. Blocks on purpose: a delay() here holds up the write of the
+        // PING, and the drain's wait for that write ends at the deadline too.
+        $pings = 0;
+        $transport->afterWrite = static function (string $bytes) use (&$pings): void {
+            if ($bytes === "PING\r\n") {
+                ++$pings;
+                usleep(350_000);
+            }
+        };
         $client->drain()->await(new TimeoutCancellation(5));
         [$processed, $error] = self::settle($run);
 
+        self::assertSame(1, $pings, 'the event loop was blocked past the budget once the flush\'s PING was written');
         self::assertSame(
             ['drain deadline exceeded: 2 buffered message(s) were not delivered before close'],
             $recorder->errorsContaining('drain deadline exceeded'),

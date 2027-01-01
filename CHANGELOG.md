@@ -24,12 +24,12 @@ of the next release that names the release and the entry it corrects.
 
 - `[bugfix]` Messages were lost when the server closed the connection and a listener or the logger then awaited something
   (#494), an async log write say. The reconnect called your `Disconnected` listener first, and read what the server had
-  sent after it. A `drainSubscription()` with `waitForReconnect: false`, or any drain whose budget that listener outlasted,
-  gave the messages up meanwhile: up to all of them, and nothing reported it. The reconnect now reads first, and calls
-  your listeners and the logger after that.
+  sent after it. Meanwhile a `drainSubscription()` with `waitForReconnect: false`, or whose budget the listener outlasted,
+  gave the messages up, and so did a `drain()` behind another call that had found the close: up to all of them, and
+  nothing reported it. The reconnect now reads first, and calls your listeners and the logger after that.
 - `[bugfix]` With `waitForReconnect: false`, a `drain()` right behind an awaited `publish()` that had found the close lost
-  what the reconnect had not read yet, without a report and whatever the listeners did (#494): 288 of 300 messages. It now
-  reports all of them as discarded.
+  what the reconnect had not read yet, without a report and whatever the listeners did (#494): 288 of 300 messages of 1 kB
+  with a `readChunkSizeBytes` of 4,096. It now reports all of them as discarded.
 - `[bugfix]` The number of discarded messages was too high when the `errorListener` awaited (#494). While it did, messages
   that were already counted were handed over all the same, or counted again by another call: 1,197 for 600 messages with
   `drainSubscription()` and `drain()` at once. Each message is now handed over or counted, once.
@@ -50,6 +50,12 @@ of the next release that names the release and the entry it corrects.
 - `[docs]` New `ListenerThatAwaitsBehindACloseTest` (42 cases, #494): 300 unread messages, the close, and a listener or a
   logger that awaits, over TCP and TLS. In `DrainOfAClosedConnectionTest` the `-ERR` now comes behind the drain's count, and
   the test of that has a new name, `testAReconnectThatADrainGaveUpOnReportsTheErrAndDoesNotDial`.
+- `[docs]` `testADeadlineDuringTheFlushCountsWhatTheRunsHoldBeforeTheyAreAsked` could fail about once in 1000 runs, and
+  often passed with either of the two wrong drains it is there to catch (#491). The drain's seal and its flush each have
+  a timer that ends at the drain's deadline. When the flush's fired first, both wrong drains could pass. When it also
+  fired a moment before the deadline, the run was asked in time and handed its two messages over, which is correct, and
+  the test failed. The test now blocks the event loop past the budget once the flush's `PING` is written, so the seal is
+  always first. The client is unchanged.
 
 ## [2.52.29] - 2027-01-01
 
