@@ -231,7 +231,7 @@ final class LostConnectionLastFramesTest extends TestCase
 
     /**
      * The queue that subscribeQueue() returns gets such a backlog in one delivery, after the last read of it: nobody could
-     * have polled it in between, so all of it counts as one read's (#490). Up to 2.52.27 it kept 1,024 messages.
+     * have polled it in between, so all of it counts as one read's (#490). Up to 2.52.28 it kept 1,024 messages.
      */
     public function testAPollingQueueKeepsABacklogOfManyReadsPastItsBound(): void
     {
@@ -251,7 +251,7 @@ final class LostConnectionLastFramesTest extends TestCase
 
     /**
      * What checks took from a connection that is still open is all handed over. It comes back in reads of the usual size,
-     * with a delivery in between: in one piece, 5,000 messages were 3,976 too many for the queue up to 2.52.27 (#490).
+     * with a delivery in between: in one piece, 5,000 messages were 3,976 too many for the queue up to 2.52.28 (#490).
      */
     public function testABacklogTakenFromAnOpenConnectionIsAllHandedOver(): void
     {
@@ -342,10 +342,10 @@ final class LostConnectionLastFramesTest extends TestCase
     }
 
     /**
-     * Another fiber's read waits on the socket, and PHP was blocked when the close came: the recovery leaves the socket to
-     * that read, where a second read is an error, and the publish arrives.
+     * Another fiber's read waits on the socket, and PHP was blocked when the close came: the recovery waits for that read,
+     * since a second one beside it is an error, and the publish arrives.
      */
-    public function testTheRecoveryLeavesTheSocketToAReadThatWaits(): void
+    public function testTheRecoveryDoesNotReadBesideAReadThatWaits(): void
     {
         [$server, $client] = $this->connected();
         $read = async(static function () use ($client): void {

@@ -29,12 +29,16 @@ interface PeerCloseAwareTransportInterface extends TransportInterface
      * close_notify, a Close frame).
      *
      * Must return at once, and answer false when it cannot tell, with no connection say. An implementation may take
-     * bytes from the socket to find out. The next {@see readLine()} calls then return them first, and a readLine() that
-     * already waits must not be left without them.
+     * bytes from the socket to find out. The next {@see readLine()} calls then return them first.
+     *
+     * Another fiber's readLine() can already wait for those bytes. An implementation that takes them has to wake it, so
+     * that it returns them, before anything that comes later (#489). It has to wake it on a true in any case: a recovery
+     * waits for that readLine(), for requestTimeoutMs at most, before it reads the rest.
      *
      * After a true, readLine() returns what is left and then fails with a {@see TransportClosedException}, without
      * waiting: a recovery reads until then. An implementation may still answer false when something a read has to
-     * deliver stands in front of the close, as this interface asked up to 2.52.21; the write that asked is then lost.
+     * deliver stands in front of the close, as this interface asked up to 2.52.21, or while a readLine() waits for it,
+     * as the built-in transports did up to 2.52.27; the write that asked is then lost, and messages can be.
      *
      * Stays true once a readLine() has met that end, until close(): the connection does not close the socket in the same
      * moment - an error listener can suspend in between - and a write made then is as lost as one made before (#477).
