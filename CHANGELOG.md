@@ -28,6 +28,9 @@ of the next release that names the release and the entry it corrects.
   fired a moment before the deadline, the run was asked in time and handed its two messages over, which is correct, and
   the test failed. The test now blocks the event loop past the budget once the flush's `PING` is written, so the seal is
   always first. The client is unchanged.
+- `[docs]` The README said that a poll of a `subscribeQueue()` queue does not meet an overflow. It can, though
+  seldom (#496). The shared reply inbox is now listed among the inboxes exempt from the pending bound, and a new test
+  in `PendingBoundPerReadTest` fails without that exemption. The client is unchanged.
 
 ## [2.52.29] - 2027-01-01
 
