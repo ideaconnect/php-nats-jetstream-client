@@ -2134,7 +2134,9 @@ to know:
   dials no server.
 - The server does not come back, or your `Disconnected` listener takes longer than the budget: the drain
   takes its whole budget. It then hands over the first message, whose `ack()` fails, and counts the others
-  in the "drain deadline exceeded" error.
+  in the "drain deadline exceeded" error. On a client that may not reconnect, or not wait for it, an
+  `errorListener` that takes longer than the budget to hear of the close has a similar effect: no message is
+  handed over, and that error counts them all.
 - The reconnect gives up while the drain waits for it, its attempts used up (`maxReconnectAttempts`) or its
   credentials refused: no message is handed over. The `errorListener` hears how many there were:
   `Connection closed: N parsed inbound message(s) were discarded undelivered`.

@@ -18,6 +18,44 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` `drain()` and `drainSubscription()` lost messages when the server closed the connection while another
+  fiber's read waited on the socket, that of a `processIncoming()` loop say (#485). Over TLS and `wss://` none of the
+  unread messages was handed over. Over TCP and `ws://` it was what one read takes, 128 KiB at most by default. Nothing
+  reported the rest. Both calls now let that read run before they look for the close, and all the messages are handed
+  over.
+- `[bugfix]` A `publish()` or an `ack()` made during a `drain()` could resolve with its message lost when the server had
+  closed the connection behind something such a read still had to take, a `PING` say (#485). It now lets the read run as
+  well, finds the close and fails.
+- `[bugfix]` `drain()` lost the waiting messages without a report when the client may not reconnect, or not wait for it,
+  and its `errorListener` took longer than `requestTimeoutMs` to hear of the close (#485). It now reads them first and
+  counts them: `drain deadline exceeded: N buffered message(s) were not delivered before close`.
+
+### Upgrade notes
+
+- On such a client the `errorListener` now hears an `-ERR` the server sent in front of its close before it hears of the
+  close. It was the other way round.
+- While another fiber's read waits on the socket, a `publish()` during a `drain()` goes out up to two turns of the event
+  loop later than before. Publishes keep their order, and the drain waits for them before it closes the connection. A
+  `request()` or a JetStream publish made right behind a `publish()` that you do not await can reach the server first:
+  await the `publish()` where the order counts.
+
+### Documentation
+
+- `[docs]` The README of 2.52.24 said that `drain()` hands over the messages when another fiber's read waits on the
+  socket as the close comes, and that `drainSubscription()` hands over what the server had sent. Neither held over TLS
+  and `wss://`, nor over TCP and `ws://` for more than one read takes (#485). Both are true from this release on.
+
+### Testing & CI
+
+- `[docs]` `DrainOfAClosedConnectionTest` grew from 44 to 70 cases (#485): both calls beside a waiting read, over TCP
+  and TLS, with more than one read takes, and what the wait must not change on a healthy connection. New
+  `tests/Support/LateReadTransport.php` hands a read's bytes on one turn of the event loop late, as the ext-ev driver
+  does.
+
 ## [2.52.24] - 2026-12-31
 
 ### Fixed
