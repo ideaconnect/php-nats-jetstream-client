@@ -355,8 +355,8 @@ final class ChunkDispatchOrderTest extends TestCase
     /**
      * Guard: the bound still counts for a subscription whose handler failed and left the rest of its queue, which the
      * reads of operations do not continue. With handlerErrorsFailOperations each flush hands over one message, and its
-     * handler throws. m2 stays queued, m3 fills the queue of two, and m4 drops m2. Without a bound the queue grew with
-     * every such read, for as long as the LameDuck listener waited.
+     * handler throws. The first leaves m2 and m3, which fill the queue of two, and m4, which the second brings, drops m2.
+     * Without a bound the queue grew with every such read, for as long as the LameDuck listener waited.
      */
     public function testTheBoundStillCountsForASubscriptionWhoseHandlerFailed(): void
     {
@@ -384,7 +384,7 @@ final class ChunkDispatchOrderTest extends TestCase
                 $failures++;
             }
         };
-        foreach ([['m1', 'm2'], ['m3', 'm4']] as $payloads) {
+        foreach ([['m1', 'm2', 'm3'], ['m4']] as $payloads) {
             $transport->pushFrame(self::messages($sid, ...$payloads) . "PONG\r\n");
             $meetsAFailure($connection->flush());
         }

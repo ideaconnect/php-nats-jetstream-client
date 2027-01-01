@@ -226,6 +226,26 @@ final class LostConnectionLastFramesTest extends TestCase
     }
 
     /**
+     * The queue that subscribeQueue() returns gets such a backlog in one delivery, after the last read of it: nobody could
+     * have polled it in between, so all of it counts as one read's (#490). Up to 2.52.27 it kept 1,024 messages.
+     */
+    public function testAPollingQueueKeepsABacklogOfManyReadsPastItsBound(): void
+    {
+        [, $client, $transport] = $this->connected();
+        $queue = $client->subscribeQueue('jobs')->await();
+        $client->flush()->await(new TimeoutCancellation(self::WATCHDOG));
+        $payloads = self::payloads(2_000, 400);
+        $this->sendWhileChecksTake($transport, implode('', array_map(static fn(string $payload): string => ReconnectingTransport::msgFrame('jobs', $queue->sid, $payload), $payloads)));
+        $this->closeUnread($transport);
+
+        $this->publishAndWait($client);
+
+        self::assertSame($payloads, array_map(static fn(NatsMessage $message): string => $message->payload, $queue->fetchAll(2_000)));
+        self::assertSame(0, $queue->droppedCount());
+        self::assertSame([], $this->errors);
+    }
+
+    /**
      * What checks took from a connection that is still open comes back in reads of the usual size, so that the queue is
      * delivered in between: in one piece, 5,000 messages were 3,976 too many for it.
      */

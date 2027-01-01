@@ -29,6 +29,7 @@ use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\JetStream\KeyValue\KeyValueBucket;
 use IDCT\NATS\JetStream\Models\StreamInfo;
 use IDCT\NATS\JetStream\Schedule;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OrderedRecreateServer;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
@@ -43,6 +44,7 @@ use function Amp\delay;
 
 final class JetStreamContextTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     private const INFO_2_12 = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n";
@@ -6188,7 +6190,7 @@ final class JetStreamContextTest extends TestCase
         $create = '{"stream_name":"ORDERS","name":"PROC","config":{"deliver_subject":"deliver.proc"}}';
         $this->muxReplies($transport, [sprintf("MSG _INBOX.a 1 %d\r\n%s\r\n", strlen($create), $create)]);
         $transport->enqueueOnWriteContaining['SUB deliver.proc '] = [
-            "MSG deliver.proc 2 3\r\nm-1\r\nMSG deliver.proc 2 3\r\nm-2\r\nMSG deliver.proc 2 3\r\nm-3\r\n",
+            "MSG deliver.proc 2 3\r\nm-3\r\n",
         ];
 
         $errors = [];
@@ -6211,6 +6213,7 @@ final class JetStreamContextTest extends TestCase
             $client->jetStream()->subscribePushConsumer('ORDERS', 'PROC', $handler, 'deliver.proc')->await();
         }
 
+        self::queueByHand($client, "MSG deliver.proc 2 3\r\nm-1\r\nMSG deliver.proc 2 3\r\nm-2\r\n");
         $client->processIncoming()->await();
 
         self::assertSame(['m-2', 'm-3'], $received);

@@ -17,6 +17,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Core\SubscriptionQueue;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\SlowConsumerException;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
 use IDCT\NATS\Tests\Support\OperationsThatRead;
@@ -47,6 +48,7 @@ use function Amp\delay;
  */
 final class SlowConsumerErrorPolicyTest extends TestCase
 {
+    use DispatchesByHand;
     use OperationsThatRead;
     use ReconnectScenarios;
 
@@ -434,9 +436,9 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         $transport = new ReconnectingTransport();
         $recorder = new LifecycleRecorder();
         $client = $this->errorPolicyClient($transport, $recorder, handlerFailuresFailOperations: $read === 'request failing');
-        $queue = $client->subscribeQueue('jobs')->await();
+        $queue = $this->queueBuiltByHand($client, 'jobs');
         $trigger = $client->subscribe('trigger', static function () use ($queue, $transport): void {
-            // Three jobs in the poll's read; the queue's subscription holds two. Nothing here catches the
+            // Three jobs in the poll's read; the queue, built by hand, holds two. Nothing here catches the
             // overflow that the poll then throws.
             $transport->pushFrame(
                 ReconnectingTransport::msgFrame('jobs', $queue->sid, 'j1')
@@ -509,13 +511,14 @@ final class SlowConsumerErrorPolicyTest extends TestCase
 
     /**
      * fetchAll() failing on its own subscription's overflow puts back what it had already taken from the
-     * buffer, in order, for the next call. Those messages used to be lost with the failed call.
+     * buffer, in order, for the next call. Those messages used to be lost with the failed call. The queue is built
+     * by hand: what one read brings does not overflow a queue from subscribeQueue() (#490).
      */
     public function testSubscriptionQueueFetchAllKeepsWhatItCollectedWhenItFails(): void
     {
         $transport = new ReconnectingTransport();
         $client = $this->errorPolicyClient($transport, new LifecycleRecorder());
-        $queue = $client->subscribeQueue('jobs')->await();
+        $queue = $this->queueBuiltByHand($client, 'jobs');
         $transport->pushFrame(ReconnectingTransport::msgFrame('jobs', $queue->sid, 'j1'));
         $client->processIncoming()->await();
         // fetchAll() takes j1 from the buffer, then reads three more in one read: the third overflows.
@@ -576,7 +579,7 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         $client = $this->errorPolicyClient($transport, $recorder);
         $queue = $this->fullQueue($client, $transport);
         $other = $client->subscribe('other', static function (): void {})->await();
-        $transport->pushFrame(self::overflowOf($other) . ReconnectingTransport::msgFrame('backlog', $queue->sid, 'b3') . "BOGUS\r\n");
+        $transport->pushFrame(self::overflowOf($client, $other) . ReconnectingTransport::msgFrame('backlog', $queue->sid, 'b3') . "BOGUS\r\n");
 
         $thrown = null;
         try {
@@ -610,7 +613,7 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         $client = $this->errorPolicyClient($transport, $recorder);
         $other = $client->subscribe('other', static function (): void {})->await();
         $fatal = "-ERR 'Unknown Protocol Operation'\r\n";
-        $transport->pushFrame($overflowFirst ? self::overflowOf($other) . $fatal : $fatal . self::overflowOf($other));
+        $transport->pushFrame($overflowFirst ? self::overflowOf($client, $other) . $fatal : $fatal . self::overflowOf($client, $other));
 
         try {
             $client->processIncoming()->await();
@@ -634,7 +637,7 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         $recorder = new LifecycleRecorder();
         $client = $this->errorPolicyClient($transport, $recorder, reconnect: false);
         $other = $client->subscribe('other', static function (): void {})->await();
-        $transport->pushFrame(self::overflowOf($other) . "BOGUS\r\n");
+        $transport->pushFrame(self::overflowOf($client, $other) . "BOGUS\r\n");
 
         try {
             $client->processIncoming()->await();
@@ -684,16 +687,23 @@ final class SlowConsumerErrorPolicyTest extends TestCase
                 $transport->pushFrame(ReconnectingTransport::msgFrame('orders', $orders->sid, 'x2'));
             }
         };
-        $transport->responder = static fn(string $subject, ?string $replyTo, string $payload): array => $subject === 'svc' && $replyTo !== null
-            ? [
-                ReconnectingTransport::msgFrame('slow', $slow, 's1')
-                . ReconnectingTransport::msgFrame('slow', $slow, 's2')
-                . ReconnectingTransport::msgFrame('slow', $slow, 's3')
+        $transport->responder = static function (string $subject, ?string $replyTo) use ($client, $transport, $slow, $orders): array {
+            if ($subject !== 'svc' || $replyTo === null) {
+                return $replyTo === null ? [] : $transport->replyFrame($replyTo, 'pong');
+            }
+
+            // Queued only now, when the next read is the one that brings s3: an earlier one would hand them over.
+            self::queueByHand($client, ReconnectingTransport::msgFrame('slow', $slow, 's1') . ReconnectingTransport::msgFrame('slow', $slow, 's2'));
+
+            return [
+                ReconnectingTransport::msgFrame('slow', $slow, 's3')
                 . ReconnectingTransport::msgFrame('orders', $orders->sid, 'x1')
                 . implode('', $transport->replyFrame($replyTo, 'pong')),
-            ]
-            : [];
+            ];
+        };
 
+        // The first request subscribes the reply inbox, and a read of its own brings the answer to that.
+        self::assertSame('pong', $client->request('first', 'ping')->await()->payload);
         self::assertSame('pong', $client->request('svc', 'ping')->await()->payload);
         self::assertSame(['x1', 'x2'], $orders->payloads);
         self::assertFalse($client->isSubscriptionActive($slow), 'the listener drained it');
@@ -712,7 +722,7 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         $failing = $client->subscribe('failing', static function (): void {
             throw new \RuntimeException('handler failed');
         })->await();
-        $transport->pushFrame(self::overflowOf($other) . ReconnectingTransport::msgFrame('failing', $failing, 'x') . "BOGUS\r\n");
+        $transport->pushFrame(self::overflowOf($client, $other) . ReconnectingTransport::msgFrame('failing', $failing, 'x') . "BOGUS\r\n");
 
         (new \ReflectionMethod(NatsConnection::class, 'consumeHeartbeatResponse'))->invoke($this->connectionOf($client));
 
@@ -1208,14 +1218,17 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         yield 'fetchAll()' => ['fetchAll'];
     }
 
-    /** A polling queue still fails on an overflow of its own subscription: that loss is its caller's to see. */
+    /**
+     * A polling queue still fails on an overflow of its own subscription: that loss is its caller's to see. The queue
+     * is built by hand: what one read brings does not overflow a queue from subscribeQueue() (#490).
+     */
     #[DataProvider('polls')]
     public function testSubscriptionQueueStillFailsOnItsOwnOverflow(string $poll): void
     {
         $transport = new ReconnectingTransport();
         $client = $this->errorPolicyClient($transport, new LifecycleRecorder());
-        $queue = $client->subscribeQueue('jobs')->await();
-        // Three messages in one read: the subscription's queue holds two.
+        $queue = $this->queueBuiltByHand($client, 'jobs');
+        // Three messages in one read: the queue holds two.
         $transport->pushFrame(
             ReconnectingTransport::msgFrame('jobs', $queue->sid, 'j1')
             . ReconnectingTransport::msgFrame('jobs', $queue->sid, 'j2')
@@ -1292,13 +1305,13 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         $transport = new ReconnectingTransport();
         $recorder = new LifecycleRecorder();
         $client = $this->errorPolicyClient($transport, $recorder);
-        $other = $client->subscribe('other', static function (): void {})->await();
+        $other = $this->busySubscription($client, $transport, 'other');
         $service = $client->service('echo', '1.0.0')
             ->addEndpoint('echo', 'svc.echo', static fn(NatsMessage $message): string => 'echo:' . $message->payload);
         $service->start()->await();
         $endpoint = $transport->sidFor('svc.echo');
         self::assertNotNull($endpoint);
-        $transport->pushFrame(self::overflowOf($other) . ReconnectingTransport::msgFrame('svc.echo', $endpoint, 'hi', '_INBOX.caller.1'));
+        $transport->pushFrame(ReconnectingTransport::msgFrame('other', $other, 'o4') . ReconnectingTransport::msgFrame('svc.echo', $endpoint, 'hi', '_INBOX.caller.1'));
 
         $service->run(timeoutSeconds: 0.2)->await();
 
@@ -1337,9 +1350,9 @@ final class SlowConsumerErrorPolicyTest extends TestCase
     }
 
     /**
-     * Frames that overflow a subscription other than the operation's, and that subscription's sid: three
-     * messages for a subscription whose queue holds two, or one for a SubscriptionQueue whose polling buffer
-     * is full.
+     * A frame that overflows a subscription other than the operation's, and that subscription's sid: one more
+     * message for a subscription whose handler is busy and whose queue is full, or for a SubscriptionQueue whose
+     * polling buffer is full.
      *
      * @return array{string, int}
      */
@@ -1351,9 +1364,43 @@ final class SlowConsumerErrorPolicyTest extends TestCase
             return [ReconnectingTransport::msgFrame('backlog', $queue->sid, 'b3'), $queue->sid];
         }
 
-        $sid = $client->subscribe('other', static function (): void {})->await();
+        $sid = $this->busySubscription($client, $transport, 'other');
 
-        return [self::overflowOf($sid), $sid];
+        return [ReconnectingTransport::msgFrame('other', $sid, 'o4'), $sid];
+    }
+
+    /**
+     * A subscription whose handler is busy with its first message (until the test ends) while two more wait behind
+     * it: its queue is full, and no read hands them over.
+     */
+    private function busySubscription(NatsClient $client, ReconnectingTransport $transport, string $subject): int
+    {
+        $hold = new HeldUpDelivery(3.0);
+        $this->resources()->onRelease(static fn() => $hold->end('the test'), 'the busy handler');
+        $sid = $client->subscribe($subject, $hold->handler())->await();
+        $transport->pushFrame(ReconnectingTransport::msgFrame($subject, $sid, 'o1'));
+        $client->processIncoming()->ignore();
+        $hold->began->getFuture()->await(new TimeoutCancellation(2));
+        $transport->pushFrame(ReconnectingTransport::msgFrame($subject, $sid, 'o2') . ReconnectingTransport::msgFrame($subject, $sid, 'o3'));
+        $client->processIncoming()->await();
+
+        return $sid;
+    }
+
+    /**
+     * A SubscriptionQueue of two that the test feeds itself, without saying which read brought a message: every message
+     * counts toward its bound then, so one read can overflow it in its own poll.
+     */
+    private function queueBuiltByHand(NatsClient $client, string $subject): SubscriptionQueue
+    {
+        $holder = new class {
+            public ?SubscriptionQueue $queue = null;
+        };
+        $sid = $client->subscribe($subject, static function (NatsMessage $message) use ($holder): void {
+            $holder->queue?->enqueue($message);
+        })->await();
+
+        return $holder->queue = new SubscriptionQueue($client, $sid, 2, SlowConsumerPolicy::Error);
     }
 
     /** A SubscriptionQueue holding two messages nobody has polled: its polling buffer is full. */
@@ -1396,12 +1443,16 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         return $connection;
     }
 
-    /** Three messages for the "other" subscription in one read: the third overflows its two-message queue. */
-    private static function overflowOf(int $sid): string
+    /**
+     * Fills the two-message queue of the "other" subscription, as an earlier read does whose messages nobody has taken
+     * yet, and returns the frame that overflows it. For the application's own read, which comes next: an operation reads
+     * before its result comes, and would hand over what is queued ({@see busySubscription()}).
+     */
+    private static function overflowOf(NatsClient $client, int $sid): string
     {
-        return ReconnectingTransport::msgFrame('other', $sid, 'o1')
-            . ReconnectingTransport::msgFrame('other', $sid, 'o2')
-            . ReconnectingTransport::msgFrame('other', $sid, 'o3');
+        self::queueByHand($client, ReconnectingTransport::msgFrame('other', $sid, 'o1') . ReconnectingTransport::msgFrame('other', $sid, 'o2'));
+
+        return ReconnectingTransport::msgFrame('other', $sid, 'o3');
     }
 
     /** A connection whose subscriptions hold at most three messages, under SlowConsumerPolicy::Error. */

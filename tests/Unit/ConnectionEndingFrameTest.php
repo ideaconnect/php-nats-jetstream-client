@@ -16,6 +16,7 @@ use IDCT\NATS\Core\NatsClient;
 use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\SlowConsumerException;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
@@ -39,6 +40,7 @@ use function Amp\delay;
  */
 final class ConnectionEndingFrameTest extends TestCase
 {
+    use DispatchesByHand;
     use ReconnectScenarios;
 
     private const STALE = "-ERR 'Stale Connection'\r\n";
@@ -489,9 +491,8 @@ final class ConnectionEndingFrameTest extends TestCase
         $this->opened[] = $connection;
         $connection->connect()->await();
         $sid = $connection->subscribe('updates', static function (): void {})->await();
-        $transport->pushFrame(
-            ReconnectingTransport::msgFrame('updates', $sid, 'first') . ReconnectingTransport::msgFrame('updates', $sid, 'second'),
-        );
+        self::queueByHand($connection, ReconnectingTransport::msgFrame('updates', $sid, 'first'));
+        $transport->pushFrame(ReconnectingTransport::msgFrame('updates', $sid, 'second'));
 
         try {
             $connection->processIncoming()->await();

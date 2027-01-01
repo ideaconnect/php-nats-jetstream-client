@@ -1912,7 +1912,8 @@ final class FastPublisherTest extends TestCase
 
     /**
      * With `slowConsumerPolicy: Error` and `slowConsumerErrorsFailOperations: true`, another subscription's overflow
-     * read in a stall fails the stalled add() on the same open connection, as before #322: the SlowConsumerException
+     * read in a stall (the second of two reads for a queue of one that nobody polls) fails the stalled add() on the same
+     * open connection, as before #322: the SlowConsumerException
      * is thrown and the batch stays open with the call's message in it, so the commit counts 3.
      */
     public function testAnOverflowThatTheOptionsMakeFailOperationsFailsAStalledAddWithItsMessageInTheBatch(): void
@@ -1933,7 +1934,10 @@ final class FastPublisherTest extends TestCase
         $fast = $client->jetStream()->fastPublisher(flow: 1, maxOutstandingAcks: 1, ackTimeoutMs: 600);
         $batchId = $fast->batchId();
         $fast->add('fi.events', 'm-1')->await();
-        $transport->enqueueOnWriteContaining['.2.1.$FI'] = [sprintf("MSG backlog %1\$d 2\r\nb1\r\nMSG backlog %1\$d 2\r\nb2\r\n", $queue->sid)];
+        $transport->enqueueOnWriteContaining['.2.1.$FI'] = [
+            sprintf("MSG backlog %d 2\r\nb1\r\n", $queue->sid),
+            sprintf("MSG backlog %d 2\r\nb2\r\n", $queue->sid),
+        ];
 
         try {
             $fast->add('fi.events', 'm-2')->await();

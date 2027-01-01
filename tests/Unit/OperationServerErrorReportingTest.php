@@ -13,6 +13,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\SlowConsumerException;
 use IDCT\NATS\Tests\Support\FakeTransport;
+use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
@@ -104,15 +105,25 @@ final class OperationServerErrorReportingTest extends TestCase
         [$transport, $client, $recorder] = $this->fixture($failOperations);
         // A handler may throw this exact exception type and text too: that does not make it a server frame.
         $handlerFailure = new ConnectionException(self::ERROR);
-        $sid = $client->subscribe('events', static function () use ($kind, $handlerFailure): void {
+        $hold = new HeldUpDelivery(3.0);
+        $this->resources()->onRelease(static fn() => $hold->end('the test'), 'the busy handler');
+        $sid = $client->subscribe('events', static function () use ($kind, $handlerFailure, $hold): void {
             if ($kind === 'handler') {
                 throw $handlerFailure;
             }
+
+            $hold->holdUp();
         })->await();
         $operationSid = $ownSid ? $sid : $client->subscribe('quiet', static function (): void {})->await();
         $frames = self::FRAME . ReconnectingTransport::msgFrame('events', $sid, 'one');
         if ($kind === 'overflow') {
-            $frames .= ReconnectingTransport::msgFrame('events', $sid, 'two');
+            // The handler is busy with a message, and the one behind it fills the queue of one: not even a read for this
+            // very subscription hands it over, and the message of the read below overflows.
+            $transport->pushReadChunk(ReconnectingTransport::msgFrame('events', $sid, 'busy'));
+            $client->processIncoming()->ignore();
+            $hold->began->getFuture()->await(new TimeoutCancellation(2));
+            $transport->pushReadChunk(ReconnectingTransport::msgFrame('events', $sid, 'waiting'));
+            $client->processIncoming()->await();
         }
         $transport->pushReadChunk($frames);
         $failure = null;

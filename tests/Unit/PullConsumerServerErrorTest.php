@@ -14,6 +14,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\SlowConsumerException;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
@@ -25,6 +26,7 @@ use PHPUnit\Framework\TestCase;
 /** Pull consumers report nonfatal server errors and preserve other failure policies (#209). */
 final class PullConsumerServerErrorTest extends TestCase
 {
+    use DispatchesByHand;
     use ReconnectScenarios;
 
     private const PULL = '$JS.API.CONSUMER.MSG.NEXT.S.C';
@@ -207,10 +209,11 @@ final class PullConsumerServerErrorTest extends TestCase
         $this->waitUntil(static fn(): bool => $server->sid !== null && $watched->readsUnderWay === 1);
         $this->send($transport, $watched, (int) $server->sid, 'm-1');
         $this->send($transport, $watched, (int) $server->sid, 'm-2');
-        $frames = ReconnectingTransport::msgFrame('other', $otherSid, 'b1');
         if ($kind === 'overflow') {
-            $frames .= ReconnectingTransport::msgFrame('other', $otherSid, 'b2') . ReconnectingTransport::msgFrame('other', $otherSid, 'b3');
+            // b1 and b2 were left by an earlier read: only such messages count toward the bound (#490).
+            self::queueByHand($client, ReconnectingTransport::msgFrame('other', $otherSid, 'b1') . ReconnectingTransport::msgFrame('other', $otherSid, 'b2'));
         }
+        $frames = ReconnectingTransport::msgFrame('other', $otherSid, 'b3');
         $reads = $watched->reads;
         $chunk = $errorFirst ? self::LIMIT . $frames : $frames . self::LIMIT;
         $transport->pushFrame($corrupt ? $chunk . "BROKEN\r\n" : $chunk);

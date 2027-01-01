@@ -156,6 +156,15 @@ final class NatsConnection
      * count for what other reads bring meanwhile ({@see enqueueMessage()}, #488).
      */
     private int $dispatchesHeldUp = 0;
+    /** Counts the chunks dispatched, which tells the messages of one read from those of the next (#490). */
+    private int $chunksDispatched = 0;
+    /**
+     * How many messages a subscription's queue held before the chunk being dispatched brought its first one, by sid
+     * ({@see enqueueMessage()}, #490).
+     *
+     * @var array<int, int>
+     */
+    private array $queuedBeforeTheChunk = [];
     /**
      * Sids whose delivery a pass stopped at a handler failure it held to throw ({@see drainPendingForSid()}, #177),
      * the rest of their queue left for the next pass: your own next read continues them before it reads
@@ -5368,6 +5377,8 @@ final class NatsConnection
         $events = [];
         $replaced = $this->connectionGeneration !== $generation || $this->terminalCloses !== $closes;
 
+        $this->chunksDispatched++;
+        $this->queuedBeforeTheChunk = [];
         foreach ($frames as $position => $frame) {
             if ($replaced && !$this->handleStaleFrame($frame, $reports)) {
                 continue;
@@ -9009,11 +9020,24 @@ final class NatsConnection
     }
 
     /**
-     * Adds a message to a subscription queue and applies slow-consumer policy when full.
+     * How many chunks the connection has dispatched. A SubscriptionQueue tells by it which messages came with the same
+     * read, for the bound of its own buffer ({@see \IDCT\NATS\Core\SubscriptionQueue::enqueue()}, #490).
+     *
+     * @internal Not part of the supported public API.
+     */
+    public function chunksDispatched(): int
+    {
+        return $this->chunksDispatched;
+    }
+
+    /**
+     * Adds a message to a subscription queue and applies slow-consumer policy when the queue was full already before
+     * the read that brought the message (#490).
      *
      * The queue is bounded by message COUNT only ({@see NatsOptions::$maxPendingMessagesPerSubscription});
      * there is no byte-based bound, so N large payloads can pin proportional memory per slow
-     * subscription (nats.go's pending limits are both count- and byte-based) (#159).
+     * subscription (nats.go's pending limits are both count- and byte-based) (#159). What one read brings, up to
+     * {@see NatsOptions::$readChunkSizeBytes}, comes on top of the count.
      *
      * @param list<array{\Throwable, string}> $reports Collects a drop policy's report ({@see handleFrame()}).
      * @param bool $stale Whether the server the connection left sent it ({@see handleStaleFrame()}).
@@ -9064,7 +9088,13 @@ final class NatsConnection
 
         $limit = max(1, $this->options->maxPendingMessagesPerSubscription);
 
-        if ($queue->count() >= $limit) {
+        // Only what earlier reads left counts (#490). A read queues everything it brought before the first message is
+        // handed over, and that can be more small messages than the bound: no handler could have taken one of them yet.
+        // Counted once per chunk and subscription. Handling a chunk's frames never suspends, so nothing leaves the queue
+        // meanwhile but what DropOldest takes out below, and a queue that was full before the chunk still is.
+        $queuedBefore = $this->queuedBeforeTheChunk[$sid] ??= $queue->count();
+
+        if ($queuedBefore >= $limit) {
             // A drop policy's report logs at debug level: a routine per-message condition that must not
             // flood error logs. It is made once the chunk is queued, like every report of a read.
             if ($this->options->slowConsumerPolicy === SlowConsumerPolicy::DropOldest) {
