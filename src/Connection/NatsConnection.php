@@ -555,7 +555,8 @@ final class NatsConnection
      * ({@see markClosedForGood()}). Both set it before their awaited transport close, so whatever closes
      * the connection meanwhile ends quietly. drain() announces the close it performed only when nothing
      * else did (a reconnect that gave up, a disconnect() issued during the drain), so every close is
-     * announced once. Cleared on a fresh connect().
+     * announced once. With reconnect off, or no attempt allowed, a failure that comes behind the announced close
+     * closes nothing ({@see performRecovery()}, #498). Cleared on a fresh connect().
      */
     private bool $closedAnnounced = false;
     /**
@@ -7976,6 +7977,11 @@ final class NatsConnection
 
         // Reconnect off, or no attempt allowed (maxReconnectAttempts 0, #268): the connection ends here, the same way.
         if (!$this->reconnectsAfterLoss()) {
+            if ($this->closedAnnounced) {
+                // Ended and announced already: another call met the loss first, and this one only fails.
+                throw new ConnectionException('Reconnect is disabled', 0, $cause);
+            }
+
             $this->markClosedForGood();
             // Reported below, as a backlog a close discards: a handler could not ack any more (#472).
             $this->queueTheServersLastFrames();
