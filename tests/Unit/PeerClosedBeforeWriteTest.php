@@ -204,8 +204,9 @@ final class PeerClosedBeforeWriteTest extends TestCase
     }
 
     /**
-     * On an open socket the transport is asked once before each publish and each request write, and the frames go out
-     * as before; a transport without the capability is not asked at all, which the rest of the suite covers.
+     * On an open socket the transport is asked once before each publish and each request write, and once before the
+     * SUB of the first request's reply inbox (#482), and the frames go out as before; a transport without the
+     * capability is not asked at all, which the rest of the suite covers.
      */
     public function testAnOpenSocketIsAskedOncePerWriteAndWrittenAsBefore(): void
     {
@@ -222,7 +223,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
         $client->jetStream()->ack(new NatsMessage('orders', 1, '$JS.ACK.ORDERS.worker.1.1.1.0.0', 'x'))->await();
         $client->request('svc', 'q', 2_000)->await(new TimeoutCancellation(self::WATCHDOG));
 
-        self::assertSame(3, $transport->peerChecks - $before);
+        self::assertSame(4, $transport->peerChecks - $before);
         self::assertSame(['PUB orders.a 1', 'PUB $JS.ACK.ORDERS.worker.1.1.1.0.0 4'], array_slice(self::publishLines($transport, 0), 0, 2));
         self::assertSame([], $transport->lost);
         self::assertCount(1, $inner->connectCalls);

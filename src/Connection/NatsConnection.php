@@ -1791,7 +1791,7 @@ final class NatsConnection
             }
 
             try {
-                $this->transport->write($bytes)->await();
+                $this->writeControlFrame($bytes)->await();
             } catch (\Throwable $writeError) {
                 if ($pongSlot !== null) {
                     $this->discardPongSlot($pongSlot);
@@ -3196,6 +3196,27 @@ final class NatsConnection
     }
 
     /**
+     * Writes a frame that is of no use to a server that has closed the connection: a SUB, an UNSUB, a PING or a PONG.
+     * Into a socket the server has closed ({@see PeerCloseAwareTransportInterface}) nothing is written, and that is no
+     * failure: the next read, publish or request finds the close, and the reconnect replays the subscriptions.
+     *
+     * Written there, the frame reached no server, and the server's end answered it with a reset, which could take what
+     * stood unread in front of the close: over plain TCP part of a large backlog, over TLS and WebSocket all of it once
+     * one more write followed (#482). A publish and a request have to be sent again, so they fail instead
+     * ({@see failIfThePeerHasClosed()}).
+     *
+     * @return Future<null>
+     */
+    private function writeControlFrame(string $bytes): Future
+    {
+        if ($this->transport instanceof PeerCloseAwareTransportInterface && $this->transport->peerClosed()) {
+            return Future::complete();
+        }
+
+        return $this->transport->write($bytes);
+    }
+
+    /**
      * Records an outbound message in the traffic counters.
      */
     private function recordOutbound(string $payload): void
@@ -3397,7 +3418,7 @@ final class NatsConnection
 
         $generation = $this->connectionGeneration;
         try {
-            $this->transport->write($this->codec->encodeSubscribe($subject, $sid, $queue) . $after)->await();
+            $this->writeControlFrame($this->codec->encodeSubscribe($subject, $sid, $queue) . $after)->await();
         } catch (\Throwable $writeError) {
             // The socket is dead. The subscription stays registered while the connection recovers, so the
             // reconnect subscribes it on the new connection; it is rolled back only when the connection does
@@ -3483,7 +3504,7 @@ final class NatsConnection
                 $generation = $this->connectionGeneration;
                 $this->subscriptionWrites[$sid] = $generation;
                 try {
-                    $this->transport->write($bytes)->await();
+                    $this->writeControlFrame($bytes)->await();
                 } catch (\Throwable $error) {
                     if ($budget->isRequested()) {
                         async(fn() => $this->recoverConnection(failedGeneration: $generation, cause: $error))->ignore();
@@ -3716,7 +3737,7 @@ final class NatsConnection
                 if ($this->state === ConnectionState::Open) {
                     // On a broken connection the server cannot be told now; recovery re-arms it.
                     try {
-                        $this->transport->write($this->codec->encodeUnsubscribe($sid, $maxMessages))->await();
+                        $this->writeControlFrame($this->codec->encodeUnsubscribe($sid, $maxMessages))->await();
                     } catch (\Throwable) {
                         // The socket is dead: the arm stays recorded for the recovery that the next operation
                         // needing the socket starts, which arms it on the new connection. Not thrown, as on a
@@ -3740,7 +3761,7 @@ final class NatsConnection
             }
 
             try {
-                $this->transport->write($this->codec->encodeUnsubscribe($sid, $maxMessages))->await();
+                $this->writeControlFrame($this->codec->encodeUnsubscribe($sid, $maxMessages))->await();
             } catch (\Throwable) {
                 // The socket is dead, and the server dropped the subscription with the connection, so this
                 // unsubscribe has what it asked for. Not thrown, exactly as on a connection that is not open:
@@ -3808,7 +3829,7 @@ final class NatsConnection
         $write = async(function () use ($sid, $generation, $duringDrainDelivery): null {
             try {
                 if ($this->connectionGeneration === $generation && $this->isUsableForOperations($duringDrainDelivery)) {
-                    $this->transport->write($this->codec->encodeUnsubscribe($sid))->await();
+                    $this->writeControlFrame($this->codec->encodeUnsubscribe($sid))->await();
                 }
             } catch (\Throwable) {
                 // A failed UNSUB on a dead socket has no remaining server subscription to release.
@@ -5424,7 +5445,7 @@ final class NatsConnection
     {
         $write = async(function (): null {
             try {
-                $this->transport->write($this->codec->encodePong())->await();
+                $this->writeControlFrame($this->codec->encodePong())->await();
             } catch (\Throwable $writeError) {
                 // A socket that will not take the PONG is gone (#171).
                 $pongError = $this->pongFailure($writeError);
@@ -5952,7 +5973,7 @@ final class NatsConnection
         }
 
         try {
-            $this->transport->write($this->codec->encodeUnsubscribe($sid))->await();
+            $this->writeControlFrame($this->codec->encodeUnsubscribe($sid))->await();
         } catch (\Throwable) {
             // The socket is dead, and the server dropped the subscription with the connection.
         }
@@ -8758,7 +8779,7 @@ final class NatsConnection
             // A read without one - your own, a serving loop's, the heartbeat's, a connect's or a reconnect's - has its
             // caller wait for all of it, and writes the PONG inline, in place.
             try {
-                $this->transport->write($this->codec->encodePong())->await();
+                $this->writeControlFrame($this->codec->encodePong())->await();
             } catch (\Throwable $writeError) {
                 // A socket that will not take the PONG is gone (#171).
                 $pongError = $this->pongFailure($writeError);
@@ -9497,7 +9518,7 @@ final class NatsConnection
         $slot = $this->enqueuePongSlot();
 
         try {
-            $this->transport->write($this->codec->encodePing())->await();
+            $this->writeControlFrame($this->codec->encodePing())->await();
         } catch (\Throwable $pingError) {
             // The PING never hit the wire: drop its slot so correlation stays aligned (the
             // recovery below clears the rest on the epoch change anyway).
