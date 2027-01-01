@@ -5,11 +5,15 @@ declare(strict_types=1);
 namespace IDCT\NATS\Tests\Unit;
 
 use Amp\ByteStream\PendingReadError;
+use Amp\Cancellation;
 use Amp\CancelledException;
+use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Amp\Future;
 use Amp\Socket\BindContext;
 use Amp\Socket\Certificate;
+use Amp\Socket\ClientTlsContext;
+use Amp\Socket\ConnectContext;
 use Amp\Socket\ResourceSocket;
 use Amp\Socket\ServerTlsContext;
 use Amp\Socket\Socket;
@@ -22,6 +26,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\ProtocolException;
 use IDCT\NATS\Exception\TimeoutException;
+use IDCT\NATS\Tests\Support\CountingCancellation;
 use IDCT\NATS\Tests\Support\LoopbackNatsServer;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\PeerClosingTransport;
@@ -460,14 +465,13 @@ final class PeerClosedBeforeWriteTest extends TestCase
 
     /**
      * Bytes that come while a read waits for them are that read's, also after Amp has refused a second read: the check
-     * runs before the event loop has woken the read, and takes nothing. The end of the stream it still reports.
+     * runs before the event loop has woken the read, takes them, and wakes it. The end of the stream it reports as well.
      */
     #[DataProvider('refusedReads')]
     public function testAWaitingReadGetsItsBytes(int $refusedReads): void
     {
         [$transport, $peer] = $this->connectedSocketTransport();
-        $read = async(static fn(): string => $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await());
-        delay(0.01);
+        $read = self::waitingRead($transport);
         for ($refused = 0; $refused < $refusedReads; $refused++) {
             try {
                 $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
@@ -482,8 +486,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
         self::assertFalse($transport->peerClosed());
         self::assertSame("PING\r\n", $read->await());
 
-        $last = async(static fn(): string => $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await());
-        delay(0.01);
+        $last = self::waitingRead($transport);
         $peer->close();
         usleep(20_000);
         self::assertTrue($transport->peerClosed());
@@ -496,6 +499,154 @@ final class PeerClosedBeforeWriteTest extends TestCase
     {
         yield 'one read' => [0];
         yield 'one read, a second one refused' => [1];
+    }
+
+    /** The close behind bytes another fiber's read waits for: the check sees it, and the read gets the bytes (#489). */
+    #[DataProvider('socketKinds')]
+    public function testTheCheckSeesACloseBehindBytesAReadWaitsFor(bool $tls): void
+    {
+        [$transport, $peer] = $this->connectedSocketTransport($tls);
+        $read = self::waitingRead($transport);
+        $peer->write("PING\r\n");
+        $peer->close();
+        usleep(20_000);
+
+        self::assertTrue($transport->peerClosed());
+        self::assertSame("PING\r\n", $read->await());
+        self::assertSame('', self::readToTheEnd($transport));
+    }
+
+    /**
+     * The same with one WebSocket frame of a hundred messages, which takes a hundred reads: the read waits until the frame
+     * is whole, and returns it.
+     */
+    #[DataProvider('socketKinds')]
+    public function testTheCheckSeesACloseBehindAWebSocketFrameAReadWaitsFor(bool $tls): void
+    {
+        [$transport, $peer] = $this->connectedWebSocketTransport(options: new NatsOptions(readChunkSizeBytes: 1_024), tls: $tls);
+        $read = self::waitingRead($transport);
+        $text = str_repeat("MSG a 1 1000\r\n" . str_repeat('x', 1_000) . "\r\n", 100);
+        foreach (str_split(self::frame($text), 1_024) as $piece) {
+            // In pieces: of one large write a part would wait for the event loop, and the close behind it.
+            $peer->write($piece);
+        }
+
+        $peer->close();
+        usleep(20_000);
+
+        self::assertTrue($transport->peerClosed());
+        self::assertTrue($text === $read->await(), 'the read returns the whole frame');
+        self::assertSame('', self::readToTheEnd($transport));
+    }
+
+    /** What comes once a check has taken bytes stays behind them: the check wakes the read before the event loop can. */
+    #[DataProvider('socketKinds')]
+    public function testBytesThatComeAfterACheckDoNotOvertakeWhatItTook(bool $tls): void
+    {
+        [$transport, $peer] = $this->connectedSocketTransport($tls);
+        $read = self::waitingRead($transport);
+        $peer->write("first\r\n");
+        usleep(20_000);
+        self::assertFalse($transport->peerClosed());
+        $peer->write("second\r\n");
+        usleep(20_000);
+
+        $got = $read->await();
+        if (!str_contains($got, 'second')) {
+            $got .= $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
+        }
+
+        self::assertSame("first\r\nsecond\r\n", $got);
+    }
+
+    /**
+     * Five messages, a check behind each, before the event loop has had its turn: the waiting read returns all five. One
+     * read for each message would put a connection that publishes a lot behind, as in
+     * {@see testAReadReturnsWhatManyChecksTook()}.
+     */
+    #[DataProvider('socketKinds')]
+    public function testAWaitingReadReturnsWhatAllChecksOfATurnTook(bool $tls): void
+    {
+        [$transport, $peer] = $this->connectedSocketTransport($tls);
+        $read = self::waitingRead($transport);
+        $sent = '';
+        foreach (range(1, 5) as $number) {
+            $message = "MSG a 1 1\r\n{$number}\r\n";
+            $peer->write($message);
+            $sent .= $message;
+            usleep(5_000);
+            self::assertFalse($transport->peerClosed());
+        }
+
+        self::assertSame($sent, $read->await());
+    }
+
+    /**
+     * A read behind one that a check has woken waits on the socket again, rather than look at it over and over, and a
+     * check wakes it as well. Each wait subscribes to the caller's cancellation once.
+     */
+    #[DataProvider('socketKinds')]
+    public function testAReadBehindAWokenOneWaitsAndIsWokenAgain(bool $tls): void
+    {
+        [$transport, $peer] = $this->connectedSocketTransport($tls);
+        foreach (['first', 'second', 'third'] as $text) {
+            $cancellation = new CountingCancellation();
+            $read = self::waitingRead($transport, $cancellation);
+            delay(0.02);
+            self::assertSame(1, $cancellation->subscriptions);
+
+            $peer->write($text);
+            usleep(20_000);
+            self::assertFalse($transport->peerClosed());
+            self::assertSame($text, $read->await(new TimeoutCancellation(self::WATCHDOG)));
+        }
+    }
+
+    /**
+     * The caller's own cancellation ends a read as before. When it comes together with a check that takes bytes, before or
+     * after it, this read or the next one returns them.
+     */
+    #[DataProvider('cancelledReads')]
+    public function testTheCallersCancellationEndsTheReadAndLosesNothing(bool $tls, bool $cancelFirst): void
+    {
+        [$transport, $peer] = $this->connectedSocketTransport($tls);
+        $cancellation = new DeferredCancellation();
+        $read = self::waitingRead($transport, $cancellation->getCancellation());
+        $reason = new \RuntimeException('the caller gave up');
+        $cancellation->cancel($reason);
+        try {
+            $read->await(new TimeoutCancellation(self::WATCHDOG));
+            self::fail('the read was not cancelled');
+        } catch (CancelledException $cancelled) {
+            self::assertSame($reason, $cancelled->getPrevious());
+        }
+
+        $cancellation = new DeferredCancellation();
+        $read = self::waitingRead($transport, $cancellation->getCancellation());
+        $peer->write("PING\r\n");
+        usleep(20_000);
+        if ($cancelFirst) {
+            $cancellation->cancel();
+        }
+
+        self::assertFalse($transport->peerClosed());
+        $cancellation->cancel();
+        try {
+            $got = $read->await(new TimeoutCancellation(self::WATCHDOG));
+        } catch (CancelledException) {
+            $got = $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
+        }
+
+        self::assertSame("PING\r\n", $got);
+    }
+
+    /** @return iterable<string, array{bool, bool}> */
+    public static function cancelledReads(): iterable
+    {
+        foreach (self::socketKinds() as $kind => [$tls]) {
+            yield $kind . ', cancelled before the check' => [$tls, true];
+            yield $kind . ', cancelled behind the check' => [$tls, false];
+        }
     }
 
     /** What the check took ends with its connection: the next one starts empty, and its own close is seen. */
@@ -1022,6 +1173,20 @@ final class PeerClosedBeforeWriteTest extends TestCase
         $peer->close();
     }
 
+    /**
+     * A read of $transport in a fiber of its own, which waits on the socket when this returns.
+     *
+     * @return Future<string>
+     */
+    private static function waitingRead(AmpSocketTransport|WebSocketTransport $transport, ?Cancellation $cancellation = null): Future
+    {
+        $read = async(static fn(): string => $transport->readLine($cancellation ?? new TimeoutCancellation(self::WATCHDOG))->await());
+        $read->ignore();
+        delay(0.01);
+
+        return $read;
+    }
+
     /** Everything the transport still reads, up to the close. */
     private static function readToTheEnd(AmpSocketTransport|WebSocketTransport $transport): string
     {
@@ -1075,16 +1240,28 @@ final class PeerClosedBeforeWriteTest extends TestCase
      *
      * @return array{WebSocketTransport, Socket}
      */
-    private function connectedWebSocketTransport(bool $compression = false): array
+    private function connectedWebSocketTransport(bool $compression = false, NatsOptions $options = new NatsOptions(), bool $tls = false): array
     {
-        $server = listen('tcp://127.0.0.1:0');
-        $accept = async(static fn(): ?Socket => $server->accept());
-        $socket = connect('tcp://' . $server->getAddress()->toString());
+        $server = listen('tcp://127.0.0.1:0', $this->bindContext($tls));
+        $accept = async(static function () use ($server, $tls): ?Socket {
+            $peer = $server->accept();
+            if ($tls) {
+                $peer?->setupTls();
+            }
+
+            return $peer;
+        });
+        $context = (new ConnectContext())->withTlsContext((new ClientTlsContext())->withoutPeerVerification());
+        $socket = connect('tcp://' . $server->getAddress()->toString(), $context);
         self::assertInstanceOf(ResourceSocket::class, $socket);
-        $socket->setChunkSize(131_072);
+        if ($tls) {
+            $socket->setupTls(new TimeoutCancellation(self::WATCHDOG));
+        }
+
+        $socket->setChunkSize(max(1, $options->readChunkSizeBytes));
         $peer = $accept->await(new TimeoutCancellation(self::WATCHDOG));
         self::assertNotNull($peer);
-        $transport = new WebSocketTransport(new NatsOptions());
+        $transport = new WebSocketTransport($options);
         (new \ReflectionProperty(WebSocketTransport::class, 'socket'))->setValue($transport, $socket);
         (new \ReflectionProperty(WebSocketTransport::class, 'compressionActive'))->setValue($transport, $compression);
         $this->teardowns[] = static function () use ($transport, $peer, $server): void {
@@ -1103,17 +1280,7 @@ final class PeerClosedBeforeWriteTest extends TestCase
      */
     private function connectedSocketTransport(bool $tls = false, ?NatsOptions $options = null): array
     {
-        // As nats-server: without it a TLS server's second small record waits for the client's delayed ACK.
-        $bind = (new BindContext())->withTcpNoDelay();
-        if ($tls) {
-            $certFile = self::selfSignedCertificateFile();
-            $this->teardowns[] = static function () use ($certFile): void {
-                @unlink($certFile);
-            };
-            $bind = $bind->withTlsContext((new ServerTlsContext())->withDefaultCertificate(new Certificate($certFile)));
-        }
-
-        $server = listen('tcp://127.0.0.1:0', $bind);
+        $server = listen('tcp://127.0.0.1:0', $this->bindContext($tls));
         $accepted = async(static function () use ($server, $tls): ?Socket {
             $peer = $server->accept();
             if ($peer !== null && $tls) {
@@ -1137,6 +1304,23 @@ final class PeerClosedBeforeWriteTest extends TestCase
         };
 
         return [$transport, $peer];
+    }
+
+    /** The loopback server's side of a connection, with a self-signed certificate for TLS. */
+    private function bindContext(bool $tls): BindContext
+    {
+        // As nats-server: without it a TLS server's second small record waits for the client's delayed ACK.
+        $bind = (new BindContext())->withTcpNoDelay();
+        if (!$tls) {
+            return $bind;
+        }
+
+        $certFile = self::selfSignedCertificateFile();
+        $this->teardowns[] = static function () use ($certFile): void {
+            @unlink($certFile);
+        };
+
+        return $bind->withTlsContext((new ServerTlsContext())->withDefaultCertificate(new Certificate($certFile)));
     }
 
     /** Waits until the transport's socket has bytes to read, looking with a peek that reads nothing. */

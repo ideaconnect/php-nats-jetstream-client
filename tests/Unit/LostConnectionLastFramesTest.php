@@ -318,10 +318,10 @@ final class LostConnectionLastFramesTest extends TestCase
     }
 
     /**
-     * Another fiber's read waits on the socket, and PHP was blocked when the close came: the recovery leaves the socket to
-     * that read, where a second read is an error, and the publish arrives.
+     * Another fiber's read waits on the socket, and PHP was blocked when the close came: the recovery waits for that read,
+     * since a second one beside it is an error, and the publish arrives.
      */
-    public function testTheRecoveryLeavesTheSocketToAReadThatWaits(): void
+    public function testTheRecoveryDoesNotReadBesideAReadThatWaits(): void
     {
         [$server, $client] = $this->connected();
         $read = async(static function () use ($client): void {

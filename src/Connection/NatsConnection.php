@@ -427,12 +427,6 @@ final class NatsConnection
      */
     private DeferredFuture $readSlotReleased;
     /**
-     * The wait {@see letTheWaitingReadRun()} has under way, which everything that comes meanwhile joins (#485).
-     *
-     * @var Future<void>|null
-     */
-    private ?Future $waitingReadsTurn = null;
-    /**
      * The wake-up of each subscription an operation's read waits on ({@see nextDeliveryTo()}). The next delivery to
      * the sid, whichever fiber makes it, cancels it and removes it; so do the subscription's removal and a terminal
      * close. Created when an operation reads for its own subscription, and shared by every read made for that sid
@@ -467,7 +461,8 @@ final class NatsConnection
      */
     private bool $closing = false;
     /**
-     * Monotonic deadline of the drain in progress; set when drain() computes its budget, cleared in
+     * Monotonic deadline of the drain in progress; set when drain() computes its budget, before it waits for a
+     * reconnect, so that a delivery that goes on meanwhile stops at it as well (#489), and cleared in
      * its teardown. Shared with {@see writePublishFrame()}'s Draining branch and
      * {@see drainPendingForSid()} so a handler ack/reply published while drain delivers backlog is
      * bounded by the REMAINING drain budget - not a fresh full request timeout per publish - and a
@@ -1898,7 +1893,8 @@ final class NatsConnection
             } finally {
                 $this->drainInProgress = false;
                 // The drain is over, however it ended: its timer seals nothing more, and the delivery of the next
-                // connection, which a Closed listener may open at once, is not sealed (#213).
+                // connection, which a Closed listener may open at once, is not sealed (#213), nor held to its deadline.
+                $this->drainDeadline = null;
                 $this->disarmDrainSeal();
                 $this->drainDeliverySealed = false;
                 // A reconnect the drain stopped, when its budget ran out before the reconnect was done.
@@ -1928,6 +1924,10 @@ final class NatsConnection
         // double worst-case drain latency; #149 requires the wait be bounded by the existing
         // (singular) drain deadline.
         $drainDeadline = $this->monotonicSeconds() + max(0.1, $this->options->requestTimeoutMs / 1000);
+        // Recorded on the instance so mid-drain handler publishes (writePublishFrame's Draining branch)
+        // and the per-sid delivery loop (drainPendingForSid) share this same budget. Before the reconnect below:
+        // another fiber's delivery hands over meanwhile what the recovery reads (#489).
+        $this->drainDeadline = $drainDeadline;
 
         // The server may have closed the connection with nothing having read that yet (#477).
         if ($this->state === ConnectionState::Open) {
@@ -1947,9 +1947,6 @@ final class NatsConnection
         // Close-intent: a recovery triggered mid-drain must not re-open the connection (#84) - and one
         // still in flight when the budget ran out stops now, its backoff cut short.
         $this->setCloseIntent();
-        // Recorded on the instance so mid-drain handler publishes (writePublishFrame's Draining branch)
-        // and the per-sid delivery loop (drainPendingForSid) share this same budget.
-        $this->drainDeadline = $drainDeadline;
         $this->drainDeliverySealed = false;
         $this->drainDiscarded = null;
         if ($connected) {
@@ -2049,10 +2046,6 @@ final class NatsConnection
             $this->releaseMuxAfterDrainDelivery($drainDeadline);
         }
 
-        // What a handler published without awaiting it may still let a waiting read run, for a turn or two of the event
-        // loop ({@see writePublishFrameWhileDraining()}, #485): it goes out before the close.
-        $this->waitingReadsTurn?->await();
-
         // The drain budget ends with the delivery phases and the release of the reply inbox above;
         // writePublishFrame()'s Draining branch falls back to its fixed per-publish bound once cleared.
         $this->drainDeadline = null;
@@ -2114,7 +2107,7 @@ final class NatsConnection
                     // Stopped first: reading can suspend, and a recovery that dialled meanwhile would leave this read
                     // on the new socket.
                     $this->setCloseIntent();
-                    $this->queueTheServersLastFrames();
+                    $this->queueTheServersLastFrames($this->remainingBudgetCancellation($drainDeadline));
                 }
             }
         }
@@ -2128,9 +2121,8 @@ final class NatsConnection
      * (SlowConsumerPolicy::Error), a handler that throws and an -ERR the server keeps the connection open
      * for are reported without ending the flush: the deliveries still in flight are behind them.
      *
-     * A connection the server has closed is looked for before the first UNSUB, once a read another fiber has waiting has
-     * had its turn ({@see letTheWaitingReadRun()}, #485). After that, and after any other failure that ends the phase,
-     * what the server had sent before it closed is read, for the delivery that follows
+     * A connection the server has closed is looked for before the first UNSUB. After that, and after any other failure
+     * that ends the phase, what the server had sent before it closed is read, for the delivery that follows
      * ({@see takeTheLastFramesForDrain()}, #477), and the failure is then reported.
      *
      * The reply inbox stays subscribed through the delivery phase that follows, for the requests a handler makes
@@ -2143,11 +2135,6 @@ final class NatsConnection
     private function unsubscribeAndFlushForDrain(float $drainDeadline): void
     {
         try {
-            // Taken before the wait below: a drainSubscription() that ends its own wait meanwhile takes its
-            // subscription off the list, and leaves the UNSUB to this drain.
-            $sids = array_keys($this->subscriptionMeta);
-            $this->letTheWaitingReadRun();
-
             // Before the first write: after a failed one, what stands unread may be out of reach (#477).
             $this->failIfThePeerHasClosed();
 
@@ -2157,7 +2144,7 @@ final class NatsConnection
             // abandoned), and drain() has already cancelled the heartbeat - the one escalation
             // that could otherwise break such a wedge - so an unbounded write here hung drain()
             // forever in violation of its documented ~requestTimeoutMs bound (#149).
-            foreach ($sids as $sid) {
+            foreach (array_keys($this->subscriptionMeta) as $sid) {
                 if ($sid === $this->muxSid) {
                     continue;
                 }
@@ -2235,57 +2222,21 @@ final class NatsConnection
     }
 
     /**
-     * Lets another fiber's read that waits on the socket take what has come by now, before its caller looks for the
-     * server's close ({@see failIfThePeerHasClosed()}): what stands there is that read's, and hides a close behind it
-     * (#485). A write into the closed socket would then cost what the read has not taken: over TLS all of it, over TCP
-     * what is more than one read takes. Returns at once when no read waits and no such wait is under way.
-     *
-     * One wait for all that come meanwhile, which then go on in the order they came. With a timer each, publishes made
-     * together would reach the server in any order: ext-event and ext-ev do not fire timers that are due together in the
-     * order they were made. A publish that comes once the read is over, while an earlier one still waits, joins as well,
-     * or it would overtake that one.
-     *
-     * Two turns of the event loop: ext-ev runs a timer that is due before it reports the socket readable.
-     */
-    private function letTheWaitingReadRun(): void
-    {
-        if ($this->waitingReadsTurn === null) {
-            if (!$this->readInProgress) {
-                return;
-            }
-
-            $this->waitingReadsTurn = async(function (): void {
-                delay(0);
-                delay(0);
-                $this->waitingReadsTurn = null;
-            });
-        }
-
-        $this->waitingReadsTurn->await();
-    }
-
-    /**
      * Queues what the server sent before it closed the connection a {@see drain()} holds, once the drain's flush has
      * failed, and closes the socket (#477). The drain's delivery then hands the messages over as it does any backlog, or
      * counts them at its deadline. They used to go with the socket, unreported. No connection is left to publish on:
      * what a handler publishes fails ({@see writePublishFrameWhileDraining()}), and a JetStream message comes again after
      * its `ack_wait`. A core message would not, so it is handed over all the same.
      *
-     * A read another fiber has under way is waited for first, within the drain's budget: what stands on the socket is
-     * that read's, and the rest is taken behind it.
+     * A read another fiber has under way is waited for first, within the drain's budget, also with a transport that
+     * cannot tell whether the server has closed the connection. What one that outlasts the drain brings until the close
+     * is delivered or counted with the rest.
      */
     private function takeTheLastFramesForDrain(float $drainDeadline): void
     {
         $budget = $this->remainingBudgetCancellation($drainDeadline);
-        try {
-            while ($this->readInProgress) {
-                $this->readSlotReleased->getFuture()->await($budget);
-            }
-        } catch (CancelledException) {
-            // The read outlasts the drain. What it brings until the close is delivered or counted with the rest.
-        }
-
-        $this->queueTheServersLastFrames();
+        $this->awaitFreeReadSlot($budget);
+        $this->queueTheServersLastFrames($budget);
         $this->closeTransportBestEffort();
     }
 
@@ -2980,10 +2931,6 @@ final class NatsConnection
      * (#149). The fixed fallback covers a Draining state with no recorded deadline (defensive: drain() always
      * records one before delivering). On the wedge the caller's failure is contained by drain's handler-error paths.
      *
-     * Another fiber's read that waits on the socket has its turn first ({@see letTheWaitingReadRun()}, #485): what stands
-     * there hides the server's close, and the publish would resolve with its frame lost. The drain waits for that before
-     * it closes the connection; a publish made so late that the drain is over by then is not sent.
-     *
      * A write that fails, or would go into a socket the server has closed ({@see failIfThePeerHasClosed()}), fails the
      * publish with a ConnectionException, the write's own error - Amp's StreamException, say, which is not a
      * NatsThrowable - as its previous one (#480). Nothing reconnects: the drain is closing the connection. What
@@ -2993,17 +2940,6 @@ final class NatsConnection
      */
     private function writePublishFrameWhileDraining(string $frame, ?\Closure $beforeWrite = null): void
     {
-        $this->letTheWaitingReadRun();
-        if ($this->state !== ConnectionState::Draining) {
-            // The drain ended meanwhile. A Closed listener may be connecting again, and that connection does not get
-            // the frame: it could go out ahead of the CONNECT, or of the TLS handshake.
-            throw new ConnectionException(
-                'Connection lost during the drain: the publish was not sent',
-                0,
-                new TransportClosedException('Transport is not connected'),
-            );
-        }
-
         $drainDeadline = $this->drainDeadline;
         /** @var bool $admitted Set by the writer below, by reference, once $beforeWrite let the frame go. */
         $admitted = false;
@@ -3245,9 +3181,12 @@ final class NatsConnection
      * server sends a client whose handler has blocked PHP for more than about 4 minutes. Up to 2.52.20 any such byte hid
      * the close (#469), and in 2.52.21 a delivery or an -ERR still did (#472).
      *
-     * The write is still lost when the check cannot tell: with more than 4 MiB in front of the close, while another
-     * fiber's read waits for the bytes that stand there, and, for a handler that publishes many times without a turn of
-     * the event loop while more keeps coming in, from the eleventh time on that a check finds something new.
+     * Another fiber's read can wait for the bytes that stand there, a processIncoming() loop's. The check then takes
+     * them and wakes that read, which returns them. Up to 2.52.26 they hid the close (#489).
+     *
+     * The write is still lost when the check cannot tell: with more than 4 MiB in front of the close, and, for a handler
+     * that publishes many times without a turn of the event loop while more keeps coming in, from the eleventh time on
+     * that a check finds something new.
      *
      * @throws TransportClosedException When the server has closed the socket.
      */
@@ -3926,11 +3865,11 @@ final class NatsConnection
      * drain takes the subscription over: drain() has already unsubscribed it, its flush may still bring
      * messages for it, and it delivers those, and what is queued, before it removes every subscription.
      *
-     * A connection the server has closed is looked for before the UNSUB, once a read another fiber has waiting on the
-     * socket has taken what has come (#485). That, or an UNSUB that fails, starts the reconnect, which reads what the
-     * server had sent before it closed, and this waits for it within the budget (#477).
-     * With waiting disabled it gives the reconnect one turn of the event loop to read it: a Disconnected listener that
-     * suspends takes that turn, and what stood unread is then lost. With reconnect off the messages are reported.
+     * A connection the server has closed is looked for before the UNSUB. That, or an UNSUB that fails, starts the
+     * reconnect, which reads what the server had sent before it closed, and this waits for it within the budget (#477).
+     * With waiting disabled it gives the reconnect one turn of the event loop to read it, also one that another call has
+     * just started (#489): a Disconnected listener that suspends takes that turn, and what stood unread is then lost.
+     * With reconnect off the messages are reported.
      *
      * A failed UNSUB or flush and a handler that throws are reported through the error listener: like
      * drain(), it does not reject for them, and a throwing handler does not cost the messages behind it.
@@ -3973,9 +3912,6 @@ final class NatsConnection
         $issuedDuringRecovery = $this->operationIsIssuedDuringRecovery();
 
         return async(function () use ($sids, $issuedDuringRecovery): void {
-            // Before the list is made: a drain() that begins meanwhile still finds these sids, and unsubscribes them.
-            $this->letTheWaitingReadRun();
-
             $sids = array_filter($sids, fn(int $sid): bool => isset($this->subscriptionMeta[$sid]));
             if ($sids === []) {
                 return;
@@ -4000,6 +3936,7 @@ final class NatsConnection
                 } catch (\Throwable) {
                     // Nothing to wait for, waiting disabled or impossible, the budget ran out, or the
                     // reconnect gave up: what already arrived is delivered below.
+                    $this->letTheRecoveryRead();
                 }
             }
 
@@ -4030,24 +3967,23 @@ final class NatsConnection
 
                     // Neither a full queue, a throwing handler nor an -ERR the server keeps the connection open
                     // for ends the flush early: the messages still in flight for these subscriptions would arrive
-                    // after they are removed, and be dropped.
-                    $this->flushWithin(
-                        $deadline,
-                        $issuedDuringRecovery,
-                        reportOverflows: true,
-                        reportHandlerFailures: true,
-                        reportFailuresKeepingTheConnection: true,
-                    );
+                    // after they are removed, and be dropped. A drain() that began while the UNSUB was written flushes
+                    // behind it, and delivers them.
+                    if ($this->state !== ConnectionState::Draining) {
+                        $this->flushWithin(
+                            $deadline,
+                            $issuedDuringRecovery,
+                            reportOverflows: true,
+                            reportHandlerFailures: true,
+                            reportFailuresKeepingTheConnection: true,
+                        );
+                    }
                 } catch (\Throwable $flushError) {
                     // A failed UNSUB or flush (a dead socket, a timeout, a frame's failure that ends the
                     // connection) is reported the way drain() reports it (#150). Removing the subscriptions
                     // below is still safe: a lost connection takes the server-side ones with it.
                     $this->emitErrorSafely($flushError);
-                    if (!$this->options->waitForReconnect) {
-                        // The recovery just started was not waited for, and has not run yet. It reads what the server
-                        // sent before it closed in this one turn of the event loop, or the subscription is gone by then.
-                        delay(0);
-                    }
+                    $this->letTheRecoveryRead();
                 }
             }
 
@@ -4055,6 +3991,18 @@ final class NatsConnection
                 $this->deliverAndRemoveDrained($sid);
             }
         });
+    }
+
+    /**
+     * With waiting for a reconnect disabled, gives one under way a turn of the event loop before
+     * {@see drainSubscriptions()} removes its subscriptions. A recovery just started, by that call or by another, has not
+     * run yet: in that turn it reads what the server sent before it closed.
+     */
+    private function letTheRecoveryRead(): void
+    {
+        if (!$this->options->waitForReconnect) {
+            delay(0);
+        }
     }
 
     /**
@@ -5709,6 +5657,20 @@ final class NatsConnection
         $this->readSlotReleased = new DeferredFuture();
         $this->readSlotReleased->getFuture()->ignore();
         $released->complete();
+    }
+
+    /** Waits until no fiber reads the socket. Returns whether that came before $cancellation fired. */
+    private function awaitFreeReadSlot(Cancellation $cancellation): bool
+    {
+        try {
+            while ($this->readInProgress) {
+                $this->readSlotReleased->getFuture()->await($cancellation);
+            }
+        } catch (CancelledException) {
+            return false;
+        }
+
+        return true;
     }
 
     /**
@@ -8245,13 +8207,21 @@ final class NatsConnection
      * dropped. The parser is the old connection's, which can hold the beginning of a message.
      *
      * Does nothing when the server has not closed the connection, or the transport cannot tell
-     * ({@see PeerCloseAwareTransportInterface}): a read could then wait. Nor while another fiber's read waits on the
-     * socket: the bytes are that read's. A chunk that cannot be parsed is reported, and the next one is still read. A
-     * disconnect() made meanwhile ends it, since a transport without a socket reads ''.
+     * ({@see PeerCloseAwareTransportInterface}): a read could then wait. Asking wakes another fiber's read that waits on
+     * the socket. That read is waited for, since it returns what comes first, and the rest is read behind it (#489). A
+     * chunk that cannot be parsed is reported, and the next one is still read. A disconnect() made meanwhile ends it,
+     * since a transport without a socket reads ''.
+     *
+     * @param Cancellation|null $readWait Bounds the wait for that read; by default requestTimeoutMs. When it fires, the
+     *        transport has not woken the read, and nothing is read beside it.
      */
-    private function queueTheServersLastFrames(): void
+    private function queueTheServersLastFrames(?Cancellation $readWait = null): void
     {
-        if ($this->readInProgress || !$this->transport instanceof PeerCloseAwareTransportInterface || !$this->transport->peerClosed()) {
+        if (!$this->transport instanceof PeerCloseAwareTransportInterface || !$this->transport->peerClosed()) {
+            return;
+        }
+
+        if (!$this->awaitFreeReadSlot($readWait ?? new TimeoutCancellation(max(0.1, $this->options->requestTimeoutMs / 1000)))) {
             return;
         }
 

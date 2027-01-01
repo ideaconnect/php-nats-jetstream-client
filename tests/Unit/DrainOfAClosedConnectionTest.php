@@ -337,8 +337,8 @@ final class DrainOfAClosedConnectionTest extends TestCase
 
     /**
      * Another fiber's read waits on the socket as the messages and the close come, and has not run again when the drain
-     * begins: the messages are that read's. The drain lets it take them before it writes anything: over TLS the read
-     * would get nothing any more.
+     * begins: the messages are that read's. The drain finds the close behind them before it writes anything, and the read
+     * gets them: over TLS it would get nothing any more.
      */
     #[DataProvider('transports')]
     public function testADrainWaitsForTheReadAnotherFiberHasUnderWay(bool $tls): void
@@ -388,12 +388,12 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
-     * Publishes made beside a drain that lets another fiber's read run, each one turn of the event loop later than the one
-     * before: none resolves, though the read's bytes hide the close from them as well. The drain is Draining by then: a
-     * connection still Open would take them.
+     * Publishes made beside a drain that finds the close behind the bytes of another fiber's read, each one turn of the
+     * event loop later than the one before: the drain reconnects first, and each publish that resolves has arrived on the
+     * new connection. The others failed.
      */
     #[DataProvider('transports')]
-    public function testNoPublishMadeWhileTheDrainLetsTheWaitingReadRunIsLost(bool $tls): void
+    public function testNoPublishMadeBesideADrainThatReconnectsForAWaitingReadIsLost(bool $tls): void
     {
         [$server, $client] = $this->connected($tls);
         $read = $this->waitingRead($client);
@@ -404,19 +404,21 @@ final class DrainOfAClosedConnectionTest extends TestCase
         [$failures, $resolved] = $this->publishATurnApart($client);
         $drain->await(new TimeoutCancellation(self::WATCHDOG));
 
-        self::assertSame([], $resolved, 'the turns after which a publish resolved');
+        self::assertNotSame([], $resolved, 'the first publish waits in the reconnect buffer');
+        sort($resolved);
+        $this->waitUntil(static fn(): bool => count($server->published()) >= count($resolved));
+        self::assertSame(array_map(static fn(int $turns): array => [1, "PUB orders.{$turns} 1"], $resolved), $server->published());
         self::assertContainsOnlyInstancesOf(ConnectionException::class, $failures);
         self::assertSame(['m1', 'm2'], $this->got);
-        self::assertSame([], $server->published());
         $read->await(new TimeoutCancellation(self::WATCHDOG));
     }
 
     /**
-     * The drain's own wait is long over, and a handler blocks PHP while the server sends a PING and closes: another
-     * fiber's read waits for the PING, which hides the close. The handler's publish lets that read run, and fails.
+     * The drain's flush is long over, and a handler blocks PHP while the server sends a PING and closes: another fiber's
+     * read waits for the PING, in front of the close. The handler's publish finds the close, and fails.
      */
     #[DataProvider('transports')]
-    public function testAPublishOfAHandlerFailsWhenTheWaitingReadHidesTheClose(bool $tls): void
+    public function testAPublishOfAHandlerFailsWhenAReadWaitsInFrontOfTheClose(bool $tls): void
     {
         $gate = new DeferredFuture();
         [$server, $client] = $this->connected($tls, handler: function (NatsMessage $message, NatsClient $client) use ($gate): void {
@@ -445,10 +447,10 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
-     * The waiting read gets its bytes one turn of the event loop late, behind a timer that is due, as with the ext-ev
-     * driver ({@see LateReadTransport}): the drain still looks for the close behind that read, and writes nothing.
+     * The waiting read hands on its bytes one turn of the event loop late ({@see LateReadTransport}): the drain writes
+     * nothing, and the recovery waits for that read before it closes the socket.
      */
-    public function testTheDrainLooksForTheCloseBehindAReadThatIsATurnLate(): void
+    public function testTheRecoveryWaitsForAReadThatIsATurnLate(): void
     {
         $server = $this->server = LoopbackNatsServer::start();
         $options = $this->options($server->url());
@@ -467,11 +469,8 @@ final class DrainOfAClosedConnectionTest extends TestCase
         $read->await(new TimeoutCancellation(self::WATCHDOG));
     }
 
-    /**
-     * A publish lets the waiting read run, and the read ends meanwhile. A second publish, with no read to wait for any
-     * more, does not overtake the first.
-     */
-    public function testAPublishMadeOnceTheWaitingReadIsOverDoesNotOvertakeTheOneBefore(): void
+    /** Two publishes while the connection drains, the first beside a waiting read, the second once it is over: in order. */
+    public function testPublishesBesideAndBehindAWaitingReadKeepTheirOrder(): void
     {
         $gate = new DeferredFuture();
         $transport = new ReconnectingTransport();
@@ -491,7 +490,6 @@ final class DrainOfAClosedConnectionTest extends TestCase
         delay(0);
         $transport->pushFrame("PING\r\n");
         $read->await(new TimeoutCancellation(self::WATCHDOG));
-        self::assertFalse($first->isComplete(), 'the first publish still waits');
         $second = $client->publish('orders.2', 'x');
         Future\await([$first, $second], new TimeoutCancellation(self::WATCHDOG));
         $gate->complete();
@@ -502,8 +500,8 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
-     * A healthy server, and a handler that publishes without awaiting it, as its last act: the drain finds the handler done
-     * while the publishes still let another fiber's read run, and waits for them before it closes the connection.
+     * A healthy server, and a handler that publishes without awaiting it, as its last act, beside another fiber's read:
+     * the publishes are written before the drain finds the handler done and closes the connection.
      */
     public function testWhatAHandlerPublishesWithoutAwaitingItArrivesBeforeTheDrainCloses(): void
     {
@@ -536,8 +534,8 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
-     * A publish made as the drain closes the connection, while another fiber's read still waits: the drain is over before
-     * the publish goes on, and a Closed listener connects again. The new connection does not get the publish.
+     * A publish made as the drain closes the connection, while another fiber's read still waits, and a Closed listener that
+     * connects again: the publish fails on the old socket, and the new connection does not get it.
      */
     public function testAPublishWhoseDrainEndsMeanwhileDoesNotGoOutOnTheNextConnection(): void
     {
@@ -574,7 +572,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
         self::assertInstanceOf(ConnectionException::class, $failure);
         self::assertSame(self::NOT_SENT, $failure->getMessage());
         self::assertSame(0, $failure->getCode());
-        self::assertSame('Transport is not connected', $failure->getPrevious()?->getMessage());
+        self::assertSame('The connection is gone', $failure->getPrevious()?->getMessage());
         self::assertSame(1, $transport->epoch());
         self::assertSame(ConnectionState::Open, $client->state());
         self::assertSame([], $transport->controlLinesStartingWith('PUB'));
@@ -605,7 +603,8 @@ final class DrainOfAClosedConnectionTest extends TestCase
 
     /**
      * A healthy server, and drain() and drainSubscription() made while another fiber's read waits, in both orders and up to
-     * two turns of the event loop apart: whichever lets the read run first, the subscription gets its UNSUB, and only one.
+     * two turns of the event loop apart: whichever comes first, the subscription gets its UNSUB, and only one. A flush of
+     * drainSubscription() that began once the drain had taken over would report that the connection is not open.
      */
     #[DataProvider('bothDrains')]
     public function testASubscriptionBothDrainsTakeIsUnsubscribedOnce(bool $drainFirst, int $turns): void
@@ -1044,7 +1043,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
                     delay(0);
                 }
 
-                $client->publish('orders', 'x')->await();
+                $client->publish('orders.' . $turns, 'x')->await();
             });
         }
 

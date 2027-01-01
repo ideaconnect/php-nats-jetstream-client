@@ -13,19 +13,13 @@ use Revolt\EventLoop;
 use function Amp\async;
 
 /**
- * A pass-through decorator of a transport whose reads hand their bytes on one turn of the event loop after they came, as
- * the ext-ev driver does for a timer that is due: it runs the timer first, and reports the socket readable behind it. A
- * test then shows what that order does whichever driver it runs on.
- *
- * Until the bytes are handed on, the read counts as waiting on the socket: {@see peerClosed()} answers false, as the
- * built-in transports do while one waits.
+ * A pass-through decorator of a transport whose reads hand their bytes on one turn of the event loop after they came, so
+ * that a read is still under way when what came with it has been found out already. It records what the client wrote.
  */
 final class LateReadTransport implements PeerCloseAwareTransportInterface
 {
     /** @var list<string> What the client wrote, write by write. */
     public array $written = [];
-
-    private int $readsUnderWay = 0;
 
     public function __construct(private readonly PeerCloseAwareTransportInterface $inner) {}
 
@@ -49,25 +43,20 @@ final class LateReadTransport implements PeerCloseAwareTransportInterface
     public function readLine(?Cancellation $cancellation = null): Future
     {
         return async(function () use ($cancellation): string {
-            $this->readsUnderWay++;
-            try {
-                $bytes = $this->inner->readLine($cancellation)->await();
-                $turn = new DeferredFuture();
-                EventLoop::defer(static function () use ($turn): void {
-                    $turn->complete();
-                });
-                $turn->getFuture()->await();
+            $bytes = $this->inner->readLine($cancellation)->await();
+            $turn = new DeferredFuture();
+            EventLoop::defer(static function () use ($turn): void {
+                $turn->complete();
+            });
+            $turn->getFuture()->await();
 
-                return $bytes;
-            } finally {
-                $this->readsUnderWay--;
-            }
+            return $bytes;
         });
     }
 
     public function peerClosed(): bool
     {
-        return $this->readsUnderWay === 0 && $this->inner->peerClosed();
+        return $this->inner->peerClosed();
     }
 
     public function close(): Future
