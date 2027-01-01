@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use Amp\DeferredFuture;
+use Amp\Future;
+use Amp\TimeoutCancellation;
 use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsConnection;
@@ -178,6 +181,180 @@ final class ZeroReconnectAttemptsTest extends TestCase
         $tick->await();
 
         $this->assertClosedWithoutADial($connection, $transport, $recorder, 'Socket closed by peer (EOF)');
+    }
+
+    /**
+     * @return iterable<string, array{bool, int, string, \Closure(NatsConnection): void}>
+     */
+    public static function writesThatFailSecond(): iterable
+    {
+        $calls = [
+            'publish()' => ['PUB orders', static function (NatsConnection $connection): void {
+                $connection->publish('orders', 'o1')->await();
+            }],
+            'request()' => ['PUB svc', static function (NatsConnection $connection): void {
+                $connection->request('svc', 'one')->await();
+            }],
+            'subscribe()' => ['SUB updates', static function (NatsConnection $connection): void {
+                $connection->subscribe('updates', static function (): void {})->await();
+            }],
+            'flush()' => ['PING', static function (NatsConnection $connection): void {
+                $connection->flush()->await();
+            }],
+        ];
+
+        foreach (self::noReconnect() as $setting => [$reconnectEnabled, $maxReconnectAttempts]) {
+            foreach ($calls as $name => [$needle, $call]) {
+                yield "{$setting}, {$name}" => [$reconnectEnabled, $maxReconnectAttempts, $needle, $call];
+            }
+        }
+    }
+
+    /**
+     * And for a call of the application's whose write is still suspended then (#498): the call fails as it would on
+     * its own, and the connection is not closed again.
+     *
+     * @param \Closure(NatsConnection): void $call
+     */
+    #[DataProvider('writesThatFailSecond')]
+    public function testAWriteThatFailsAfterTheConnectionEndedMakesNoSecondClose(bool $reconnectEnabled, int $maxReconnectAttempts, string $needle, \Closure $call): void
+    {
+        $transport = new ReconnectingTransport();
+        $recorder = new LifecycleRecorder();
+        $connection = $this->open($transport, $recorder, $reconnectEnabled, $maxReconnectAttempts);
+        $transport->stallNextWriteContaining($needle, 5.0, outlivesSession: true);
+        $pending = async($call, $connection);
+        $this->waitUntil(static fn(): bool => $transport->writesStalled() === 1);
+
+        $transport->dropConnection();
+        $this->reconnectDisabledError(static fn() => $connection->processIncoming()->await());
+        $transport->releaseStalledWrites();
+        $error = $this->reconnectDisabledError(static fn() => $pending->await());
+
+        self::assertNotNull($error->getPrevious());
+        $this->assertClosedWithoutADial($connection, $transport, $recorder, 'Socket closed by peer (EOF)');
+    }
+
+    /**
+     * Such a call closes nothing, so a connect() made right behind its failed write dials: it does not meet a second
+     * close still under way, which it would join and fail with.
+     */
+    #[DataProvider('noReconnect')]
+    public function testAConnectBehindAStalledPublishThatFailedSucceeds(bool $reconnectEnabled, int $maxReconnectAttempts): void
+    {
+        $transport = new ReconnectingTransport();
+        $recorder = new LifecycleRecorder();
+        $connection = $this->open($transport, $recorder, $reconnectEnabled, $maxReconnectAttempts);
+        /** @var \ArrayObject<int, true> $closes */
+        $closes = new \ArrayObject();
+        $transport->beforeClose = static fn() => $closes->append(true);
+        $transport->stallNextWriteContaining('PUB orders', 5.0, outlivesSession: true);
+        $publish = async(static fn() => $connection->publish('orders', 'o1')->await());
+        $this->waitUntil(static fn(): bool => $transport->writesStalled() === 1);
+        $transport->dropConnection();
+        $this->reconnectDisabledError(static fn() => $connection->processIncoming()->await());
+
+        // A close made for the failed write would still be under way when the connect() comes.
+        $transport->closeDelay = 0.05;
+        $transport->releaseStalledWrites();
+        delay(0.005);
+        $connection->connect()->await();
+
+        $this->reconnectDisabledError(static fn() => $publish->await());
+        self::assertSame(ConnectionState::Open, $connection->state());
+        self::assertSame([ConnectionEvent::Connected, ConnectionEvent::Closed, ConnectionEvent::Connected], $recorder->events);
+        self::assertCount(1, $closes, 'the transport was closed once');
+        $transport->closeDelay = 0.0;
+    }
+
+    /**
+     * A Closed announced behind the open of a connection is not that connection's end. Here a connect() that was
+     * refused announces it: its close takes a while, and the connect() before it opens the connection meanwhile. The
+     * loss of that connection is then announced with its own cause, and the next connect() dials.
+     */
+    #[DataProvider('noReconnect')]
+    public function testAConnectionThatOpenedBesideARefusedConnectAnnouncesItsLoss(bool $reconnectEnabled, int $maxReconnectAttempts): void
+    {
+        $transport = new ReconnectingTransport();
+        $recorder = new LifecycleRecorder();
+        $record = $recorder->connectionListener();
+        /** @var DeferredFuture<null> $firstClosed */
+        $firstClosed = new DeferredFuture();
+        $connection = $this->unconnected($reconnectEnabled, $maxReconnectAttempts, $transport, static function (ConnectionEvent $event, ?\Throwable $error) use ($record, $recorder, $firstClosed): void {
+            $record($event, $error);
+            if ($recorder->events === [ConnectionEvent::Closed]) {
+                $firstClosed->getFuture()->await();
+            }
+        });
+
+        // The first connect() is refused, and the listener takes its time over the Closed. The second one dials.
+        $transport->refuseDials();
+        $first = $connection->connect();
+        $this->waitUntil(static fn(): bool => $recorder->events === [ConnectionEvent::Closed]);
+        $transport->acceptDials();
+        $transport->holdNextDial();
+        $second = $connection->connect();
+        $this->waitUntil(static fn(): bool => count($transport->connectCalls) === 2);
+        // The first one ends, and a third one does not join the second, but dials beside it, and is refused.
+        $firstClosed->complete();
+        $this->connectRefused($first);
+        $transport->refuseDials();
+        $transport->beforeClose = static function () use ($transport, $second): void {
+            $transport->beforeClose = null;
+            $transport->acceptDials();
+            $transport->releaseDial();
+            $second->await(new TimeoutCancellation(2));
+        };
+        $this->connectRefused($connection->connect());
+        self::assertSame(ConnectionState::Open, $connection->state());
+        self::assertSame([ConnectionEvent::Closed, ConnectionEvent::Connected, ConnectionEvent::Closed], $recorder->events);
+
+        $transport->dropConnection();
+        $this->reconnectDisabledError(static fn() => $connection->processIncoming()->await());
+
+        self::assertSame(['Connection refused', 'Connection refused', 'Socket closed by peer (EOF)'], $recorder->closedErrors);
+        self::assertSame(ConnectionState::Closed, $connection->state());
+        $connection->connect()->await();
+        self::assertCount(4, $transport->connectCalls, 'the next connect() dials');
+    }
+
+    /**
+     * A connection that is Closed without an announcement is announced by the read that meets its end. Here a
+     * disconnect() of a connection closed before, whose own close takes a while, closes the one a connect() has opened
+     * meanwhile, and announces nothing.
+     */
+    #[DataProvider('noReconnect')]
+    public function testAReadAnnouncesAnEndThatNobodyHasAnnounced(bool $reconnectEnabled, int $maxReconnectAttempts): void
+    {
+        $transport = new ReconnectingTransport();
+        $recorder = new LifecycleRecorder();
+        /** @var DeferredFuture<null> $disconnected */
+        $disconnected = new DeferredFuture();
+        $connection = $this->unconnected($reconnectEnabled, $maxReconnectAttempts, $transport, $recorder->connectionListener(), static function () use ($disconnected): void {
+            // The read's own failure comes behind the disconnect().
+            $disconnected->getFuture()->await();
+        });
+        $connection->connect()->await();
+        $connection->disconnect()->await();
+
+        /** @var DeferredFuture<null> $close */
+        $close = new DeferredFuture();
+        $transport->beforeClose = static function () use ($transport, $close): void {
+            $transport->beforeClose = null;
+            $close->getFuture()->await();
+        };
+        $disconnect = $connection->disconnect();
+        $connection->connect()->await();
+        $read = $connection->processIncoming();
+        $close->complete();
+        $disconnect->await();
+        self::assertSame(ConnectionState::Closed, $connection->state());
+        self::assertSame([ConnectionEvent::Connected, ConnectionEvent::Closed, ConnectionEvent::Connected], $recorder->events);
+
+        $disconnected->complete();
+        $this->reconnectDisabledError(static fn() => $read->await());
+
+        self::assertSame([null, 'Socket closed by peer (EOF)'], $recorder->closedErrors);
     }
 
     /**
@@ -356,6 +533,46 @@ final class ZeroReconnectAttemptsTest extends TestCase
         $connection->connect()->await();
 
         return $connection;
+    }
+
+    /**
+     * A connection before its first connect().
+     *
+     * @param \Closure(ConnectionEvent, ?\Throwable): void $connectionListener
+     * @param (\Closure(\Throwable): void)|null $errorListener
+     */
+    private function unconnected(
+        bool $reconnectEnabled,
+        int $maxReconnectAttempts,
+        ReconnectingTransport $transport,
+        \Closure $connectionListener,
+        ?\Closure $errorListener = null,
+    ): NatsConnection {
+        $connection = $this->own(new NatsConnection(
+            new NatsOptions(
+                connectTimeoutMs: 500,
+                reconnectEnabled: $reconnectEnabled,
+                maxReconnectAttempts: $maxReconnectAttempts,
+                pingIntervalSeconds: 0,
+                connectionListener: $connectionListener,
+                errorListener: $errorListener,
+            ),
+            $transport,
+        ));
+        $this->opened[] = $connection;
+
+        return $connection;
+    }
+
+    /** @param Future<void> $connect */
+    private function connectRefused(Future $connect): void
+    {
+        try {
+            $connect->await();
+            self::fail('expected ConnectionException: Connection refused');
+        } catch (ConnectionException $e) {
+            self::assertSame('Connection refused', $e->getMessage());
+        }
     }
 
     /**
