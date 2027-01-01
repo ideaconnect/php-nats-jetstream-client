@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IDCT\NATS\Tests\Unit;
 
+use Amp\Cancellation;
 use Amp\DeferredFuture;
 use Amp\Future;
 use Amp\TimeoutCancellation;
@@ -15,8 +16,11 @@ use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
+use IDCT\NATS\Transport\TransportClosedException;
+use IDCT\NATS\Transport\TransportInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
 
 use function Amp\delay;
 
@@ -44,8 +48,9 @@ final class ConnectBehindASlowListenerTest extends TestCase
     }
 
     /**
-     * Each way out of a connect() that calls the listener. Where the connect() opens the connection, a disconnect()
-     * closes it while the listener still waits.
+     * The ways out of a connect() that call the listener. Left out: a reconnect it handed over to that gives up, where
+     * the next connect() does not dial yet (#506). Where the connect() opens the connection, a disconnect() closes it
+     * while the listener still waits.
      *
      * @return iterable<string, array{reconnect: bool, retry: bool, refuseDial: bool, refuseLogin: bool, disconnect: bool, error: string}>
      */
@@ -189,9 +194,80 @@ final class ConnectBehindASlowListenerTest extends TestCase
         self::assertSame(ConnectionState::Open, $connection->state());
     }
 
+    /**
+     * A transport may throw instead of returning a failed Future. When both its connect() and its close() do, the
+     * connect() ends without suspending, and the connect() its Closed listener queued runs next on the same fiber. If
+     * that fiber still counted as the connecting one, the queued connect() would be refused as the listener's own.
+     */
+    public function testAConnectQueuedByTheClosedListenerOfAThrowingTransportConnects(): void
+    {
+        $transport = new class (new ReconnectingTransport()) implements TransportInterface {
+            private bool $connectThrows = true;
+
+            private bool $closeThrows = true;
+
+            public function __construct(private readonly ReconnectingTransport $inner) {}
+
+            public function connect(string $dsn, int $timeoutMs): Future
+            {
+                if ($this->connectThrows) {
+                    $this->connectThrows = false;
+
+                    throw new TransportClosedException('connect() threw');
+                }
+
+                return $this->inner->connect($dsn, $timeoutMs);
+            }
+
+            public function upgradeTls(): Future
+            {
+                return $this->inner->upgradeTls();
+            }
+
+            public function write(string $bytes): Future
+            {
+                return $this->inner->write($bytes);
+            }
+
+            public function readLine(?Cancellation $cancellation = null): Future
+            {
+                return $this->inner->readLine($cancellation);
+            }
+
+            public function close(): Future
+            {
+                if ($this->closeThrows) {
+                    $this->closeThrows = false;
+
+                    throw new TransportClosedException('close() threw');
+                }
+
+                return $this->inner->close();
+            }
+        };
+        $connection = null;
+        /** @var list<Future<void>> $queued */
+        $queued = [];
+        $connection = $this->unconnected($transport, false, function (ConnectionEvent $event) use (&$connection, &$queued): void {
+            if ($event === ConnectionEvent::Closed && $queued === []) {
+                EventLoop::queue(function () use (&$connection, &$queued): void {
+                    self::assertNotNull($connection);
+                    $queued[] = $this->started($connection->connect());
+                });
+            }
+        });
+
+        $this->assertFailsWith('connect() threw', $this->started($connection->connect()));
+        $this->waitUntil(static function () use (&$queued): bool {
+            return $queued !== [];
+        });
+        $queued[0]->await(new TimeoutCancellation(2));
+        self::assertSame(ConnectionState::Open, $connection->state());
+    }
+
     /** @param (\Closure(ConnectionEvent, ?\Throwable): void)|null $connectionListener */
     private function unconnected(
-        ReconnectingTransport $transport,
+        TransportInterface $transport,
         bool $reconnectEnabled,
         ?\Closure $connectionListener,
         bool $retryOnFailedInitialConnect = false,

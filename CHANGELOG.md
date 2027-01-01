@@ -31,10 +31,11 @@ of the next release that names the release and the entry it corrects.
 
 ### Testing & CI
 
-- `[docs]` New `ConnectBehindASlowListenerTest` (10 cases, #504): the `connect()` behind a listener that still waits,
-  for each way the first `connect()` can end; a `connect()` from the second one's listener, which stays refused; and a
-  `disconnect()` of a `connect()` that has handed over to a reconnect. `ZeroReconnectAttemptsTest` lost the 2 cases that
-  needed this fault to set their scene.
+- `[docs]` New `ConnectBehindASlowListenerTest` (11 cases, #504): the `connect()` behind a listener that still waits,
+  for eight ways the first `connect()` can end; a `connect()` from the second one's listener, which stays refused; a
+  `disconnect()` of a `connect()` that has handed over to a reconnect; and a `connect()` that a `Closed` listener queued
+  after the transport threw, which connects. `ZeroReconnectAttemptsTest` lost the 2 cases that needed this fault to set
+  their scene.
 
 ## [2.52.31] - 2027-01-01
 
