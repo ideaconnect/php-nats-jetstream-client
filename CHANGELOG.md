@@ -44,6 +44,33 @@ of the next release that names the release and the entry it corrects.
   close and on a healthy connection, over TCP and TLS, and a flush without its `PONG`. One case of `ServiceDrainTest` now
   expects the second report.
 
+## [2.52.31] - 2027-01-01
+
+### Fixed
+
+- `[bugfix]` With reconnect off (`reconnectEnabled: false` or `maxReconnectAttempts: 0`), the `connectionListener` could
+  hear `Closed` up to four times for one connection (#498). A read or a write that failed after the connection had ended
+  closed it again: the read of a fatal `-ERR` behind a handler's `publish()`, say, or a `publish()`, `request()`,
+  `subscribe()` or `flush()` whose write still waited on a full socket. A supervisor that connected and subscribed again
+  at each `Closed` could end up with two subscriptions, and each message was then handled twice. A `connect()` made
+  meanwhile could join the second close and fail. Such a call now fails as it would on its own and closes nothing.
+- `[bugfix]` A `disconnect()` or `drain()` did not announce its `Closed` when the connection had been opened by a
+  `connect()` behind a `disconnect()` that nobody waited for (#498): `$client->disconnect(); $client->connect()->await();`
+  on a client that was not connected yet, with reconnect on or off. It does now.
+
+### Upgrade notes
+
+- A `flush()`, an `rtt()` or a poll whose read fails after the connection has ended now gets `Reconnect is disabled`, as
+  it does when it is the first to fail, where it got `Connection closed before the server answered the PING` or
+  `Connection is not open`.
+
+### Testing & CI
+
+- `[docs]` New `OneClosedPerConnectionTest` (16 cases, #498): a fatal `-ERR` behind a handler's `publish()`, and a read
+  whose EOF comes second, over TCP and TLS; the loss and the close of a connection that overtook a `disconnect()`.
+  `ZeroReconnectAttemptsTest` grew by 14 cases: writes that fail after the connection has ended, a `connect()` right
+  behind one, and two connections whose end an earlier close must not hide.
+
 ## [2.52.30] - 2027-01-01
 
 ### Fixed
