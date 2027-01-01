@@ -18,6 +18,34 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` A `connect()` made while your `connectionListener` still waited at the `Closed` of a lost connection did
+  not dial (#506). It waited for the listener and then failed with the error that had closed the connection, `Reconnect
+  is disabled` say, so a supervisor that connected again from `Closed` and then awaited something in the listener (an
+  alert, a log write) stayed `Closed`. It happened with reconnect off, with the reconnect attempts used up, and with the
+  login refused at the reconnect, also when that reconnect was the one a refused `connect()` handed over to. `Closed` is
+  now announced once the reconnect is over, and such a `connect()` dials at once and has its own outcome.
+
+### Upgrade notes
+
+- A call that waited for a reconnect that gave up gets its error without waiting for your `Closed` listener. So a poll
+  with a short timeout can now throw `Reconnect attempts exhausted` where it returned nothing behind a slow listener.
+- A `connect()` that your `Closed` listener awaits after a lost connection now connects, where it was refused. After a
+  refused first `connect()` it is still refused, also when that one had handed over to the reconnect; there the message
+  is now `connect() cannot be re-entered from a connection/error listener ...`.
+
+### Testing & CI
+
+- `[docs]` New `ConnectFromAClosedListenerTest` (32 cases, #506): a `connect()` that the listener queues or awaits
+  after a lost connection, by what noticed the loss; the calls that waited for the reconnect, or whose read met the
+  loss; and a later reconnect that the first listener returns into. `ConnectBehindASlowListenerTest` grew by 2 cases, a
+  reconnect that a refused `connect()` handed over to and that gave up. One case of
+  `OperationReadReconnectLifecycleTest`, a poll that timed out behind a `Closed` listener, cannot happen any more and is
+  gone.
+
 ## [2.52.32] - 2027-01-01
 
 ### Fixed
