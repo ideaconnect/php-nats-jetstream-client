@@ -18,6 +18,17 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Testing & CI
+
+- `[docs]` `testADeadlineDuringTheFlushCountsWhatTheRunsHoldBeforeTheyAreAsked` could fail about once in 1000 runs, and
+  often passed with either of the two wrong drains it is there to catch (#491). The drain's seal and its flush each have
+  a timer that ends at the drain's deadline. When the flush's fired first, both wrong drains could pass. When it also
+  fired a moment before the deadline, the run was asked in time and handed its two messages over, which is correct, and
+  the test failed. The test now blocks the event loop past the budget once the flush's `PING` is written, so the seal is
+  always first. The client is unchanged.
+
 ## [2.52.29] - 2027-01-01
 
 ### Fixed
