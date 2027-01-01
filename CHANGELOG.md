@@ -36,8 +36,8 @@ of the next release that names the release and the entry it corrects.
 
 ### Upgrade notes
 
-- `Disconnected` comes once the last messages of the lost connection are read. A `disconnect()` made while they are read
-  ends with `Closed` alone.
+- `Disconnected` comes once the last messages of the lost connection are read. A `disconnect()` made while they are read,
+  or a `drain()` with `waitForReconnect: false`, ends with `Closed` alone.
 - An `-ERR` in front of the close can now be reported behind the "drain deadline exceeded" count of a `drain()` that gave
   up, or behind the `Closed` of a `disconnect()` made at that moment.
 - When the connection ends for good, operations that still wait fail before your `errorListener` hears how many messages

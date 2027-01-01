@@ -1423,7 +1423,7 @@ A chunk a custom transport hands over late is parsed and dispatched as the conne
 
 ### tests/Unit/ListenerThatAwaitsBehindACloseTest.php
 
-The server has closed the connection with 300 messages of 1 kB unread, PHP blocked meanwhile, and a listener or the logger awaits something (#494). Every message is handed over, or counted once in a report. Over `tests/Support/LoopbackNatsServer.php`, TCP and TLS, with a `readChunkSizeBytes` of 4 KiB, so that the messages take many reads. All cases but those of the two tests marked as guards fail on the code of 2.52.29.
+The server has closed the connection with 300 messages of 1 kB unread, PHP blocked meanwhile, and a listener or the logger awaits something (#494). Every message is handed over, or counted once in a report. Over `tests/Support/LoopbackNatsServer.php`, TCP and TLS, with a `readChunkSizeBytes` of 4 KiB, so that the messages take many reads. On ext-event and ext-ev all cases but those of the two guards fail on the code of 2.52.29; on `stream_select` one more can pass there.
 
 - `testDrainSubscriptionWithoutWaitingHandsOverEverything` - (TCP / TLS; no read waits / beside a loop of reads) `waitForReconnect: false` and a Disconnected listener that takes 20 ms: drainSubscription() hands over all 300 messages in order.
 - `testALoggerThatAwaitsCostsNothingEither` - (as above) The same with a logger that takes 20 ms for the line about the loss.
