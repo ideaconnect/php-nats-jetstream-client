@@ -28,8 +28,8 @@ use function Amp\delay;
 
 /**
  * The wake-up of an operation's read ({@see ReadWakeupTest}) through the life of the subscription it belongs to, and
- * beside other pollers. It fires however the delivery ends, the subscription's removal in the same pass included; it
- * is only ever a reason to look again; and deliveries keep the wire order across subscriptions.
+ * beside other pollers. It fires however the delivery ends, the subscription's removal in the same pass included, and it
+ * is only ever a reason to look again.
  *
  *  - A subscription armed to auto-unsubscribe, or drained, is removed in the pass that delivers its last message, and
  *    its state goes with it. A count of its deliveries noted before the wait would read as its noted value again after
@@ -37,10 +37,9 @@ use function Amp\delay;
  *    object that the pass fires once, so the poll returns.
  *  - The handler of a SubscriptionQueue can suspend: under DropOldest its drop report calls the error listener, which
  *    may await. The wake-up fires once the pass is over, and the poll gets its message then.
- *  - A dispatch held up in the write of a PONG, before the poll's message is queued, is not overtaken: the lower sid's
- *    handler runs first, as on the wire, and the poll returns once the dispatch reaches its message. Once the poll's
- *    message is already queued, behind a held-up error listener, the poll takes it ahead of another subscription's
- *    message queued with it (#179): order is only ever kept within a subscription.
+ *  - A dispatch queues its whole chunk before it waits for anything (#488). With the poll's message queued behind a
+ *    held-up error listener, the poll takes it ahead of another subscription's message queued with it (#179): order is
+ *    only ever kept within a subscription.
  *  - A second poller of the same queue, or a lifecycle event while a poll is parked, leaves the poll with nothing
  *    wrong: it looks again and waits on, or ends with the connection, and never spins.
  */
@@ -340,57 +339,14 @@ final class ReadWakeupLifecycleTest extends TestCase
     }
 
     /**
-     * Deliveries keep the wire order across subscriptions while a dispatch is held up BEFORE the poll's message is
-     * queued. The chunk holds a message for "first", the lower sid, whose handler only records it, then a server PING,
-     * then the poll's message; the dispatch answers the PING inline and waits for the write of its PONG, held up like
-     * one on a socket under backpressure, so the poll's message is not even queued yet. The poll does not overtake that
-     * wait: it finds nothing of its own to take (#179), reads the socket, and once the dispatch goes on "first" is
-     * delivered first and the poll returns its message, a second in rather than at its 3 s timeout.
-     */
-    public function testDeliveriesKeepTheWireOrderWhileADispatchIsHeldUp(): void
-    {
-        $transport = new ReconnectingTransport();
-        $watched = new WatchedTransport($transport);
-        $client = $this->watchedClient($watched);
-        $order = new class {
-            /** @var list<string> */
-            public array $list = [];
-        };
-        $firstSid = $client->subscribe('first', static function (NatsMessage $message) use ($order): void {
-            $order->list[] = 'first:' . $message->payload;
-        })->await();
-        $queue = $client->subscribeQueue('jobs')->await();
-        $stop = new DeferredCancellation();
-        $this->startApplicationReadLoop($client, $stop);
-        $this->awaitRead($watched);
-
-        $lead = ReconnectingTransport::msgFrame('first', $firstSid, 'a');
-        $job = ReconnectingTransport::msgFrame('jobs', $queue->sid, 'job-1');
-        $transport->stallNextWriteContaining('PONG', 1.0);
-        $transport->pushFrame($lead . "PING\r\n" . $job);
-        $this->waitUntil(static fn(): bool => $transport->writesStalled() > 0);
-
-        $start = hrtime(true);
-        $message = $queue->setTimeout(3.0)->next();
-        $order->list[] = 'poll:' . ($message->payload ?? 'null');
-        $elapsed = $this->secondsSince($start);
-        $transport->releaseStalledWrites();
-        $stop->cancel();
-
-        self::assertSame(['first:a', 'poll:job-1'], $order->list, 'the lower sid was delivered first, in wire order');
-        self::assertGreaterThan(0.5, $elapsed, 'the poll waited for the dispatch to go on');
-        self::assertLessThan(2.0, $elapsed, sprintf('the poll returned %.3f s in, its timeout being 3 s', $elapsed));
-    }
-
-    /**
-     * When the poll's message is ALREADY queued behind a held-up dispatch, the poll takes it ahead of another
-     * subscription's message queued with it (#179): the chunk holds "first" (the lower sid), a permissions -ERR whose
-     * error listener awaits, and the poll's message, so the whole chunk is queued before the listener holds the pass up
-     * - "first" and the poll's job both waiting for the pass to go on. The poll takes its own job at once, without a
-     * socket read, while "first" stays queued for the held-up pass to deliver when it resumes. Order is only ever kept
-     * within a subscription, so taking the poll's own message ahead of another subscription's reorders no handler calls
-     * between them. Before #179 the poll read the socket and returned its message only once the pass went on, "first"
-     * ahead of it.
+     * With the poll's message queued behind a held-up dispatch, the poll takes it ahead of another subscription's
+     * message queued with it (#179): the chunk holds "first" (the lower sid), a permissions -ERR whose error listener
+     * awaits, and the poll's message, so the whole chunk is queued before the listener holds the pass up - "first" and
+     * the poll's job both waiting for the pass to go on. The poll takes its own job at once, without a socket read,
+     * while "first" stays queued for the held-up pass to deliver when it resumes. Order is only ever kept within a
+     * subscription, so taking the poll's own message ahead of another subscription's reorders no handler calls between
+     * them. Before #179 the poll read the socket and returned its message only once the pass went on, "first" ahead of
+     * it.
      */
     public function testAnOwnSidPollTakesItsQueuedMessageAheadOfAStillQueuedLowerSid(): void
     {

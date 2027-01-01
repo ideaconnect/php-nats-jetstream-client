@@ -163,8 +163,8 @@ final class OperationReadWakeupTest extends TestCase
 
     /**
      * A dispatch still under way: the chunk the application's read takes holds a server PING ahead of the operation's
-     * message. The dispatch answers the PING inline and awaits the PONG's write, which a socket under backpressure takes
-     * only after a while; the operation's message is not even queued yet. The test transport holds that write up until a
+     * message. The dispatch queues the chunk and then awaits the PONG's write, which a socket under backpressure takes
+     * only after a while; the operation's message is not delivered yet. The test transport holds that write up until a
      * read takes the socket meanwhile, which only the operation's can, or for half a second when none does.
      *
      * The operation gets its message, with no error, before its deadline: its result and a referenced timer of the

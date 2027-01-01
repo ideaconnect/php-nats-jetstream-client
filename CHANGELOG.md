@@ -18,6 +18,35 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [2.52.27] - 2027-01-01
+
+### Fixed
+
+- `[bugfix]` A `LameDuck` listener that called `drain()` or `drainSubscription()` lost messages without a report (#488):
+  those that the same read had brought behind the server's lame duck notice, 88 of 400 waiting messages of 1 kB. One
+  reader was enough, and on a plain subscription they were gone for good. All of them are handed over now.
+- `[bugfix]` Messages of one subscription could reach their handler out of order (#488). It took a `LameDuck` or
+  `DiscoveredServers` listener that read, with `flush()` say, or that waited while a second fiber read. It also took no
+  listener at all: two fibers that read, and a server's `PING` whose `PONG` the socket did not take at once, which
+  happens when other fibers publish a lot. In that case a `drain()` beside a loop of reads could lose messages as well. A
+  read now queues everything it brought before it waits for anything or calls a listener.
+- `[bugfix]` One `INFO` can bring both `DiscoveredServers` and `LameDuck`. When the listener closed the connection on the
+  first, it still heard the second, behind the `Closed` (#488). It no longer does.
+
+### Upgrade notes
+
+- The `connectionListener` hears `DiscoveredServers` and `LameDuck` slightly later: once everything that the same read
+  brought is queued and the server's `PING`s in it are answered.
+- `maxPendingMessagesPerSubscription` does not count for messages read while an earlier read still waits to answer a
+  `PING`, or for a listener, unless a handler of that subscription is running or has failed. Two reads' messages can
+  stand in the queue then, and the bound would drop messages although the handler keeps up.
+
+### Testing & CI
+
+- `[docs]` New `ChunkDispatchOrderTest` (#488). 30 tests in `MuxInboxDropWakeupTest`, `RefusedPullTest` and
+  `RefusedDirectGetBatchTest` held a dispatch up in the middle of a chunk, which no longer happens: they now dispatch the
+  chunk themselves (`tests/Support/DispatchesByHand.php`), with the same assertions.
+
 ## [2.52.26] - 2027-01-01
 
 ### Fixed

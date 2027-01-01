@@ -151,6 +151,12 @@ final class NatsConnection
      */
     private array $dispatchingSids = [];
     /**
+     * How many dispatches have queued their chunk and now wait for a PONG they owe the server, or run a listener
+     * ({@see dispatchFrames()}): what they queued is not delivered yet, so the bound of a subscription's queue does not
+     * count for what other reads bring meanwhile ({@see enqueueMessage()}, #488).
+     */
+    private int $dispatchesHeldUp = 0;
+    /**
      * Sids whose delivery a pass stopped at a handler failure it held to throw ({@see drainPendingForSid()}, #177),
      * the rest of their queue left for the next pass: your own next read continues them before it reads
      * ({@see deliverStoppedSubscriptions()}, #186). A subset of {@see $pendingDirty}, cleared where that one is: a sid
@@ -4834,8 +4840,8 @@ final class NatsConnection
      *        that fiber starts another fiber's read can take the PONG and free the read slot: the read then waited
      *        on a socket with nothing more to come until the caller's deadline. A slot still pending is also the
      *        read's wake-up ({@see wakeOnPong()}), unless $wake is given: a slot that completes while the read waits
-     *        ends it as well, such as one that another fiber's dispatch completes once the write of a PONG it owed the
-     *        server let it go on, or one that a reconnect fails, its PONG gone with the old socket.
+     *        ends it as well, such as one whose PONG another fiber's read brings while this one waits behind it, whatever
+     *        that read's dispatch then waits for, or one that a reconnect fails, its PONG gone with the old socket.
      * @param Cancellation|null $wake An operation's wake-up: fires once what the operation waits for may have arrived
      *        since the operation last looked for it, whichever fiber's read delivered it. The caller takes it in its own
      *        fiber, right after it looked. The read then ends without reading, and returns as one that waited for
@@ -5029,9 +5035,10 @@ final class NatsConnection
                     throw $cancelledException;
                 }
 
-                // Delivered by a delivery still under way in another fiber - one whose handler awaits, or whose
-                // dispatch waits for the PONG it owes the server - while this read waited on the socket: it ends
-                // with nothing read, and the bytes still on the socket stay there for the next read.
+                // Delivered by another fiber while this read waited on the socket: by a delivery still under way, whose
+                // handler awaited, or by one that began only now, its chunk queued while the dispatch waited for the
+                // PONG it owed the server or ran a listener. This read ends with nothing read, and the bytes still on
+                // the socket stay there for the next read.
                 $chunk = '';
             } catch (\Throwable $e) {
                 $readError = $e;
@@ -5296,30 +5303,34 @@ final class NatsConnection
      * at the place of its PING. The caller decides from it what happens to the connection, and the others are
      * reported instead.
      *
-     * A read with a wake-up answers a PING in wire order, but does not wait for the PONG's write at the PING (review of
-     * #264): the frames behind it are handled and queued first, and the writes are waited for once the whole chunk
-     * is, before the chunk's reports, and only within the read's own wait ({@see awaitPongWrite()}). A write that did
-     * not complete used to hold the rest of the chunk back, and the operation whose read brought it in, past its
-     * deadline and its wake-up. So is a PING the connection answers while it drains: the write stays bounded by the
-     * drain's budget, and is the drain's once the read stops waiting. A read without one writes the PONG in place,
-     * as before: its caller waits for all of it. Unless the chunk carries a delivery for a pull in flight
-     * ({@see carriesADeliveryForAWatchedPublish()}): the PONG is then answered in wire order the same way, the rest
-     * of the chunk queued, and only then waited for, in full, so that a pull that settles meanwhile on news another
-     * fiber's read brings finds its message or its terminal status queued rather than still behind the PING (third
-     * review of #264).
+     * Nothing waits, and no listener runs, before the whole chunk is queued (#488): during any wait another fiber's read,
+     * or one that a listener makes, can bring the next chunk, whose messages belong behind this one's. So the PONG that
+     * answers a PING is started in wire order but not waited for ({@see writePong()}), and the events of an INFO are
+     * collected, as the reports are. Once every frame is handled, the dispatch waits for the PONGs, then announces the
+     * events, then makes the reports. Up to 2.52.26 only a read with a wake-up, and one whose chunk carried a delivery
+     * for a pull in flight, left the wait for the PONG to the end (review of #264), and every read announced an INFO's
+     * events at the INFO. The next chunk's messages could then overtake the rest of the chunk, and a LameDuck listener
+     * that called drain() lost that rest: it was queued only once the drain had closed the connection. What other reads
+     * queue while the dispatch waits comes on top of a chunk nobody could deliver yet, so the bound of a subscription's
+     * queue does not count for it ({@see enqueueMessage()}).
      *
-     * The frames are the server's that the chunk was read from, and the chunk's connection can be gone before
-     * the last of them is handled (#182): a frame's handling can suspend, in the listener of an INFO's event or in
-     * the write of a PONG, and the connection be replaced meanwhile ({@see $connectionGeneration} moved on) by a
-     * reconnect another fiber runs, or ended ({@see $terminalCloses} moved on), by a LameDuck listener that closes
-     * the connection itself, with a disconnect(), say. The rest of the chunk is then the old server's, and is not
-     * applied to the new connection ({@see handleStaleFrame()}): its messages are still queued for their
-     * subscriptions, which the reconnect replays, though a delivery on the reply inbox no longer counts as the new
-     * server's confirmation of the replayed inbox ({@see handleFrame()}, its $stale); its PING is answered with a
-     * PONG on neither connection; its PONG completes no slot of the new connection's; its INFO does not overwrite
-     * the new server's info; and its -ERR is reported instead of being applied to the new connection or failing the
-     * read. Checked before each frame, since the connection can go while one of them is handled; here, so that
-     * every caller gets the rule. A lame-duck INFO only announces the server's shutdown and moves nothing (#265).
+     * A read with a wake-up waits for the PONGs only within its own wait ({@see awaitPongWrite()}): a write that did not
+     * complete used to hold an operation past its deadline and its wake-up. A read without one waits for them in full,
+     * as its caller waits for all of it. The PONG of a connection that drains stays bounded by the drain's budget, and is
+     * the drain's once the read stops waiting.
+     *
+     * The frames are the server's that the chunk was read from, and that connection can be gone by now (#182, #205): a
+     * read can complete after the connection was replaced ({@see $connectionGeneration} moved on) or ended
+     * ({@see $terminalCloses} moved on). The chunk is then the old server's, and is not applied to the new connection
+     * ({@see handleStaleFrame()}): its messages are still queued for their subscriptions, which the reconnect replays,
+     * though a delivery on the reply inbox no longer counts as the new server's confirmation of the replayed inbox
+     * ({@see handleFrame()}, its $stale); its PING is answered with a PONG on neither connection; its PONG completes no
+     * slot of the new connection's; its INFO does not overwrite the new server's info; and its -ERR is reported instead
+     * of being applied to the new connection or failing the read. Checked here, so that every caller gets the rule, and
+     * once: handling a frame does not suspend, so the connection cannot go while the chunk is being queued. It can go
+     * after that, while the dispatch waits for a PONG or in an event's listener. The events of the chunk's INFOs are
+     * then no longer announced: a LameDuck behind the Reconnected would be taken for the new server's. A lame-duck INFO
+     * only announces the server's shutdown and moves nothing (#265).
      *
      * @param list<ProtocolFrame> $frames
      * @param int|null $generation Connection generation captured before the read; null for the current one.
@@ -5332,10 +5343,9 @@ final class NatsConnection
      * @param int|null $ownSid The caller's own subscription, whose overflow is rethrown all the same.
      * @param bool $reportServerErrors Report nonfatal server -ERR failures at their classification site,
      *        before selecting the chunk's thrown failure. Other callers keep the existing failure selection.
-     * @param Cancellation|null $pongWake The wake-up of a read that has one ({@see readChunk()}): the PINGs of the chunk
-     *        are then answered in fibers of their own, and the wait for their PONGs ends when it or $pongDeadline fires
-     *        as well ({@see awaitPongWrite()}). Null writes each PONG inline, at its PING, unless the chunk carries a
-     *        delivery for a pull in flight.
+     * @param Cancellation|null $pongWake The wake-up of a read that has one ({@see readChunk()}): the wait for the PONGs
+     *        of the chunk's PINGs then ends when it or $pongDeadline fires as well ({@see awaitPongWrite()}). Null waits
+     *        for them in full.
      * @param Cancellation|null $pongDeadline That read's own cancellation, its caller's deadline. Only with $pongWake.
      */
     private function dispatchFrames(array $frames, bool $reportOverflows = false, ?int $ownSid = null, bool $reportServerErrors = false, ?int $generation = null, ?int $closes = null, ?Cancellation $pongWake = null, ?Cancellation $pongDeadline = null): void
@@ -5354,51 +5364,60 @@ final class NatsConnection
         // Runtime reads provide the origin captured before I/O (#205). Other callers own their socket.
         $generation ??= $this->connectionGeneration;
         $closes ??= $this->terminalCloses;
-        // A read with a wake-up, or one whose chunk carries a delivery for a pull in flight, answers the chunk's PINGs
-        // in fibers of their own and waits for them once the chunk is queued (review of #264).
-        $answerPingsInTheirOwnFiber = $pongWake !== null || $this->carriesADeliveryForAWatchedPublish($frames);
+        /** @var list<ConnectionEvent> $events The events of the chunk's INFOs, not announced yet. */
+        $events = [];
+        $replaced = $this->connectionGeneration !== $generation || $this->terminalCloses !== $closes;
 
         foreach ($frames as $position => $frame) {
-            // The chunk's connection is gone once a frame handled before this one has replaced or ended it.
-            $replaced = $this->connectionGeneration !== $generation || $this->terminalCloses !== $closes;
             if ($replaced && !$this->handleStaleFrame($frame, $reports)) {
                 continue;
             }
 
             try {
-                $this->handleFrame($frame, $reports, $pongWrites, $replaced, $reportServerErrors, $answerPingsInTheirOwnFiber, $position);
+                $this->handleFrame($frame, $reports, $pongWrites, $replaced, $reportServerErrors, $position, $events);
             } catch (\Throwable $e) {
                 $this->holdDispatchFailure($e, $position, $firstError, $firstErrorPosition, $reports, $reportOverflows, $ownSid);
             }
         }
 
-        // The PONGs answering the chunk's PINGs, written in fibers of their own, once every frame of the chunk is
-        // queued (review of #264): a PONG the socket will not take ends the connection as before, and is held like a
-        // frame's failure, at the place of its PING. A read with a wake-up stops waiting at its deadline or its
-        // wake-up, and the connection, or the drain, then watches the write itself. A read without one, whose chunk
-        // carries a delivery for a pull in flight, waits for all of it, as it waits for an inline PONG.
-        if ($pongWrites !== []) {
-            $pongWait = $pongWake === null ? null : ($pongDeadline === null ? $pongWake : new CompositeCancellation($pongDeadline, $pongWake));
-            foreach ($pongWrites as $pongWrite) {
-                try {
-                    if ($pongWait === null) {
-                        $pongWrite['write']->await();
-                    } else {
-                        $this->awaitPongWrite($pongWrite, $pongWait);
+        // Every frame of the chunk is handled and its messages are queued: only now does the dispatch wait, or run code of
+        // the application's (#488). Another fiber's read, or one that code makes, then queues behind this chunk.
+        $this->dispatchesHeldUp++;
+        try {
+            // A PONG the socket will not take ends the connection, and is held like a frame's failure, at the place of
+            // its PING. A read with a wake-up stops waiting at its deadline or its wake-up, and the connection, or the
+            // drain, then watches the write itself (review of #264). A read without one waits for all of it.
+            if ($pongWrites !== []) {
+                $pongWait = $pongWake === null ? null : ($pongDeadline === null ? $pongWake : new CompositeCancellation($pongDeadline, $pongWake));
+                foreach ($pongWrites as $pongWrite) {
+                    try {
+                        if ($pongWait === null) {
+                            $pongWrite['write']->await();
+                        } else {
+                            $this->awaitPongWrite($pongWrite, $pongWait);
+                        }
+                    } catch (\Throwable $e) {
+                        $this->holdDispatchFailure($e, $pongWrite['position'], $firstError, $firstErrorPosition, $reports, $reportOverflows, $ownSid);
                     }
-                } catch (\Throwable $e) {
-                    $this->holdDispatchFailure($e, $pongWrite['position'], $firstError, $firstErrorPosition, $reports, $reportOverflows, $ownSid);
                 }
             }
-        }
 
-        // Reported once the whole chunk is queued - with what the frames reported themselves, such as a
-        // message a drop policy discarded or a recoverable -ERR: the listener runs user code, and one that
-        // reads on the connection must find this chunk's messages queued ahead of the next chunk's, in wire
-        // order. Guarded against a throwing logger, which would otherwise fail the read, or keep a message
-        // a drop policy had already made room for from its queue.
-        foreach ($reports as [$report, $logLevel]) {
-            $this->emitErrorSafely($report, $logLevel);
+            // Not once the connection the INFO came on has been replaced or has ended, in the wait above or in the
+            // listener of the event before.
+            foreach ($events as $event) {
+                if ($this->connectionGeneration === $generation && $this->terminalCloses === $closes) {
+                    $this->emitEvent($event);
+                }
+            }
+
+            // With what the frames reported themselves, such as a message a drop policy discarded or a recoverable -ERR.
+            // Guarded against a throwing logger, which would otherwise fail the read, or keep a message a drop policy
+            // had already made room for from its queue.
+            foreach ($reports as [$report, $logLevel]) {
+                $this->emitErrorSafely($report, $logLevel);
+            }
+        } finally {
+            $this->dispatchesHeldUp--;
         }
 
         if ($firstError !== null) {
@@ -5470,41 +5489,11 @@ final class NatsConnection
     }
 
     /**
-     * Whether a chunk carries a delivery, a MSG or an HMSG, for an operation that watches its publish for a refusal,
-     * such as a pull in flight ({@see watchPublishRefusal()}): the dispatch of such a chunk by a read without a
-     * wake-up answers its PINGs in fibers of their own and queues the rest of the chunk before it waits for them
-     * ({@see dispatchFrames()}, third review of #264). A PONG written in place, its completion held, kept a message
-     * or a terminal status behind it unqueued while the pull, refused by an -ERR another fiber's read brought,
-     * settled without them: the message was lost and the terminal status never reported.
-     *
-     * @param list<ProtocolFrame> $frames
-     */
-    private function carriesADeliveryForAWatchedPublish(array $frames): bool
-    {
-        if ($this->publishRefusalWatches === []) {
-            return false;
-        }
-
-        foreach ($frames as $frame) {
-            if (
-                ($frame->type === ProtocolFrameType::Msg || $frame->type === ProtocolFrameType::HMsg)
-                && $frame->sid !== null
-                && isset($this->publishRefusalWatches[$frame->sid])
-            ) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
      * Writes the PONG that answers a server PING in a fiber of its own, and returns the write without waiting for it
-     * ({@see handleFrame()}, review of #264): for a read with a wake-up, or one whose chunk carries a delivery for a
-     * pull in flight. The fiber is queued at the PING and the dispatch waits for it before the chunk's reports and
-     * delivery, so the PONG is written ahead of anything those, or a fiber queued since, write, and the PONGs of a
-     * chunk go out in the order of their PINGs. A PONG the socket will not take fails the write with a
-     * ConnectionException ({@see pongFailure()}), marked as ending the connection (#171).
+     * ({@see handleFrame()}, review of #264, #488). The fiber is queued at the PING and the dispatch waits for it
+     * before the chunk's events, reports and delivery, so the PONG is written ahead of anything those, or a fiber
+     * queued since, write, and the PONGs of a chunk go out in the order of their PINGs. A PONG the socket will not take
+     * fails the write with a ConnectionException ({@see pongFailure()}), marked as ending the connection (#171).
      *
      * @return Future<null>
      */
@@ -5564,10 +5553,9 @@ final class NatsConnection
     }
 
     /**
-     * {@see writeDrainPong()} in a fiber of its own, for a read with a wake-up, or one whose chunk carries a delivery
-     * for a pull in flight, which waits for it once the chunk is queued ({@see handleFrame()}, third review of #264).
-     * The write stays bounded by the drain's budget whoever waits for it, and a failure ends the drain's flush from
-     * the fiber, also once the read has stopped waiting.
+     * {@see writeDrainPong()} in a fiber of its own, which the dispatch waits for once the chunk is queued
+     * ({@see handleFrame()}, third review of #264, #488). The write stays bounded by the drain's budget whoever waits
+     * for it, and a failure ends the drain's flush from the fiber, also once the read has stopped waiting.
      *
      * @return Future<null>
      */
@@ -5585,7 +5573,7 @@ final class NatsConnection
     }
 
     /**
-     * Waits for the write of a PONG that a read with a wake-up answered a PING of its chunk with ({@see writePong()}),
+     * For a read with a wake-up: waits for the write of a PONG that answers a PING of its chunk ({@see writePong()}),
      * once the whole chunk is queued (review of #264), until it completes or $wait fires. $wait is the read's own
      * cancellation, its caller's deadline, and its wake-up (an operation's, a flush's): a pull whose refusal an -ERR
      * recorded, in this chunk or in another fiber's, is woken by it and settles at once, and an operation keeps to its
@@ -5648,11 +5636,10 @@ final class NatsConnection
 
     /**
      * Decides what becomes of a frame read on a connection that is gone by the time the frame is handled
-     * ({@see dispatchFrames()}, #182): the old server's, read before the connection was replaced while an earlier
-     * frame of its chunk was handled, or ended, by a close a listener of that frame's event made itself (a
-     * disconnect() called from the LameDuck listener, say), or read by the recovery that leaves the connection, since
-     * nothing had read it before the server closed ({@see queueTheServersLastFrames()}, #472). Returns whether
-     * {@see handleFrame()} is still to handle the frame.
+     * ({@see dispatchFrames()}, #182): the old server's, brought by a read that completed only once the connection had
+     * been replaced or had ended (#205), or read by the recovery that leaves the connection, since nothing had read it
+     * before the server closed ({@see queueTheServersLastFrames()}, #472). Returns whether {@see handleFrame()} is still
+     * to handle the frame.
      *
      * - MSG and HMSG are, and so is +OK, which handleFrame() ignores. The messages are the old server's deliveries,
      *   which the reconnect does not replay, for subscriptions it replays, so they are queued as any message is,
@@ -6413,14 +6400,14 @@ final class NatsConnection
      * requestMany() with replies collected returns them.
      *
      * Each request's own wake-up fires with its own reply alone, so a request whose read was parked on the socket while
-     * ANOTHER fiber's read met the -ERR used to notice the drop only with the server's next bytes or at its deadline:
-     * the shape arises when that fiber's dispatch is held up ahead of the -ERR, as it is while it awaits the write of
-     * the PONG for a server PING in the same chunk, with the read slot already free. Called once the state
-     * the loops check has changed, so that a woken request never looks and waits on: a wake-up fires once and stays
-     * fired, so every wait the request makes after it ends at once, and the look after each must exit. The one state
-     * change a close undoes, the rejection latch, is covered by the loops' exit on the close count
-     * ({@see $terminalCloses}). One the reply fired already stays as it is, and with no request waiting there is
-     * nothing to fire.
+     * ANOTHER fiber's read met the -ERR used to notice the drop only with the server's next bytes or at its deadline.
+     * The shape arose when that fiber's dispatch was held up ahead of the -ERR, with the read slot already free, by the
+     * write of the PONG for a server PING in the same chunk. Since #488 a dispatch handles every frame of its chunk
+     * before it waits for anything, so none is held up there any more. Called once the state the loops check has
+     * changed, so that a woken request never looks and waits on: a wake-up fires once and stays fired, so every wait
+     * the request makes after it ends at once, and the look after each must exit. The one state change a close undoes,
+     * the rejection latch, is covered by the loops' exit on the close count ({@see $terminalCloses}). One the reply
+     * fired already stays as it is, and with no request waiting there is nothing to fire.
      *
      * Not called at a terminal close ({@see releaseRuntimeState()}), where the waiters are dropped instead: nothing
      * waits on past the close, and each loop exits on the close count.
@@ -8782,78 +8769,45 @@ final class NatsConnection
     }
 
     /**
-     * Handles non-message frames immediately and queues message frames for delivery.
+     * Handles non-message frames immediately and queues message frames for delivery. Must not suspend, nor call a listener:
+     * the frames behind this one in the chunk are not queued yet, and during a wait another read could bring the next
+     * chunk ({@see dispatchFrames()}, #488). What would wait, or calls a listener, is collected instead.
      *
      * @param list<array{\Throwable, string}> $reports Collects what the frame reports, with its log level,
      *        for {@see dispatchFrames()} to report once the whole chunk is queued.
-     * @param bool $stale Whether the frame was read on a connection that is gone, replaced or ended while an
-     *        earlier frame of its chunk was handled, or left by a recovery ({@see handleStaleFrame()}, #182, #472). Only
+     * @param bool $stale Whether the frame was read on a connection that is gone, replaced or ended before its read
+     *        completed, or left by a recovery ({@see handleStaleFrame()}, #182, #205, #472). Only
      *        a MSG, HMSG or +OK still comes here then, and a delivery on the reply inbox is queued without confirming
      *        the replayed inbox.
      * @param bool $reportServerErrors Queue nonfatal server -ERR exceptions for reporting, after recording
      *        any inbox rejection. Other frame failures and fatal server errors still throw.
      * @param list<array{write: Future<null>, generation: int, closes: int, position: int, drain: bool}> $pongWrites
      *        Collects the write of the PONG that answers a PING, started and not waited for ({@see writePong()},
-     *        {@see writeDrainPong()}), with the {@see $connectionGeneration} and the {@see $terminalCloses} it is written
-     *        on, the PING's $position and whether the drain owns the write, for {@see dispatchFrames()} to wait for once
-     *        the whole chunk is queued. Only with $answerPingsInTheirOwnFiber.
-     * @param bool $answerPingsInTheirOwnFiber For a PING: whether its PONG is written in a fiber of its own, for the
-     *        dispatch to wait for once the chunk is queued, rather than inline (review of #264): for a read with a
-     *        wake-up ({@see dispatchFrames()}, $pongWake), and for one whose chunk carries a delivery for a pull in
-     *        flight ({@see carriesADeliveryForAWatchedPublish()}).
+     *        {@see writeDrainPongInItsOwnFiber()}), with the {@see $connectionGeneration} and the {@see $terminalCloses} it
+     *        is written on, the PING's $position and whether the drain owns the write, for {@see dispatchFrames()} to wait
+     *        for once the whole chunk is queued.
      * @param int $position The frame's place in its chunk, which a PONG's failure is ranked at ({@see holdDispatchFailure()}).
+     * @param list<ConnectionEvent> $events Collects the events of an INFO, for {@see dispatchFrames()} to announce once the
+     *        whole chunk is queued.
      * @param-out list<array{\Throwable, string}> $reports
      * @param-out list<array{write: Future<null>, generation: int, closes: int, position: int, drain: bool}> $pongWrites
+     * @param-out list<ConnectionEvent> $events
      */
-    private function handleFrame(ProtocolFrame $frame, array &$reports, array &$pongWrites, bool $stale = false, bool $reportServerErrors = false, bool $answerPingsInTheirOwnFiber = false, int $position = 0): void
+    private function handleFrame(ProtocolFrame $frame, array &$reports, array &$pongWrites, bool $stale = false, bool $reportServerErrors = false, int $position = 0, array &$events = []): void
     {
         if ($frame->type === ProtocolFrameType::Ping) {
-            $drainDeadline = $this->drainDeadline;
-            if ($this->state === ConnectionState::Draining && $drainDeadline !== null) {
-                // Bounded like every other write of drain() (#149), whichever fiber's read met the PING. A read with a
-                // wake-up, or one whose chunk carries a delivery for a pull in flight, writes it in a fiber of its own
-                // and waits for it once the chunk is queued, only within its own wait (third review of #264): a refused
-                // pull whose read met the PING stayed pending until the write completed, or the drain's budget ran out,
-                // well past its own deadline. The drain keeps what becomes of the write once that read stops waiting.
-                if ($answerPingsInTheirOwnFiber) {
-                    $pongWrites[] = ['write' => $this->writeDrainPongInItsOwnFiber($drainDeadline), 'generation' => $this->connectionGeneration, 'closes' => $this->terminalCloses, 'position' => $position, 'drain' => true];
-
-                    return;
-                }
-
-                // A read without one has its caller wait for all of it, and writes the PONG in place. Its failure
-                // is not marked as ending the connection, so the read treats it like any other failure: it reports
-                // it when it reports failures (the drain's own read, a serving loop's), and throws it otherwise.
-                $this->writeDrainPong($drainDeadline);
-
-                return;
-            }
-
-            // A read with a wake-up, an operation's or a flush's, starts the PONG here, in wire order, and does not wait
-            // for it here (review of #264): the frames behind the PING in the chunk are queued before anything waits
-            // for the write, and dispatchFrames() then waits for it within the read's own wait ({@see awaitPongWrite()}).
-            // A write that did not complete held up the rest of the chunk and the operation whose read brought it in:
-            // a pull whose refusal the -ERR ahead of the PING had recorded waited for the PONG past its deadline, and
-            // one that stopped waiting left the frames behind the PING, its messages and its terminal status, unqueued.
-            // So does a read without one whose chunk carries a delivery for a pull in flight, which then waits for the
-            // write in full once the chunk is queued (third review of #264).
-            if ($answerPingsInTheirOwnFiber) {
-                $pongWrites[] = ['write' => $this->writePong(), 'generation' => $this->connectionGeneration, 'closes' => $this->terminalCloses, 'position' => $position, 'drain' => false];
-
-                return;
-            }
-
-            // A read without one - your own, a serving loop's, the heartbeat's, a connect's or a reconnect's - has its
-            // caller wait for all of it, and writes the PONG inline, in place.
-            try {
-                $this->writeControlFrame($this->codec->encodePong())->await();
-            } catch (\Throwable $writeError) {
-                // A socket that will not take the PONG is gone (#171).
-                $pongError = $this->pongFailure($writeError);
-                $this->connectionEndingFailures[$pongError] = true;
-
-                throw $pongError;
-            }
+            // While the connection drains, bounded like every other write of drain() (#149), whichever fiber's read met
+            // the PING. The drain keeps what becomes of that write once the read stops waiting (third review of #264). Its
+            // failure is not marked as ending the connection, so the read treats it like any other failure: it reports it
+            // when it reports failures (the drain's own read, a serving loop's), and throws it otherwise.
+            $drainDeadline = $this->state === ConnectionState::Draining ? $this->drainDeadline : null;
+            $pongWrites[] = [
+                'write' => $drainDeadline === null ? $this->writePong() : $this->writeDrainPongInItsOwnFiber($drainDeadline),
+                'generation' => $this->connectionGeneration,
+                'closes' => $this->terminalCloses,
+                'position' => $position,
+                'drain' => $drainDeadline !== null,
+            ];
 
             return;
         }
@@ -8897,7 +8851,7 @@ final class NatsConnection
 
                 return;
             }
-            $this->handleServerInfoUpdate();
+            array_push($events, ...$this->handleServerInfoUpdate());
 
             return;
         }
@@ -9084,7 +9038,12 @@ final class NatsConnection
 
         $queue = $this->pendingMessages[$sid];
 
-        if ($stale || isset($this->unboundedSids[$sid])) {
+        // While an earlier chunk is queued and its dispatch still waits (#488), this message stands behind messages nobody
+        // could hand over yet: the handler has not fallen behind, and the bound does not count. The queue does not grow
+        // from read to read then, since each read hands over all that is queued before it ends. It leaves a queue standing
+        // only while a handler of the subscription is running, or after one failed: there the bound counts as ever.
+        $behindAHeldUpDispatch = $this->dispatchesHeldUp > 0 && !isset($this->dispatchingSids[$sid]) && !isset($this->stoppedByAFailure[$sid]);
+        if ($stale || $behindAHeldUpDispatch || isset($this->unboundedSids[$sid])) {
             // What a lost connection left unread (#472): the recovery reads it in one go, faster than a delivery under
             // way takes it, and nothing else is delivered before the reconnect is done, so the count bound would drop
             // most of a long backlog. It is bounded all the same, by the 4 MiB that the built-in transports read ahead.
@@ -9953,10 +9912,11 @@ final class NatsConnection
     }
 
     /**
-     * Reacts to an async INFO update by emitting discovery / lame-duck lifecycle events when the
-     * advertised cluster topology or shutdown state changes.
+     * Reacts to an async INFO update: takes over the servers it names, and returns the discovery / lame-duck lifecycle
+     * events to announce when the advertised cluster topology or shutdown state changes. {@see dispatchFrames()}
+     * announces them once the whole chunk is queued (#488).
      *
-     * A lame-duck notice (`ldm`) emits LameDuck once per connection, after DiscoveredServers when the same INFO
+     * A lame-duck notice (`ldm`) means a LameDuck once per connection, after DiscoveredServers when the same INFO
      * names new peers, and starts nothing else (#265). The server keeps the connection after the notice for its
      * grace period (10 s by default) and then closes its clients one at a time over its lame-duck duration, so
      * the replies already on their way still arrive on this connection; the reconnect runs once the server has
@@ -9965,13 +9925,17 @@ final class NatsConnection
      * whenever the reply came in a later read than the INFO. nats.go, nats.java, nats.js and nats.py do not
      * reconnect on the notice either. {@see ServerInfo::$lameDuckMode} stays set for the connection, which
      * {@see \IDCT\NATS\JetStream\JetStreamContext::diagnoseNoResponders()} reads.
+     *
+     * @return list<ConnectionEvent>
      */
-    private function handleServerInfoUpdate(): void
+    private function handleServerInfoUpdate(): array
     {
         $info = $this->serverInfo;
         if ($info === null) {
-            return;
+            return [];
         }
+
+        $events = [];
 
         // On a 2.12+ server ({@see sendsInfoAfterPong()}), the first INFO after a seed left out for a plaintext INFO
         // (#307) stands in for that seed: its list fills the pool without a DiscoveredServers event, as the seed's
@@ -9983,14 +9947,16 @@ final class NatsConnection
             // The discovery pool is updated first, so that the reconnect that follows the server's close can dial a
             // freshly-advertised peer, with the scheme and credentials of this connection's server (#306).
             if (!$standsInForTheSeed) {
-                $this->emitEvent(ConnectionEvent::DiscoveredServers);
+                $events[] = ConnectionEvent::DiscoveredServers;
             }
         }
 
         if ($info->lameDuckMode && !$this->lameDuckAnnounced) {
             $this->lameDuckAnnounced = true;
-            $this->emitEvent(ConnectionEvent::LameDuck);
+            $events[] = ConnectionEvent::LameDuck;
         }
+
+        return $events;
     }
 
     /**
