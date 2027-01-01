@@ -18,6 +18,39 @@ Note on flags: a `[bc-break]` that only corrects an evident bug is treated as a
 A released section is not rewritten: it records what that release shipped. A correction to one is a `[docs]` entry
 of the next release that names the release and the entry it corrects.
 
+## [Unreleased]
+
+### Fixed
+
+- `[bugfix]` Messages were lost when the server closed the connection and a listener or the logger then awaited something
+  (#494), an async log write say. The reconnect called your `Disconnected` listener first, and read what the server had
+  sent after it. A `drainSubscription()` with `waitForReconnect: false`, or any drain whose budget that listener outlasted,
+  gave the messages up meanwhile: up to all of them, and nothing reported it. The reconnect now reads first, and calls
+  your listeners and the logger after that.
+- `[bugfix]` With `waitForReconnect: false`, a `drain()` right behind an awaited `publish()` that had found the close lost
+  what the reconnect had not read yet, without a report and whatever the listeners did (#494): 288 of 300 messages. It now
+  reports all of them as discarded.
+- `[bugfix]` The number of discarded messages was too high when the `errorListener` awaited (#494). While it did, messages
+  that were already counted were handed over all the same, or counted again by another call: 1,197 for 600 messages with
+  `drainSubscription()` and `drain()` at once. Each message is now handed over or counted, once.
+
+### Upgrade notes
+
+- `Disconnected` comes once the last messages of the lost connection are read. A `disconnect()` made while they are read
+  ends with `Closed` alone.
+- An `-ERR` in front of the close can now be reported behind the "drain deadline exceeded" count of a `drain()` that gave
+  up, or behind the `Closed` of a `disconnect()` made at that moment.
+- When the connection ends for good, operations that still wait fail before your `errorListener` hears how many messages
+  were discarded, not after.
+- A transport of your own that implements `PeerCloseAwareTransportInterface` but does not wake a `readLine()` that waits
+  delays `Disconnected` by up to `requestTimeoutMs`.
+
+### Testing & CI
+
+- `[docs]` New `ListenerThatAwaitsBehindACloseTest` (42 cases, #494): 300 unread messages, the close, and a listener or a
+  logger that awaits, over TCP and TLS. In `DrainOfAClosedConnectionTest` the `-ERR` now comes behind the drain's count, and
+  the test of that has a new name, `testAReconnectThatADrainGaveUpOnReportsTheErrAndDoesNotDial`.
+
 ## [2.52.29] - 2027-01-01
 
 ### Fixed
