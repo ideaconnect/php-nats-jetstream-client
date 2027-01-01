@@ -8796,18 +8796,18 @@ final class NatsConnection
     private function handleFrame(ProtocolFrame $frame, array &$reports, array &$pongWrites, bool $stale = false, bool $reportServerErrors = false, int $position = 0, array &$events = []): void
     {
         if ($frame->type === ProtocolFrameType::Ping) {
-            $drainDeadline = $this->drainDeadline;
-            if ($this->state === ConnectionState::Draining && $drainDeadline !== null) {
-                // Bounded like every other write of drain() (#149), whichever fiber's read met the PING. The drain keeps
-                // what becomes of the write once that read stops waiting (third review of #264). Its failure is not
-                // marked as ending the connection, so the read treats it like any other failure: it reports it when it
-                // reports failures (the drain's own read, a serving loop's), and throws it otherwise.
-                $pongWrites[] = ['write' => $this->writeDrainPongInItsOwnFiber($drainDeadline), 'generation' => $this->connectionGeneration, 'closes' => $this->terminalCloses, 'position' => $position, 'drain' => true];
-
-                return;
-            }
-
-            $pongWrites[] = ['write' => $this->writePong(), 'generation' => $this->connectionGeneration, 'closes' => $this->terminalCloses, 'position' => $position, 'drain' => false];
+            // While the connection drains, bounded like every other write of drain() (#149), whichever fiber's read met
+            // the PING. The drain keeps what becomes of that write once the read stops waiting (third review of #264). Its
+            // failure is not marked as ending the connection, so the read treats it like any other failure: it reports it
+            // when it reports failures (the drain's own read, a serving loop's), and throws it otherwise.
+            $drainDeadline = $this->state === ConnectionState::Draining ? $this->drainDeadline : null;
+            $pongWrites[] = [
+                'write' => $drainDeadline === null ? $this->writePong() : $this->writeDrainPongInItsOwnFiber($drainDeadline),
+                'generation' => $this->connectionGeneration,
+                'closes' => $this->terminalCloses,
+                'position' => $position,
+                'drain' => $drainDeadline !== null,
+            ];
 
             return;
         }

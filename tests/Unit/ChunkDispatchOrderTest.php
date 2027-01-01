@@ -12,6 +12,7 @@ use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
 use IDCT\NATS\Core\NatsMessage;
+use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
@@ -117,6 +118,38 @@ final class ChunkDispatchOrderTest extends TestCase
 
         self::assertSame(['m1', 'm2', 'm3', 'm4', 'm5'], $this->received);
         self::assertSame(['PONG'], $transport->controlLinesStartingWith('PONG'));
+    }
+
+    /**
+     * Guard: a request keeps to its own deadline while the PONG its read owes the server does not complete, with nothing
+     * else to wake it. It ends with its timeout while the PONG is still held, and the connection stays open.
+     */
+    public function testARequestKeepsItsDeadlineWhileThePongItsReadOwesTheServerIsHeld(): void
+    {
+        [$transport, $connection] = $this->open();
+        // The reply inbox is confirmed first, so that the request below waits for its reply alone.
+        $transport->responder = static fn(string $subject, ?string $replyTo): array => $subject === 'known' && $replyTo !== null ? $transport->replyFrame($replyTo, '') : [];
+        $connection->request('known', '', 1_000)->await();
+        $transport->holdCompletionOfNextWriteContaining('PONG', 3.0);
+
+        $start = hrtime(true);
+        $request = $connection->request('svc', '', 300);
+        $this->waitUntil(static fn(): bool => $transport->controlLinesStartingWith('PUB svc ') !== []);
+        $transport->pushFrame("PING\r\n");
+        $failure = null;
+        try {
+            $request->await(new TimeoutCancellation(2.9));
+        } catch (\Throwable $e) {
+            $failure = $e;
+        }
+        $elapsed = (hrtime(true) - $start) / 1e9;
+        $heldAtTheEnd = $transport->completionsHeld();
+        $transport->releaseHeldCompletions();
+
+        self::assertInstanceOf(TimeoutException::class, $failure);
+        self::assertSame(1, $heldAtTheEnd, sprintf('the PONG was still held when the request ended, after %.3f s', $elapsed));
+        self::assertSame(['PONG'], $transport->controlLinesStartingWith('PONG'));
+        self::assertSame(ConnectionState::Open, $connection->state());
     }
 
     /**
