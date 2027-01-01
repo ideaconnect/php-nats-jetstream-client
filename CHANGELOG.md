@@ -41,7 +41,7 @@ of the next release that names the release and the entry it corrects.
 - `[docs]` New `PendingBoundPerReadTest` (26 cases, #490). 81 cases and an integration test made an overflow out of one
   read. They now queue the first messages as an earlier read leaves them (`queueByHand()` in
   `tests/Support/DispatchesByHand.php`), keep the handler busy, or build the `SubscriptionQueue` by hand, with the same
-  assertions.
+  assertions. So do 17 cases of what is exempt from the bound, which one read no longer puts to the test.
 
 ## [2.52.28] - 2027-01-01
 
