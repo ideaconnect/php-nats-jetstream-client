@@ -2095,7 +2095,7 @@ drain earlier rather than relying on a longer timeout.
 When the server's `PONG` was not read within the budget, the drain reports that too (#500): your
 `errorListener` hears `Flush timed out waiting for server PONG`, behind the count if there is one. The server
 had sent more than the drain could read in time, or has stopped answering. What was still on its way then is
-in no count, so take the number for the least that was lost. Up to 2.52.30 such a drain said nothing about it.
+in no count, so take the number for the least that was lost. Up to 2.52.31 such a drain said nothing about it.
 
 Requests work while the drain delivers (#213). The drain keeps the shared reply inbox subscribed until it
 has delivered everything - its own backlog, what its flush brings, what the pull consumer runs hand over -
@@ -2107,7 +2107,7 @@ still waiting fails with `Connection is not open` (a `requestMany()` returns wha
 the drain still closes within its one budget. From the deadline on no handler gets another message, the
 first of a new delivery pass included, and what is left is counted for the "drain deadline exceeded"
 report where it is at that moment, before the requests still waiting end. What the drain reads behind its
-deadline is added to that count (#500); up to 2.52.30 it was not, and the number could be far too low. A
+deadline is added to that count (#500); up to 2.52.31 it was not, and the number could be far too low. A
 drain that found no connection to drain still hands the first message of its final backlog pass over, with
 requests refused.
 The round trips count against that budget: a hundred held messages acked with `ackSync()` at a 100 ms
@@ -2164,7 +2164,7 @@ Your listeners and your logger may await (#494): the reconnect reads what the se
 any of them. However long one takes, each of those messages is handed over, or counted once in a report. Up to
 2.52.29 a `Disconnected` listener that awaited could cost all of them without a report, and while the
 `errorListener` awaited in the report of discarded messages, some of them were still handed over. With handlers
-that compute past the drain's budget, "counted once" was not true up to 2.52.30 either: beside a read loop, a
+that compute past the drain's budget, "counted once" was not true up to 2.52.31 either: beside a read loop, a
 client that does not reconnect first lost most of the messages without counting them (#500).
 _Verified by: [DrainOfAClosedConnectionTest](tests/Unit/DrainOfAClosedConnectionTest.php),
 [CloseBesideAReadLoopTest](tests/Unit/CloseBesideAReadLoopTest.php),

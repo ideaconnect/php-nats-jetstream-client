@@ -25,7 +25,7 @@ use function Amp\delay;
 /**
  * A drain() whose budget runs out says what it lost (#500): each message it has read is handed over or counted in its
  * "drain deadline exceeded" report, and when the server's PONG was not read in time, a second report says so, since more
- * messages may have been on their way. Up to 2.52.30 the count was made at the deadline and left out what was read behind
+ * messages may have been on their way. Up to 2.52.31 the count was made at the deadline and left out what was read behind
  * it, and a flush without its PONG was not reported.
  *
  * Most tests leave 300 messages of 1 kB unread, which take many reads with the small `readChunkSizeBytes` used here, on a

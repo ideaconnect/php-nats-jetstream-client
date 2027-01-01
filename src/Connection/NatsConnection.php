@@ -534,7 +534,7 @@ final class NatsConnection
      * counted. Counted at the seal, before the requests waiting are woken, rather than once the drain looks again: a
      * pull consumer run whose handler a woken request lets go on hands over, or discards, what it holds and ends, and
      * the count made then missed it. What is read behind the seal is added as it comes ({@see enqueueMessage()}, #500);
-     * up to 2.52.30 it was in no count.
+     * up to 2.52.31 it was in no count.
      */
     private ?int $drainDiscarded = null;
     /** The timer that seals the delivery phase at the drain's deadline ({@see armDrainSeal()}, #213), while it waits. */
