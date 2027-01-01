@@ -20,8 +20,26 @@ of the next release that names the release and the entry it corrects.
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bugfix]` With reconnect off (`reconnectEnabled: false` or `maxReconnectAttempts: 0`), the `connectionListener` could
+  hear `Closed` up to four times for one connection (#498). A read or a write that failed after the connection had ended
+  closed it again: the read of a fatal `-ERR` behind a handler's `publish()`, say, or a `publish()`, `request()`,
+  `subscribe()` or `flush()` whose write still waited on a full socket. A supervisor that connected and subscribed again
+  at each `Closed` could end up with two subscriptions, and each message was then handled twice. A `connect()` made
+  meanwhile could join the second close and fail. Such a call now fails as it would on its own and closes nothing.
+
+### Upgrade notes
+
+- A `flush()`, an `rtt()` or a poll whose read fails after the connection has ended now gets `Reconnect is disabled`, as
+  it does when it is the first to fail, where it got `Connection closed before the server answered the PING` or
+  `Connection is not open`.
+
 ### Testing & CI
 
+- `[docs]` New `OneClosedPerConnectionTest` (8 cases, #498): a fatal `-ERR` behind a handler's `publish()`, and a read
+  whose EOF comes second, over TCP and TLS. `ZeroReconnectAttemptsTest` grew by 10 cases: writes that fail after the
+  connection has ended, and a `connect()` right behind one.
 - `[docs]` `testADeadlineDuringTheFlushCountsWhatTheRunsHoldBeforeTheyAreAsked` could fail about once in 1000 runs, and
   often passed with either of the two wrong drains it is there to catch (#491). The drain's seal and its flush each have
   a timer that ends at the drain's deadline. When the flush's fired first, both wrong drains could pass. When it also
