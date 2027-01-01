@@ -60,6 +60,8 @@ final class NatsOptions
       * @param string|null $nkey Optional public NKey used in JWT or standalone NKey challenge-response auth.
       * @param NonceSignerInterface|null $nonceSigner Signer used to produce Ed25519 signatures for server nonce challenges.
       * @param int $maxPendingMessagesPerSubscription In-memory per-subscription queue cap used by slow-consumer handling.
+      *        Only what earlier reads left in the queue counts toward it (#490): a read that finds room is kept whole,
+      *        so a queue holds at most this many messages and one read more (see $readChunkSizeBytes).
       *        This is a message COUNT bound only; there is no byte-based bound, so this many large payloads can pin
       *        proportional memory per slow subscription (nats.go's pending limits are both count- and byte-based) (#159).
      *        It does not bound the inboxes the client exempts, among them those of the JetStream fetches, pull
