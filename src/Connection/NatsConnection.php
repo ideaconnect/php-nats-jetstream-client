@@ -1737,12 +1737,16 @@ final class NatsConnection
     }
 
     /**
-     * Emits a loud error naming the count of parsed-but-undelivered inbound messages a terminal close is
-     * about to discard, mirroring the outbound reconnect-buffer discard (#123) so an inbound backlog
-     * dropped at close is never silent - the same observable-drop principle as #134. Called BEFORE
-     * releaseRuntimeState() clears the queues. drain() reports its own bounded-deadline discard (#149),
-     * except when it cannot wait for a reconnect and closes instead, and disconnect() is the documented
-     * lossy nats.go Close() path, so it does not route through here (#158).
+     * Releases the runtime state of a connection that a terminal close ends ({@see releaseRuntimeState()}), and emits a
+     * loud error naming the count of parsed-but-undelivered inbound messages discarded with it, mirroring the
+     * outbound reconnect-buffer discard (#123) so an inbound backlog dropped at close is never silent - the same
+     * observable-drop principle as #134. drain() reports its own bounded-deadline discard (#149), except when it cannot
+     * wait for a reconnect and closes instead, and disconnect() is the documented lossy nats.go Close() path, so it does
+     * not route through here (#158).
+     *
+     * Counted, then released, then reported (#494): the error listener can await, and a delivery under way went on
+     * meanwhile and handed over messages that the report had just counted as discarded. Clearing the queues alone would
+     * not stop it, since it holds its subscription's queue: it stops because the subscription is gone.
      */
     private function reportDiscardedInboundBacklog(): void
     {
@@ -1751,10 +1755,12 @@ final class NatsConnection
             $undelivered += $queue->count();
         }
 
+        $this->releaseRuntimeState();
+
         if ($undelivered > 0) {
             // emitErrorSafely, not emitError: this runs on terminal-close paths immediately before
-            // releaseRuntimeState()/emitEvent(Closed), and emitError() logs BEFORE its listener-throw
-            // guard - a throwing user logger here would otherwise skip the cleanup that follows (#158).
+            // emitEvent(Closed), and emitError() logs BEFORE its listener-throw
+            // guard - a throwing user logger here would otherwise skip what follows (#158).
             $this->emitErrorSafely(new NatsException(sprintf(
                 'Connection closed: %d parsed inbound message(s) were discarded undelivered',
                 $undelivered,
@@ -2033,6 +2039,10 @@ final class NatsConnection
                     $this->sealDrainDelivery(expired: true);
                 } else {
                     $this->drainDiscarded = $this->countUndeliveredDrainBacklog() + self::countHeldByParticipants($handOvers);
+                    // Counted, so gone (#494): a drainSubscription() that ends while the report below is made would hand
+                    // them over, or count them again. A delivery under way stops at the drain's deadline.
+                    $this->pendingMessages = [];
+                    $this->pendingDirty = [];
                 }
 
                 break;
@@ -2061,10 +2071,6 @@ final class NatsConnection
             $this->releaseMuxAfterDrainDelivery($drainDeadline);
         }
 
-        // The drain budget ends with the delivery phases and the release of the reply inbox above;
-        // writePublishFrame()'s Draining branch falls back to its fixed per-publish bound once cleared.
-        $this->drainDeadline = null;
-
         if (!$connected && !$this->closedAnnounced) {
             // The budget ran out before the reconnect finished: the publishes buffered during the
             // outage already reported success, so discarding them must be loud (#123). A reconnect
@@ -2073,6 +2079,12 @@ final class NatsConnection
             // lossy close).
             $this->reportDiscardedReconnectBuffer('Drain ran out of time waiting for the reconnect');
         }
+
+        // The drain budget ends with the delivery phases and the release of the reply inbox above;
+        // writePublishFrame()'s Draining branch falls back to its fixed per-publish bound once cleared. Not before the
+        // report just made: without a connection the deadline is what keeps a delivery under way from handing over what
+        // the drain has counted, while the error listener awaits (#494).
+        $this->drainDeadline = null;
 
         // Clear subscription state (also errors out any still-parked pong slots, e.g. this drain's own
         // slot when the flush ended via the deadline).
@@ -2097,10 +2109,6 @@ final class NatsConnection
      * the budget runs out first, or the reconnect gives up, the drain winds down without a connection. A recovery with
      * nothing to reconnect for closes the connection without a dial ({@see nothingIsLeftForADrain()}).
      *
-     * The budget can run out while a Disconnected listener still holds the recovery up. Nothing has read the old socket
-     * then, and the drain reads it here: what stood there is counted, and the first message handed over, as after a
-     * reconnect that took too long. Once the recovery has begun to dial, it has read that socket itself.
-     *
      * Does nothing for a client that may not reconnect, or not wait for it: {@see unsubscribeAndFlushForDrain()} looks
      * then, and the messages are handed over without a connection.
      */
@@ -2118,12 +2126,6 @@ final class NatsConnection
                 $this->recoverAfterFailedOperationRead($generation, $peerClosed, $this->remainingBudgetCancellation($drainDeadline));
             } catch (\Throwable) {
                 // The budget ran out, or the reconnect gave up and said so: the drain winds down without a connection.
-                if ($this->connectionGeneration === $generation) {
-                    // Stopped first: reading can suspend, and a recovery that dialled meanwhile would leave this read
-                    // on the new socket.
-                    $this->setCloseIntent();
-                    $this->queueTheServersLastFrames($this->remainingBudgetCancellation($drainDeadline));
-                }
             }
         }
     }
@@ -2246,13 +2248,17 @@ final class NatsConnection
      * A read another fiber has under way is waited for first, within the drain's budget, also with a transport that
      * cannot tell whether the server has closed the connection. What one that outlasts the drain brings until the close
      * is delivered or counted with the rest.
+     *
+     * What the reading has to report, such as an -ERR, is reported once everything is read and the socket is closed: an
+     * error listener that outlasted the budget left what stood behind the -ERR unread and uncounted (#494).
      */
     private function takeTheLastFramesForDrain(float $drainDeadline): void
     {
         $budget = $this->remainingBudgetCancellation($drainDeadline);
         $this->awaitFreeReadSlot($budget);
-        $this->queueTheServersLastFrames($budget);
+        $reports = $this->queueTheServersLastFrames($budget);
         $this->closeTransportBestEffort();
+        $this->makeReports($reports);
     }
 
     /**
@@ -2296,13 +2302,16 @@ final class NatsConnection
     private function closeInsteadOfDrain(): void
     {
         $this->setCloseIntent();
+        // A reconnect that another call has just started, a publish() awaited right before say, can still be reading what
+        // the server sent before it closed: it reads on to the end and then stops, where closing the socket under it lost
+        // the rest without a word (#494).
+        $this->letTheRecoveryRead();
         $this->closeTransportBestEffort();
         $this->state = ConnectionState::Closed;
         // Reported after the close: no publish can be buffered once close-intent is set, and the
         // reconnect may still have written part of the buffer meanwhile.
         $this->reportDiscardedReconnectBuffer('Drain could not wait for the reconnect');
         $this->reportDiscardedInboundBacklog();
-        $this->releaseRuntimeState();
     }
 
     /**
@@ -2583,6 +2592,19 @@ final class NatsConnection
         }
 
         $this->notifyErrorListener($error);
+    }
+
+    /**
+     * Makes the reports that were collected while nothing could wait for a listener ({@see dispatchFrames()},
+     * {@see queueTheServersLastFrames()}).
+     *
+     * @param list<array{\Throwable, string}> $reports What to report, with its log level.
+     */
+    private function makeReports(array $reports): void
+    {
+        foreach ($reports as [$report, $logLevel]) {
+            $this->emitErrorSafely($report, $logLevel);
+        }
     }
 
     /**
@@ -3883,8 +3905,8 @@ final class NatsConnection
      * A connection the server has closed is looked for before the UNSUB. That, or an UNSUB that fails, starts the
      * reconnect, which reads what the server had sent before it closed, and this waits for it within the budget (#477).
      * With waiting disabled it gives the reconnect one turn of the event loop to read it, also one that another call has
-     * just started (#489): a Disconnected listener that suspends takes that turn, and what stood unread is then lost.
-     * With reconnect off the messages are reported.
+     * just started (#489). The reconnect reads before it calls a listener or the logger, so one that suspends costs no
+     * message, however long it takes (#494). With reconnect off the messages are reported.
      *
      * A failed UNSUB or flush and a handler that throws are reported through the error listener: like
      * drain(), it does not reject for them, and a throwing handler does not cost the messages behind it.
@@ -4010,8 +4032,9 @@ final class NatsConnection
 
     /**
      * With waiting for a reconnect disabled, gives one under way a turn of the event loop before
-     * {@see drainSubscriptions()} removes its subscriptions. A recovery just started, by that call or by another, has not
-     * run yet: in that turn it reads what the server sent before it closed.
+     * {@see drainSubscriptions()} removes its subscriptions, or {@see closeInsteadOfDrain()} closes the socket. A
+     * recovery just started, by that call or by another, has not run yet, or still reads: in that turn it reads what the
+     * server sent before it closed, all of it, ahead of anything that can take longer, a listener or the logger (#494).
      */
     private function letTheRecoveryRead(): void
     {
@@ -4059,8 +4082,10 @@ final class NatsConnection
             }
         }
 
-        // ...then remove the handler and local state, reporting what could not be delivered.
+        // ...then remove the handler and local state, reporting what could not be delivered. Removed first: a drain()
+        // that gives up while the error listener awaits would count the same messages again (#494).
         $undelivered = isset($this->pendingMessages[$sid]) ? $this->pendingMessages[$sid]->count() : 0;
+        $this->dropSubscriptionState($sid);
         if ($undelivered > 0) {
             $this->emitErrorSafely(new NatsException(sprintf(
                 'drainSubscription: %d buffered message(s) for sid %d were discarded undelivered',
@@ -4068,8 +4093,6 @@ final class NatsConnection
                 $sid,
             )));
         }
-
-        $this->dropSubscriptionState($sid);
     }
 
     /**
@@ -5304,8 +5327,11 @@ final class NatsConnection
      *        of the chunk's PINGs then ends when it or $pongDeadline fires as well ({@see awaitPongWrite()}). Null waits
      *        for them in full.
      * @param Cancellation|null $pongDeadline That read's own cancellation, its caller's deadline. Only with $pongWake.
+     * @param list<array{\Throwable, string}>|null $heldReports When an array, the reports are not made but added to it, for
+     *        a caller that has more to read before a listener may run ({@see queueTheServersLastFrames()}, #494).
+     * @param-out ($heldReports is null ? null : list<array{\Throwable, string}>) $heldReports
      */
-    private function dispatchFrames(array $frames, bool $reportOverflows = false, ?int $ownSid = null, bool $reportServerErrors = false, ?int $generation = null, ?int $closes = null, ?Cancellation $pongWake = null, ?Cancellation $pongDeadline = null): void
+    private function dispatchFrames(array $frames, bool $reportOverflows = false, ?int $ownSid = null, bool $reportServerErrors = false, ?int $generation = null, ?int $closes = null, ?Cancellation $pongWake = null, ?Cancellation $pongDeadline = null, ?array &$heldReports = null): void
     {
         $firstError = null;
         // Where in the chunk the failure held was met: a PONG's failure counts at the place of its PING.
@@ -5372,8 +5398,10 @@ final class NatsConnection
             // With what the frames reported themselves, such as a message a drop policy discarded or a recoverable -ERR.
             // Guarded against a throwing logger, which would otherwise fail the read, or keep a message a drop policy
             // had already made room for from its queue.
-            foreach ($reports as [$report, $logLevel]) {
-                $this->emitErrorSafely($report, $logLevel);
+            if ($heldReports === null) {
+                $this->makeReports($reports);
+            } else {
+                array_push($heldReports, ...$reports);
             }
         } finally {
             $this->dispatchesHeldUp--;
@@ -7978,13 +8006,12 @@ final class NatsConnection
         if (!$this->reconnectsAfterLoss()) {
             $this->markClosedForGood();
             // Reported below, as a backlog a close discards: a handler could not ack any more (#472).
-            $this->queueTheServersLastFrames();
+            $this->makeReports($this->queueTheServersLastFrames());
             // Terminal close: same invariant as the exhaustion/auth paths - release the socket and
             // runtime state so a later manual connect() starts clean (#127/#133, missed here: #146).
             $this->closeTransportBestEffort();
             // Name any parsed inbound backlog being discarded, mirroring the outbound path (#123/#158).
             $this->reportDiscardedInboundBacklog();
-            $this->releaseRuntimeState();
             // With the cause, so that the connection listener and the log learn why the connection ended even
             // when nobody waits for this recovery, as when the heartbeat started it (#172).
             $this->emitEvent(ConnectionEvent::Closed, $cause);
@@ -8008,6 +8035,23 @@ final class NatsConnection
         $admitFailedPublish?->__invoke();
 
         $this->cancelPingTimer();
+        $lastReports = [];
+        if (!$firstConnect) {
+            // Before the first attempt closes the socket (#472), and before anything that can await: a Disconnected
+            // listener, or a logger, held the reading up, and whoever did not wait for it - a drainSubscription(), a
+            // drain() whose budget ran out - gave the messages up unread and unreported (#494). What the reading has to
+            // report is reported once the listener has heard of the loss.
+            $lastReports = $this->queueTheServersLastFrames();
+            // Reading suspends. Whoever closed the connection meanwhile announces that, and no Disconnected comes behind
+            // that Closed.
+            if ($this->closing) {
+                $this->state = ConnectionState::Closed;
+                $this->makeReports($lastReports);
+
+                return null;
+            }
+        }
+
         // How the reopened connection will be announced: the first-ever open reached through the recovery loop
         // (a failed initial connect) as Connected, not Reconnected, so listeners keyed on Connected still fire
         // (#161).
@@ -8024,11 +8068,8 @@ final class NatsConnection
             $this->emitEvent(ConnectionEvent::Disconnected);
         }
 
-        // Before the first attempt closes the socket, and once the listener has heard of the loss: an -ERR read here is
-        // reported, and a listener that closes the connection then ends it behind its Disconnected (#472).
-        if (!$firstConnect) {
-            $this->queueTheServersLastFrames();
-        }
+        // Once the listener has heard of the loss: the -ERR of the server that closed the connection, say (#472).
+        $this->makeReports($lastReports);
 
         // A drain() that waits for this reconnect would close the new connection at once (#477).
         if ($this->drainInProgress && $this->nothingIsLeftForADrain()) {
@@ -8123,7 +8164,6 @@ final class NatsConnection
                 $this->reportDiscardedReconnectBuffer('Reconnect failed authentication');
                 // Name any parsed inbound backlog being discarded, mirroring the outbound path (#123/#158).
                 $this->reportDiscardedInboundBacklog();
-                $this->releaseRuntimeState();
                 // emitErrorSafely: a throwing user logger must not replace the error the callers get,
                 // nor skip the Closed event (#158).
                 $this->emitErrorSafely($e);
@@ -8173,15 +8213,13 @@ final class NatsConnection
         // connectOnce() dials before the handshake can fail) - release it now (#133).
         $this->closeTransportBestEffort();
 
-        // Parsed-but-undelivered inbound messages are about to be cleared with the runtime state. Name
-        // the count in a loud error first (mirror of the outbound discard above, #123) so an inbound
-        // backlog dropped at terminal close is never silent, the same as #134's observable drops (#158).
-        $this->reportDiscardedInboundBacklog();
-
         // The connection is terminally closed: subscriptions do not survive it. Releasing here
         // keeps handler closures/payloads from outliving the connection and stops a later manual
         // connect() + recovery from resurrecting this epoch's sids as ghost subscriptions (#127).
-        $this->releaseRuntimeState();
+        // Parsed-but-undelivered inbound messages are cleared with the runtime state. Name the
+        // count in a loud error (mirror of the outbound discard above, #123) so an inbound
+        // backlog dropped at terminal close is never silent, the same as #134's observable drops (#158).
+        $this->reportDiscardedInboundBacklog();
 
         $this->emitEvent(ConnectionEvent::Closed, $lastError);
         throw new ConnectionException(
@@ -8210,45 +8248,53 @@ final class NatsConnection
      * chunk that cannot be parsed is reported, and the next one is still read. A disconnect() made meanwhile ends it,
      * since a transport without a socket reads ''.
      *
+     * Calls no listener and no logger, which could await with the rest unread (#494): what there is to report, an -ERR, a
+     * chunk that cannot be parsed or a read that failed, is returned, for the caller to report ({@see makeReports()})
+     * once that can cost nothing.
+     *
      * @param Cancellation|null $readWait Bounds the wait for that read; by default requestTimeoutMs. When it fires, the
      *        transport has not woken the read, and nothing is read beside it.
+     * @return list<array{\Throwable, string}> What to report, with its log level, in the order it was met.
      */
-    private function queueTheServersLastFrames(?Cancellation $readWait = null): void
+    private function queueTheServersLastFrames(?Cancellation $readWait = null): array
     {
         if (!$this->transport instanceof PeerCloseAwareTransportInterface || !$this->transport->peerClosed()) {
-            return;
+            return [];
         }
 
         if (!$this->awaitFreeReadSlot($readWait ?? new TimeoutCancellation(max(0.1, $this->options->requestTimeoutMs / 1000)))) {
-            return;
+            return [];
         }
 
+        $reports = [];
         $parser = $this->parser;
         while (true) {
             try {
                 $chunk = $this->transport->readLine()->await();
             } catch (TransportClosedException) {
-                return;
+                break;
             } catch (\Throwable $readError) {
-                $this->emitErrorSafely($readError);
+                $reports[] = [$readError, 'error'];
 
-                return;
+                break;
             }
 
             if ($chunk === '') {
-                return;
+                break;
             }
 
             try {
                 $frames = $parser->push($chunk);
             } catch (ProtocolException $parseError) {
-                $this->emitErrorSafely($parseError);
+                $reports[] = [$parseError, 'error'];
                 $frames = $parser->takeParsedFrames();
             }
 
             // Throws nothing: an -ERR of a lost connection is reported, and its messages have no queue bound.
-            $this->dispatchFrames($frames, generation: self::NO_GENERATION);
+            $this->dispatchFrames($frames, generation: self::NO_GENERATION, heldReports: $reports);
         }
+
+        return $reports;
     }
 
     /**
