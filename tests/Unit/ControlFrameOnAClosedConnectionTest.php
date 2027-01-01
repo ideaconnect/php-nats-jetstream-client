@@ -156,6 +156,31 @@ final class ControlFrameOnAClosedConnectionTest extends TestCase
     public function testTheUnsubscribeARejectedInboxOwesIsNotWrittenIntoAClosedSocket(): void
     {
         [$transport, $client] = $this->connectedToScriptedServer();
+        $sid = $this->rejectedInbox($transport, $client);
+        $transport->closeUnread($this->msg('m1') . $this->msg('m2'));
+
+        $client->unsubscribe($sid)->await(new TimeoutCancellation(self::WATCHDOG));
+        $this->readUntil($client, fn(): bool => count($this->got) >= 2 && in_array('Reconnected', $this->events, true));
+
+        self::assertSame([], $transport->lost, 'nothing went into the closed socket');
+        self::assertSame(['m1', 'm2'], $this->got);
+        self::assertCount(2, $transport->inner->connectCalls);
+    }
+
+    /** On an open socket that UNSUB is written, as before. Guard. */
+    public function testTheUnsubscribeARejectedInboxOwesIsWrittenOnAnOpenSocket(): void
+    {
+        [$transport, $client] = $this->connectedToScriptedServer();
+        $sid = $this->rejectedInbox($transport, $client);
+
+        $client->unsubscribe($sid)->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame(['UNSUB ' . $sid], $transport->inner->controlLinesStartingWith('UNSUB ', 0));
+    }
+
+    /** Subscribes a guarded inbox and has the server reject it: the sid, whose UNSUB is owed. */
+    private function rejectedInbox(PeerClosingTransport $transport, NatsClient $client): int
+    {
         // A PONG would confirm the inbox ahead of the -ERR, and no UNSUB would be owed.
         $transport->inner->answerPings = false;
         /** @var list<string> $rejections */
@@ -171,14 +196,8 @@ final class ControlFrameOnAClosedConnectionTest extends TestCase
             // The inbox is dropped, and its UNSUB owed.
         }
         self::assertCount(1, $rejections);
-        $transport->closeUnread($this->msg('m1') . $this->msg('m2'));
 
-        $client->unsubscribe($sid)->await(new TimeoutCancellation(self::WATCHDOG));
-        $this->readUntil($client, fn(): bool => count($this->got) >= 2 && in_array('Reconnected', $this->events, true));
-
-        self::assertSame([], $transport->lost, 'nothing went into the closed socket');
-        self::assertSame(['m1', 'm2'], $this->got);
-        self::assertCount(2, $transport->inner->connectCalls);
+        return $sid;
     }
 
     /**
