@@ -36,8 +36,8 @@ of the next release that names the release and the entry it corrects.
 
 ### Upgrade notes
 
-- On such a client the `errorListener` now hears an `-ERR` the server sent in front of its close before it hears of the
-  close. It was the other way round.
+- On a client that may not reconnect, or not wait for it, the `errorListener` now hears an `-ERR` the server sent in
+  front of its close before it hears of the close. It was the other way round.
 - While another fiber's read waits on the socket, a `publish()` during a `drain()` goes out up to two turns of the event
   loop later than before. Publishes keep their order, and the drain waits for them before it closes the connection. A
   `request()` or a JetStream publish made right behind a `publish()` that you do not await can reach the server first:
@@ -45,9 +45,10 @@ of the next release that names the release and the entry it corrects.
 
 ### Documentation
 
-- `[docs]` The README of 2.52.24 said that `drain()` hands over the messages when another fiber's read waits on the
-  socket as the close comes, and that `drainSubscription()` hands over what the server had sent. Neither held over TLS
-  and `wss://`, nor over TCP and `ws://` for more than one read takes (#485). Both are true from this release on.
+- `[docs]` The README of 2.52.24 and 2.52.25 said that `drain()` hands over the messages when another fiber's read
+  waits on the socket as the close comes, and that `drainSubscription()` hands over what the server had sent. Neither
+  held over TLS and `wss://`, nor over TCP and `ws://` for more than one read takes (#485). Both are true from this
+  release on.
 
 ### Testing & CI
 
