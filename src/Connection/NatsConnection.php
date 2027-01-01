@@ -3201,8 +3201,8 @@ final class NatsConnection
      * failure: the next read, publish or request finds the close, and the reconnect replays the subscriptions.
      *
      * Written there, the frame reached no server, and the server's end answered it with a reset, which could take what
-     * stood unread in front of the close: over plain TCP part of a large backlog, over TLS and WebSocket all of it once
-     * one more write followed (#482). A publish and a request have to be sent again, so they fail instead
+     * stood unread in front of the close: part of a large backlog over plain TCP, and over TLS and wss:// all of it once
+     * a second write followed (#482). A publish and a request have to be sent again, so they fail instead
      * ({@see failIfThePeerHasClosed()}).
      *
      * @return Future<null>
