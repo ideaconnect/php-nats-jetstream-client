@@ -404,11 +404,11 @@ final class NatsConnection
     private ?DeferredFuture $reconnecting = null;
     /**
      * The fiber that owns the in-flight recovery (the only one that can complete {@see $reconnecting}).
-     * The listeners called during the recovery - Disconnected, the Closed of a recovery that gives up, the
-     * error listener, say - run synchronously inside it, so a listener-initiated connect() that joined the
-     * recovery would await a deferred its own fiber must complete - a permanent deadlock. connect()
-     * compares its caller's fiber against this to refuse such a join loudly (#145). Connected and
-     * Reconnected are announced once the recovery is over ({@see announceOpen()}).
+     * The listeners called during the recovery - Disconnected and the error listener, say - run
+     * synchronously inside it, so a listener-initiated connect() that joined the recovery would await a
+     * deferred its own fiber must complete - a permanent deadlock. connect() compares its caller's fiber
+     * against this to refuse such a join loudly (#145). Connected, Reconnected and the Closed of a recovery
+     * that gives up are announced once the recovery is over ({@see recoverConnection()}).
      *
      * @var ?\Fiber<mixed, mixed, mixed, mixed>
      */
@@ -1050,8 +1050,8 @@ final class NatsConnection
             try {
                 $this->performConnect();
             } catch (\Throwable $e) {
-                // performConnect() settles $connecting before each of its own emissions; this covers
-                // the owned-recovery hand-off, whose failure leaves $connecting pending. Only while it is
+                // performConnect(), and recoverConnection() for the reconnect it hands over to, settle
+                // $connecting before they announce; this is for an error neither expects. Only while it is
                 // still this call's: a listener that awaited may have let the next connect() set its own.
                 if ($this->connecting === $deferred) {
                     $this->settleConnecting($e);
@@ -1356,8 +1356,9 @@ final class NatsConnection
      * connection once it is over, and fails on its own terms when it gives up. A recovery that ends while the
      * read waits ends the wait as well, with its outcome: the read returns and the operation looks again before
      * it reads the new connection, as after a reconnect it joined, or gets the recovery's error. A recovery
-     * another fiber already runs is joined within the same wait, as before. Successful recovery releases this
-     * read alongside joiners, before the Reconnected listener and replay delivery finish (#202).
+     * another fiber already runs is joined within the same wait, as before. The recovery releases this read
+     * alongside joiners, before the Reconnected listener and replay delivery finish (#202), and one that gave
+     * up before the Closed listener (#506).
      *
      * The recovery fiber is then the one started here, not the read's: a listener called during the recovery
      * runs inside it, and an operation issued from there is refused a join, as for a failed write
@@ -1529,9 +1530,10 @@ final class NatsConnection
      * pending while user code (a connection/error listener) runs: a pending $connecting under a
      * listener re-opens the join deadlock (a listener's connect() awaiting a deferred only the
      * suspended emitting fiber can complete) and the swallowed-recovery window (#145). The
-     * owned-recovery hand-off settles it before its Connected as well ({@see recoverConnection()}).
+     * owned-recovery hand-off settles it before its Connected, or its Closed, as well
+     * ({@see recoverConnection()}).
      * Idempotent. After performConnect() returns, connect() settles its own deferred if it is still
-     * pending, for a hand-off that a close stopped or that failed.
+     * pending, for a hand-off that a close stopped.
      */
     private function settleConnecting(?\Throwable $error): void
     {
@@ -7772,8 +7774,9 @@ final class NatsConnection
      * @param \Throwable|null $cause The error that ended the connection. With reconnect off it is chained to
      *                             the "Reconnect is disabled" error, so that the caller, and any operation
      *                             that joins the recovery, learns why the connection ended (#172).
-     * @param DeferredFuture<void>|null $operationReady Completes with owned recovery before announcement/delivery.
-     *                             The spawning wrapper settles guard/join/failure exits with their existing outcome.
+     * @param DeferredFuture<void>|null $operationReady Completes, or fails, with owned recovery before
+     *                             announcement/delivery. The spawning wrapper settles guard/join exits with their
+     *                             existing outcome.
      * @param (\Closure():void)|null $admitFailedPublish Decides whether a failed publish's frame enters the reconnect
      *                             buffer ({@see claimRecoveryForFailedPublish()}, #244). Called once this call owns
      *                             the recovery and the connection has left Open, before any listener, log or I/O
@@ -7836,6 +7839,13 @@ final class NatsConnection
             return;
         }
 
+        // Reconnect off, or no attempt allowed, and ended and announced already: another call met the loss first, and
+        // this one only fails (#498). The state would not tell: a disconnect() made before the connect() can close this
+        // connection without announcing it.
+        if (!$this->reconnectsAfterLoss() && $this->closedAnnounced) {
+            throw new ConnectionException('Reconnect is disabled', 0, $cause);
+        }
+
         $deferred = new DeferredFuture();
         // Suppress unhandled-error reporting for the no-waiter case; awaiting callers still receive
         // the error from await().
@@ -7845,14 +7855,17 @@ final class NatsConnection
         // which could never complete: this fiber is the one that resolves $reconnecting (#145).
         $this->recoveryFiber = \Fiber::getCurrent();
 
+        $opened = null;
+        $gaveUp = null;
         try {
             $opened = $this->performRecovery($cause, $admitFailedPublish);
             $deferred->complete();
             $operationReady?->complete();
         } catch (\Throwable $e) {
             $deferred->error($e);
-
-            throw $e;
+            // Here as well as in the caller's wrapper, which learns of it only after the Closed listener below.
+            $operationReady?->error($e);
+            $gaveUp = $e;
         } finally {
             $this->recoveryFiber = null;
             $this->reconnecting = null;
@@ -7872,6 +7885,22 @@ final class NatsConnection
                 $this->reconnectFlushGate = null;
                 $flushGate->complete();
             }
+        }
+
+        // The Closed of a reconnect that gave up is announced once the reconnect is over too (#506): a connect() made
+        // while the listener waits then dials at once. Announced inside, it joined the reconnect, waited for the listener
+        // and failed with this error. performRecovery() has closed the connection, and nothing here touches the state
+        // again: the listener may have connected it anew by the time it returns.
+        if ($gaveUp !== null) {
+            // A failed initial connect handed off here: settled before the listener, as for Connected below.
+            if ($ownedByConnect) {
+                $this->settleConnecting($gaveUp);
+            }
+
+            // An authentication failure ends the reconnect as it is; any other end wraps what caused it.
+            $this->emitEvent(ConnectionEvent::Closed, $gaveUp instanceof AuthenticationException ? $gaveUp : $gaveUp->getPrevious());
+
+            throw $gaveUp;
         }
 
         // Announced once the reconnect is over, as performConnect() announces a connect (#145) and as the
@@ -7904,7 +7933,7 @@ final class NatsConnection
         // we are OUT of the critical section: `reconnecting` is cleared, so a callback that publishes
         // and hits a write failure starts a fresh recovery instead of deadlocking on the in-progress
         // one, and the per-sid dispatch guard keeps it non-reentrant. (Only reached when the recovery
-        // reopened the connection; the catch above rethrows on failure.) A full SubscriptionQueue and a
+        // reopened the connection; a reconnect that gave up has thrown above.) A full SubscriptionQueue and a
         // handler that throws are reported without cutting the delivery short: the read of an operation
         // that ran this reconnect may wait for a message behind them, and it delivers nothing an earlier
         // delivery left queued, so a delivery that stopped there left that operation waiting for the server's
@@ -8005,6 +8034,9 @@ final class NatsConnection
      * @return ConnectionEvent|null The event that announces the reopened connection, which
      *         {@see recoverConnection()} emits once the reconnect is over; null when a close stopped the
      *         reconnect.
+     *
+     * @throws ConnectionException|AuthenticationException When the reconnect gives up, or none is allowed: the
+     *         connection is closed, and {@see recoverConnection()} emits its Closed once the reconnect is over.
      */
     private function performRecovery(?\Throwable $cause = null, ?\Closure $admitFailedPublish = null): ?ConnectionEvent
     {
@@ -8017,12 +8049,6 @@ final class NatsConnection
 
         // Reconnect off, or no attempt allowed (maxReconnectAttempts 0, #268): the connection ends here, the same way.
         if (!$this->reconnectsAfterLoss()) {
-            // Ended and announced already: another call met the loss first, and this one only fails. The state would
-            // not tell: a disconnect() made before the connect() can close this connection without announcing it.
-            if ($this->closedAnnounced) {
-                throw new ConnectionException('Reconnect is disabled', 0, $cause);
-            }
-
             $this->markClosedForGood();
             // Reported below, as a backlog a close discards: a handler could not ack any more (#472).
             $this->makeReports($this->queueTheServersLastFrames());
@@ -8031,9 +8057,6 @@ final class NatsConnection
             $this->closeTransportBestEffort();
             // Name any parsed inbound backlog being discarded, mirroring the outbound path (#123/#158).
             $this->reportDiscardedInboundBacklog();
-            // With the cause, so that the connection listener and the log learn why the connection ended even
-            // when nobody waits for this recovery, as when the heartbeat started it (#172).
-            $this->emitEvent(ConnectionEvent::Closed, $cause);
             // The message stays as it was, for code that matches it; the cause says why (#172).
             throw new ConnectionException('Reconnect is disabled', 0, $cause);
         }
@@ -8186,7 +8209,6 @@ final class NatsConnection
                 // emitErrorSafely: a throwing user logger must not replace the error the callers get,
                 // nor skip the Closed event (#158).
                 $this->emitErrorSafely($e);
-                $this->emitEvent(ConnectionEvent::Closed, $e);
 
                 throw $e;
             } catch (\Throwable $e) {
@@ -8240,7 +8262,6 @@ final class NatsConnection
         // backlog dropped at terminal close is never silent, the same as #134's observable drops (#158).
         $this->reportDiscardedInboundBacklog();
 
-        $this->emitEvent(ConnectionEvent::Closed, $lastError);
         throw new ConnectionException(
             'Reconnect attempts exhausted',
             0,
@@ -9550,9 +9571,10 @@ final class NatsConnection
      * One heartbeat tick: verify the liveness budget, send PING, and consume the PONG.
      */
     /**
-     * From the heartbeat timer: cancel the ping timer and attempt recovery, forcing the connection
-     * Closed if recovery itself throws. Shared by the missed-PONG (maxPingsOut) and PING-write-failure
-     * paths of pingTimerTick().
+     * From the heartbeat timer: cancel the ping timer and attempt recovery. What a recovery that gives up
+     * throws is swallowed here, and the state is left alone: the recovery has closed the connection, and the
+     * Closed listener may have connected it again since (#506). Shared by the missed-PONG (maxPingsOut) and
+     * PING-write-failure paths of pingTimerTick().
      *
      * @param \Throwable $cause Why the heartbeat gave up on the connection (#172).
      * @param int $closes The {@see $terminalCloses} when the tick began.
@@ -9572,7 +9594,7 @@ final class NatsConnection
         try {
             $this->recoverConnection(cause: $cause);
         } catch (\Throwable) {
-            $this->state = ConnectionState::Closed;
+            // A reconnect that gave up has closed the connection and said so.
         }
     }
 
@@ -9720,7 +9742,7 @@ final class NatsConnection
             try {
                 $this->recoverConnection(failedGeneration: $generation, cause: $protocolViolation);
             } catch (\Throwable) {
-                $this->state = ConnectionState::Closed;
+                // As in recoverFromHeartbeatFailure().
             }
 
             return;
@@ -9739,7 +9761,7 @@ final class NatsConnection
             try {
                 $this->recoverConnection(failedGeneration: $generation, cause: $closedError);
             } catch (\Throwable) {
-                $this->state = ConnectionState::Closed;
+                // As in recoverFromHeartbeatFailure().
             }
 
             return;
@@ -9804,7 +9826,7 @@ final class NatsConnection
                 try {
                     $this->recoverConnection(failedGeneration: $generation, cause: $dispatchError);
                 } catch (\Throwable) {
-                    $this->state = ConnectionState::Closed;
+                    // As in recoverFromHeartbeatFailure().
                 }
             }
         }
