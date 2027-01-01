@@ -159,18 +159,23 @@ final class ListenerThatAwaitsBehindACloseTest extends TestCase
         self::assertSame(range(1, self::MESSAGES), $this->got);
     }
 
-    /** The listeners hear of the loss first, and then of the -ERR that was read before. */
+    /** The listeners hear of the loss first, and then of each -ERR that was read before, in the order they came. */
     #[DataProvider('readers')]
-    public function testTheErrIsReportedBehindTheDisconnected(bool $tls, bool $loop): void
+    public function testEveryErrIsReportedBehindTheDisconnected(bool $tls, bool $loop): void
     {
         [$server, $client] = $this->connected($tls);
         $loop && $this->readInALoop($client);
-        $this->leaveABacklogAndTheClose($server, behind: self::STALE);
+        $this->leaveABacklogAndTheClose($server, behind: "-ERR 'Slow Consumer'\r\n" . self::STALE);
 
         $client->publish('orders', 'x')->await(new TimeoutCancellation(self::WATCHDOG));
         $this->waitUntil(fn(): bool => count($this->got) >= self::MESSAGES);
 
-        self::assertSame(['Connected', 'Disconnected', self::STALE_REPORT], array_slice($this->heard, 0, 3));
+        self::assertSame([
+            'Connected',
+            'Disconnected',
+            "The server the connection left sent an error frame: 'Slow Consumer'",
+            self::STALE_REPORT,
+        ], array_slice($this->heard, 0, 4));
         self::assertSame(range(1, self::MESSAGES), $this->got);
     }
 

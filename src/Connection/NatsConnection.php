@@ -8258,29 +8258,29 @@ final class NatsConnection
      */
     private function queueTheServersLastFrames(?Cancellation $readWait = null): array
     {
-        $reports = [];
         if (!$this->transport instanceof PeerCloseAwareTransportInterface || !$this->transport->peerClosed()) {
-            return $reports;
+            return [];
         }
 
         if (!$this->awaitFreeReadSlot($readWait ?? new TimeoutCancellation(max(0.1, $this->options->requestTimeoutMs / 1000)))) {
-            return $reports;
+            return [];
         }
 
+        $reports = [];
         $parser = $this->parser;
         while (true) {
             try {
                 $chunk = $this->transport->readLine()->await();
             } catch (TransportClosedException) {
-                return $reports;
+                break;
             } catch (\Throwable $readError) {
                 $reports[] = [$readError, 'error'];
 
-                return $reports;
+                break;
             }
 
             if ($chunk === '') {
-                return $reports;
+                break;
             }
 
             try {
@@ -8293,6 +8293,8 @@ final class NatsConnection
             // Throws nothing: an -ERR of a lost connection is reported, and its messages have no queue bound.
             $this->dispatchFrames($frames, generation: self::NO_GENERATION, heldReports: $reports);
         }
+
+        return $reports;
     }
 
     /**
