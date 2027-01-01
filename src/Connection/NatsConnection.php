@@ -556,7 +556,8 @@ final class NatsConnection
      * the connection meanwhile ends quietly. drain() announces the close it performed only when nothing
      * else did (a reconnect that gave up, a disconnect() issued during the drain), so every close is
      * announced once. With reconnect off, or no attempt allowed, a failure that comes behind the announced close
-     * closes nothing ({@see performRecovery()}, #498). Cleared on a fresh connect().
+     * closes nothing ({@see performRecovery()}, #498). Cleared on a fresh connect(), and again once the
+     * connection is open ({@see markConnectionOpen()}): a disconnect() that the connect() overtook sets it meanwhile.
      */
     private bool $closedAnnounced = false;
     /**
@@ -7583,6 +7584,9 @@ final class NatsConnection
     private function markConnectionOpen(): void
     {
         $this->state = ConnectionState::Open;
+        // A Closed announced while this connection was being opened was not its own: a disconnect() made before the
+        // connect(), and not waited for, announces its close then. This connection's end is still to be announced.
+        $this->closedAnnounced = false;
         // Records the first-ever successful open so the recovery loop can emit Connected (not
         // Reconnected) for a failed initial connect that recovered here (#161).
         $this->everConnected = true;
@@ -8005,8 +8009,10 @@ final class NatsConnection
 
         // Reconnect off, or no attempt allowed (maxReconnectAttempts 0, #268): the connection ends here, the same way.
         if (!$this->reconnectsAfterLoss()) {
-            if ($this->closedAnnounced) {
-                // Ended and announced already: another call met the loss first, and this one only fails.
+            // Ended and announced already: another call met the loss first, and this one only fails. It takes both to
+            // know: a refused connect() can announce its Closed once another one has opened this connection, and a
+            // disconnect() made before the connect() can close this connection without announcing it.
+            if ($this->closedAnnounced && $this->state === ConnectionState::Closed) {
                 throw new ConnectionException('Reconnect is disabled', 0, $cause);
             }
 
