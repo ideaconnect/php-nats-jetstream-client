@@ -612,7 +612,12 @@ final class PeerClosedBeforeWriteTest extends TestCase
             return $sent;
         });
 
-        self::assertSame($sent->await(), $read->await());
+        $expected = $sent->await();
+        for ($turn = 0; $turn < 5; $turn++) {
+            delay(0);
+        }
+        self::assertTrue($read->isComplete(), 'the woken read goes on in the next turn or so, not after a pause');
+        self::assertSame($expected, $read->await());
     }
 
     /**
