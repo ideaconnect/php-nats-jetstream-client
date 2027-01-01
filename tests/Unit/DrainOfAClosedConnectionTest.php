@@ -17,6 +17,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Tests\Support\HeldDrainParticipant;
 use IDCT\NATS\Tests\Support\HeldFailingWriteTransport;
+use IDCT\NATS\Tests\Support\LateReadTransport;
 use IDCT\NATS\Tests\Support\LoopbackNatsServer;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\PeerClosingTransport;
@@ -35,7 +36,8 @@ use function Amp\delay;
  * drain() and drainSubscription() on a connection the server has closed, with nothing having read that yet (#477): the
  * messages that stand unread in front of the close are handed over, on a new connection where the client may reconnect,
  * so that their acks go out. A drain used to write into the closed socket, and close it with the messages still in it:
- * none was handed over, and nothing said so. And what a publish made while the connection drains fails with (#480).
+ * none was handed over, and nothing said so. What a publish made while the connection drains fails with (#480). And both
+ * calls beside another fiber's read that waits on the socket, whose the unread bytes are (#485).
  *
  * On a real loopback socket (`tests/Support/LoopbackNatsServer.php`), over TCP and TLS where the difference counts: over
  * TLS nothing can be read any more once a second write has gone into the closed socket. The tests that count dials or
@@ -173,7 +175,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
             self::assertSame(self::NOT_SENT, $refused->getMessage());
             self::assertInstanceOf(TransportClosedException::class, $refused->getPrevious());
         }
-        self::assertSame([self::FOUND_CLOSED, self::STALE_REPORT], $this->errors);
+        self::assertSame([self::STALE_REPORT, self::FOUND_CLOSED], $this->errors);
         self::assertSame(['Connected', 'Closed'], $this->events);
         self::assertSame(1, $server->connections());
     }
@@ -200,21 +202,10 @@ final class DrainOfAClosedConnectionTest extends TestCase
         $this->closeBehind($server, $this->msg('m1') . $this->msg('m2'));
 
         $drain = $client->drain();
-        $publishes = [];
-        for ($turns = 0; $turns < 10; $turns++) {
-            $publishes[] = async(static function () use ($client, $turns): void {
-                for ($turn = 0; $turn < $turns; $turn++) {
-                    delay(0);
-                }
-
-                $client->publish('orders', 'x')->await();
-            });
-        }
-
-        [$failures, $resolved] = Future\awaitAll($publishes, new TimeoutCancellation(self::WATCHDOG));
+        [$failures, $resolved] = $this->publishATurnApart($client);
         $drain->await(new TimeoutCancellation(self::WATCHDOG));
 
-        self::assertSame([], array_keys($resolved), 'the turns after which a publish resolved');
+        self::assertSame([], $resolved, 'the turns after which a publish resolved');
         self::assertContainsOnlyInstancesOf(ConnectionException::class, $failures);
         self::assertSame(['m1', 'm2'], $this->got);
         self::assertSame([], $server->published());
@@ -346,13 +337,14 @@ final class DrainOfAClosedConnectionTest extends TestCase
 
     /**
      * Another fiber's read waits on the socket as the messages and the close come, and has not run again when the drain
-     * begins: the messages are that read's. The drain waits for it before it closes the socket.
+     * begins: the messages are that read's. The drain lets it take them before it writes anything: over TLS the read
+     * would get nothing any more.
      */
-    public function testADrainWaitsForTheReadAnotherFiberHasUnderWay(): void
+    #[DataProvider('transports')]
+    public function testADrainWaitsForTheReadAnotherFiberHasUnderWay(bool $tls): void
     {
-        [$server, $client] = $this->connected();
-        $read = async(static fn(): int => $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await());
-        delay(0.02);
+        [$server, $client] = $this->connected($tls);
+        $read = $this->waitingRead($client);
         $server->send($this->msg('m1') . $this->msg('m2'));
         $server->closeClient();
 
@@ -361,6 +353,288 @@ final class DrainOfAClosedConnectionTest extends TestCase
         self::assertSame(['m1', 'm2'], $this->got);
         self::assertSame(ConnectionState::Closed, $client->state());
         $read->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /**
+     * The same with more than the waiting read takes at once: the rest stands behind it, and a write into the closed
+     * socket would cost it over TCP as well. With drainSubscription() too, and no drain() at all.
+     */
+    #[DataProvider('largeBacklogs')]
+    public function testMoreThanTheWaitingReadTakesAtOnceIsHandedOver(bool $tls, bool $subscriptionOnly): void
+    {
+        [$server, $client] = $this->connected($tls);
+        $read = $this->waitingRead($client);
+        $payloads = array_map(static fn(int $number): string => str_pad((string) $number, 1_000), range(1, 300));
+        foreach ($payloads as $payload) {
+            // One by one: of one large write a part would wait for the event loop, and the close behind it.
+            $server->send($this->msg($payload));
+        }
+        $server->closeClient();
+
+        $call = $subscriptionOnly ? $client->drainSubscription(1) : $client->drain();
+        $call->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame(array_map(trim(...), $payloads), array_map(trim(...), $this->got));
+        $read->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /** @return iterable<string, array{bool, bool}> */
+    public static function largeBacklogs(): iterable
+    {
+        foreach (self::transports() as $transport => [$tls]) {
+            yield $transport . ', drain()' => [$tls, false];
+            yield $transport . ', drainSubscription()' => [$tls, true];
+        }
+    }
+
+    /**
+     * Publishes made beside a drain that lets another fiber's read run, each one turn of the event loop later than the one
+     * before: none resolves, though the read's bytes hide the close from them as well. The drain is Draining by then: a
+     * connection still Open would take them.
+     */
+    #[DataProvider('transports')]
+    public function testNoPublishMadeWhileTheDrainLetsTheWaitingReadRunIsLost(bool $tls): void
+    {
+        [$server, $client] = $this->connected($tls);
+        $read = $this->waitingRead($client);
+        $server->send($this->msg('m1') . $this->msg('m2'));
+        $server->closeClient();
+
+        $drain = $client->drain();
+        [$failures, $resolved] = $this->publishATurnApart($client);
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame([], $resolved, 'the turns after which a publish resolved');
+        self::assertContainsOnlyInstancesOf(ConnectionException::class, $failures);
+        self::assertSame(['m1', 'm2'], $this->got);
+        self::assertSame([], $server->published());
+        $read->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /**
+     * The drain's own wait is long over, and a handler blocks PHP while the server sends a PING and closes: another
+     * fiber's read waits for the PING, which hides the close. The handler's publish lets that read run, and fails.
+     */
+    #[DataProvider('transports')]
+    public function testAPublishOfAHandlerFailsWhenTheWaitingReadHidesTheClose(bool $tls): void
+    {
+        $gate = new DeferredFuture();
+        [$server, $client] = $this->connected($tls, handler: function (NatsMessage $message, NatsClient $client) use ($gate): void {
+            $gate->getFuture()->await();
+            $this->server?->send("PING\r\n");
+            $this->server?->closeClient();
+            usleep(5_000);
+            $this->acknowledge($message, $client);
+        });
+        $reads = [$this->waitingRead($client)];
+        $server->send($this->msg('m1'));
+        $this->waitUntil(fn(): bool => $this->got !== []);
+        $reads[] = $this->waitingRead($client);
+
+        $drain = $client->drain();
+        // The drain's flush is over, and its delivery waits for the handler.
+        $this->waitUntil(static fn(): bool => $reads[1]->isComplete());
+        $reads[] = $this->waitingRead($client);
+        $gate->complete();
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertCount(1, $this->refused);
+        self::assertInstanceOf(ConnectionException::class, $this->refused[0]);
+        self::assertSame(self::NOT_SENT, $this->refused[0]->getMessage());
+        Future\awaitAll($reads, new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /**
+     * The waiting read gets its bytes one turn of the event loop late, behind a timer that is due, as with the ext-ev
+     * driver ({@see LateReadTransport}): the drain still looks for the close behind that read, and writes nothing.
+     */
+    public function testTheDrainLooksForTheCloseBehindAReadThatIsATurnLate(): void
+    {
+        $server = $this->server = LoopbackNatsServer::start();
+        $options = $this->options($server->url());
+        $transport = new LateReadTransport(new AmpSocketTransport($options));
+        $client = $this->client($options, $transport);
+        $this->subscribe($client, null);
+        $read = $this->waitingRead($client);
+        $server->send($this->msg('m1') . $this->msg('m2'));
+        $server->closeClient();
+        $transport->written = [];
+
+        $client->drain()->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame(['m1', 'm2'], $this->got);
+        self::assertSame([], $transport->written);
+        $read->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /**
+     * A publish lets the waiting read run, and the read ends meanwhile. A second publish, with no read to wait for any
+     * more, does not overtake the first.
+     */
+    public function testAPublishMadeOnceTheWaitingReadIsOverDoesNotOvertakeTheOneBefore(): void
+    {
+        $gate = new DeferredFuture();
+        $transport = new ReconnectingTransport();
+        $client = $this->client($this->options(), $transport);
+        $this->subscribe($client, static function () use ($gate): void {
+            $gate->getFuture()->await();
+        });
+        $transport->pushFrame($this->msg('m1'));
+        $handling = $this->waitingRead($client);
+        $this->waitUntil(fn(): bool => $this->got !== []);
+        $drain = $client->drain();
+        $this->waitUntil(static fn(): bool => $transport->controlLinesStartingWith('UNSUB') !== []);
+        delay(0.02);
+        $read = $this->waitingRead($client);
+
+        $first = $client->publish('orders.1', 'x');
+        delay(0);
+        $transport->pushFrame("PING\r\n");
+        $read->await(new TimeoutCancellation(self::WATCHDOG));
+        self::assertFalse($first->isComplete(), 'the first publish still waits');
+        $second = $client->publish('orders.2', 'x');
+        Future\await([$first, $second], new TimeoutCancellation(self::WATCHDOG));
+        $gate->complete();
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame(['PUB orders.1 1', 'PUB orders.2 1'], $transport->controlLinesStartingWith('PUB'));
+        $handling->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /**
+     * A healthy server, and a handler that publishes without awaiting it, as its last act: the drain finds the handler done
+     * while the publishes still let another fiber's read run, and waits for them before it closes the connection.
+     */
+    public function testWhatAHandlerPublishesWithoutAwaitingItArrivesBeforeTheDrainCloses(): void
+    {
+        $gate = new DeferredFuture();
+        /** @var list<Future<void>> $publishes */
+        $publishes = [];
+        [$server, $client] = $this->connected(handler: static function (NatsMessage $message, NatsClient $client) use ($gate, &$publishes): void {
+            $gate->getFuture()->await();
+            // The drain looks every millisecond whether the handler is done: its timer is due before any the publishes make.
+            usleep(2_000);
+            foreach ([1, 2, 3] as $number) {
+                $publishes[] = $client->publish('orders.' . $number, 'x');
+            }
+        });
+        $reads = [$this->waitingRead($client)];
+        $server->send($this->msg('m1'));
+        $this->waitUntil(fn(): bool => $this->got !== []);
+        $reads[] = $this->waitingRead($client);
+
+        $drain = $client->drain();
+        $this->waitUntil(static fn(): bool => $reads[1]->isComplete());
+        $reads[] = $this->waitingRead($client);
+        $gate->complete();
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        Future\await($publishes, new TimeoutCancellation(self::WATCHDOG));
+        $this->waitUntil(static fn(): bool => count($server->published()) >= 3);
+        self::assertSame(['PUB orders.1 1', 'PUB orders.2 1', 'PUB orders.3 1'], array_column($server->published(), 1));
+        Future\awaitAll($reads, new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /**
+     * A publish made as the drain closes the connection, while another fiber's read still waits: the drain is over before
+     * the publish goes on, and a Closed listener connects again. The new connection does not get the publish.
+     */
+    public function testAPublishWhoseDrainEndsMeanwhileDoesNotGoOutOnTheNextConnection(): void
+    {
+        $gate = new DeferredFuture();
+        $transport = new ReconnectingTransport();
+        /** @var NatsClient|null $client */
+        $client = null;
+        $client = $this->client($this->options(onEvent: static function (ConnectionEvent $event) use (&$client, $transport): void {
+            if ($event === ConnectionEvent::Closed && $transport->epoch() === 0) {
+                $client?->connect()->await();
+            }
+        }), $transport);
+        $this->subscribe($client, static function () use ($gate): void {
+            $gate->getFuture()->await();
+        });
+        $transport->pushFrame($this->msg('m1'));
+        $reads = [$this->waitingRead($client)];
+        $this->waitUntil(fn(): bool => $this->got !== []);
+        /** @var Future<void>|null $publish */
+        $publish = null;
+        $transport->beforeClose = static function () use (&$publish, $client): void {
+            $publish ??= $client->publish('orders', 'x');
+        };
+
+        $drain = $client->drain();
+        $this->waitUntil(static fn(): bool => $transport->controlLinesStartingWith('UNSUB') !== []);
+        delay(0.02);
+        $reads[] = $this->waitingRead($client);
+        $gate->complete();
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertInstanceOf(Future::class, $publish);
+        $failure = self::failureOf($publish);
+        self::assertInstanceOf(ConnectionException::class, $failure);
+        self::assertSame(self::NOT_SENT, $failure->getMessage());
+        self::assertSame(0, $failure->getCode());
+        self::assertSame('Transport is not connected', $failure->getPrevious()?->getMessage());
+        self::assertSame(1, $transport->epoch());
+        self::assertSame(ConnectionState::Open, $client->state());
+        self::assertSame([], $transport->controlLinesStartingWith('PUB'));
+        Future\awaitAll($reads, new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /** With no read waiting, nothing is waited for: each write is made before the event loop's next turn is over. */
+    public function testWithNoReadWaitingTheWritesAreMadeAtOnce(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($this->options(), $transport);
+        $this->subscribe($client, null);
+        $second = $client->subscribe('other', static function (): void {})->await();
+        $transport->answerPings = false;
+
+        $subscriptionDrain = $client->drainSubscription($second);
+        delay(0);
+        self::assertSame(["UNSUB {$second}"], $transport->controlLinesStartingWith('UNSUB'));
+        $transport->pushFrame("PONG\r\n");
+        $subscriptionDrain->await(new TimeoutCancellation(self::WATCHDOG));
+
+        $drain = $client->drain();
+        delay(0);
+        self::assertSame(["UNSUB {$second}", 'UNSUB 1'], $transport->controlLinesStartingWith('UNSUB'));
+        $transport->pushFrame("PONG\r\n");
+        $drain->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /**
+     * A healthy server, and drain() and drainSubscription() made while another fiber's read waits, in both orders and up to
+     * two turns of the event loop apart: whichever lets the read run first, the subscription gets its UNSUB, and only one.
+     */
+    #[DataProvider('bothDrains')]
+    public function testASubscriptionBothDrainsTakeIsUnsubscribedOnce(bool $drainFirst, int $turns): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($this->options(), $transport);
+        $this->subscribe($client, null);
+        $read = $this->waitingRead($client);
+
+        $calls = [$drainFirst ? $client->drain() : $client->drainSubscription(1)];
+        for ($turn = 0; $turn < $turns; $turn++) {
+            delay(0);
+        }
+        $calls[] = $drainFirst ? $client->drainSubscription(1) : $client->drain();
+        Future\await($calls, new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame(['UNSUB 1'], $transport->controlLinesStartingWith('UNSUB'));
+        self::assertSame([], $this->errors);
+        self::assertSame(ConnectionState::Closed, $client->state());
+        $read->await(new TimeoutCancellation(self::WATCHDOG));
+    }
+
+    /** @return iterable<string, array{bool, int}> */
+    public static function bothDrains(): iterable
+    {
+        foreach ([0, 1, 2] as $turns) {
+            yield "drain(), drainSubscription() {$turns} turns later" => [true, $turns];
+            yield "drainSubscription(), drain() {$turns} turns later" => [false, $turns];
+        }
     }
 
     /** Another fiber's read that never ends does not hold the drain past its budget: closing the socket ends the read. */
@@ -465,6 +739,34 @@ final class DrainOfAClosedConnectionTest extends TestCase
         self::assertSame([self::STALE_REPORT, 'drain deadline exceeded: 1 buffered message(s) were not delivered before close'], $this->errors);
         self::assertSame(['Connected', 'Disconnected', 'Closed'], $this->events);
         self::assertSame(1, $server->connections());
+    }
+
+    /**
+     * A client that may not reconnect, or not wait for it, whose error listener takes longer than the drain's budget to
+     * hear of the close: the drain has read the messages by then, and counts them.
+     */
+    #[DataProvider('clientsThatStayWithoutAConnection')]
+    public function testAnErrorListenerThatOutlastsTheBudgetDoesNotHideTheMessages(bool $tls, bool $reconnect, int $attempts, bool $wait): void
+    {
+        [$server, $client] = $this->connected(
+            $tls,
+            $reconnect,
+            $attempts,
+            $wait,
+            onError: static function (string $error): void {
+                if ($error === self::FOUND_CLOSED) {
+                    delay(0.4);
+                }
+            },
+            requestTimeoutMs: 200,
+        );
+        $this->closeBehind($server, $this->msg('m1') . $this->msg('m2') . $this->msg('m3'));
+
+        $client->drain()->await(new TimeoutCancellation(self::WATCHDOG));
+
+        self::assertSame([], $this->got);
+        self::assertSame([self::FOUND_CLOSED, 'drain deadline exceeded: 3 buffered message(s) were not delivered before close'], $this->errors);
+        self::assertSame(['Connected', 'Closed'], $this->events);
     }
 
     /** A drain whose budget runs out while the reconnect dials leaves the socket alone: it is the new connection's. */
@@ -712,6 +1014,43 @@ final class DrainOfAClosedConnectionTest extends TestCase
     {
         yield 'closed by the drain' => [true];
         yield 'at its end' => [false];
+    }
+
+    /**
+     * Another fiber's read of the client, which waits on the socket when this returns.
+     *
+     * @return Future<int>
+     */
+    private function waitingRead(NatsClient $client): Future
+    {
+        $read = async(static fn(): int => $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await());
+        $read->ignore();
+        delay(0.02);
+
+        return $read;
+    }
+
+    /**
+     * Makes ten publishes, each one turn of the event loop later than the one before, and waits for them.
+     *
+     * @return array{array<int, \Throwable>, list<int>} What they failed with, and the turns after which one resolved.
+     */
+    private function publishATurnApart(NatsClient $client): array
+    {
+        $publishes = [];
+        for ($turns = 0; $turns < 10; $turns++) {
+            $publishes[] = async(static function () use ($client, $turns): void {
+                for ($turn = 0; $turn < $turns; $turn++) {
+                    delay(0);
+                }
+
+                $client->publish('orders', 'x')->await();
+            });
+        }
+
+        [$failures, $resolved] = Future\awaitAll($publishes, new TimeoutCancellation(self::WATCHDOG));
+
+        return [$failures, array_keys($resolved)];
     }
 
     /** Publishes an ack for $message, and records what that fails with. */
