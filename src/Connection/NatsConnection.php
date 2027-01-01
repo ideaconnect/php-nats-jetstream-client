@@ -9039,10 +9039,10 @@ final class NatsConnection
         $queue = $this->pendingMessages[$sid];
 
         // While an earlier chunk is queued and its dispatch still waits (#488), this message stands behind messages nobody
-        // could hand over yet: the handler has not fallen behind, and the bound does not count. Unless a handler of this
-        // subscription is running: then the queue waits for that one, as ever. The queue does not grow from read to read:
-        // each delivers what is queued, what the waiting dispatch queued included, before it ends.
-        $behindAHeldUpDispatch = $this->dispatchesHeldUp > 0 && !isset($this->dispatchingSids[$sid]);
+        // could hand over yet: the handler has not fallen behind, and the bound does not count. The queue does not grow
+        // from read to read then, since each read hands over all that is queued before it ends. It leaves a queue standing
+        // only while a handler of the subscription is running, or after one failed: there the bound counts as ever.
+        $behindAHeldUpDispatch = $this->dispatchesHeldUp > 0 && !isset($this->dispatchingSids[$sid]) && !isset($this->stoppedByAFailure[$sid]);
         if ($stale || $behindAHeldUpDispatch || isset($this->unboundedSids[$sid])) {
             // What a lost connection left unread (#472): the recovery reads it in one go, faster than a delivery under
             // way takes it, and nothing else is delivered before the reconnect is done, so the count bound would drop

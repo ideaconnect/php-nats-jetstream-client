@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\NATS\Tests\Unit;
 
 use Amp\DeferredFuture;
+use Amp\Future;
 use Amp\TimeoutCancellation;
 use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
@@ -26,7 +27,8 @@ use function Amp\delay;
  * every read. A second fiber's read, or one the listener made, took the next chunk meanwhile and queued it first: the
  * messages of one subscription reached their handler out of order, and a LameDuck listener that called drain() or
  * drainSubscription() lost the rest of its chunk without a report. Two chunks can stand in a subscription's queue now, so
- * its bound does not count while an earlier chunk's dispatch waits, unless a handler of that subscription is running.
+ * its bound does not count while an earlier chunk's dispatch waits, unless a handler of that subscription is running or
+ * has failed and left the rest of its queue.
  *
  * Over the scripted server in `tests/Support/ReconnectingTransport.php`. A PONG held up on its way to the server, or whose
  * completion is held, stands for a socket under backpressure, so the order of events decides, not time. Each test that
@@ -318,6 +320,52 @@ final class ChunkDispatchOrderTest extends TestCase
     }
 
     /**
+     * Guard: the bound still counts for a subscription whose handler failed and left the rest of its queue, which the
+     * reads of operations do not continue. With handlerErrorsFailOperations each flush hands over one message, and its
+     * handler throws. m2 stays queued, m3 fills the queue of two, and m4 drops m2. Without a bound the queue grew with
+     * every such read, for as long as the LameDuck listener waited.
+     */
+    public function testTheBoundStillCountsForASubscriptionWhoseHandlerFailed(): void
+    {
+        [$transport, $connection, $sid] = $this->open(
+            maxPendingMessages: 2,
+            inTheHandler: static fn() => throw new \RuntimeException('poison'),
+            handlerErrorsFailOperations: true,
+        );
+        $transport->answerPings = false;
+        $hold = new HeldUpDelivery(3.0);
+        $this->onEvent = static function (ConnectionEvent $event) use ($hold): void {
+            if ($event === ConnectionEvent::LameDuck) {
+                $hold->holdUp();
+            }
+        };
+        $transport->pushFrame(self::LAME_DUCK);
+        $waiting = $connection->processIncoming();
+        $hold->began->getFuture()->await(new TimeoutCancellation(2));
+
+        $failures = 0;
+        $meetsAFailure = static function (Future $read) use (&$failures): void {
+            try {
+                $read->await(new TimeoutCancellation(2));
+            } catch (\RuntimeException) {
+                $failures++;
+            }
+        };
+        foreach ([['m1', 'm2'], ['m3', 'm4']] as $payloads) {
+            $transport->pushFrame(self::messages($sid, ...$payloads) . "PONG\r\n");
+            $meetsAFailure($connection->flush());
+        }
+        $errorsMeanwhile = $this->errors;
+        // The read the listener held up then hands over what is left.
+        $hold->end('the test');
+        $meetsAFailure($waiting);
+
+        self::assertSame(['Slow consumer on sid ' . $sid . ': dropped oldest message'], $errorsMeanwhile);
+        self::assertSame(['m1', 'm3', 'm4'], $this->received);
+        self::assertSame(3, $failures, 'each read failed with its handler');
+    }
+
+    /**
      * Guard: a listener whose wait nothing can end any more, its Future gone, goes with its fiber when PHP collects it.
      * The dispatch it held up then no longer counts as waiting: counted for ever, it took the bound away from every
      * later read.
@@ -399,10 +447,10 @@ final class ChunkDispatchOrderTest extends TestCase
     /**
      * A connection with one subscription on "a", whose handler records the payloads and then runs $inTheHandler.
      *
-     * @param (\Closure(): void)|null $inTheHandler
+     * @param (\Closure(): mixed)|null $inTheHandler
      * @return array{ReconnectingTransport, NatsConnection, int} The server, the connection and the subscription's sid.
      */
-    private function open(int $maxPendingMessages = 1_024, ?\Closure $inTheHandler = null): array
+    private function open(int $maxPendingMessages = 1_024, ?\Closure $inTheHandler = null, bool $handlerErrorsFailOperations = false): array
     {
         $transport = new ReconnectingTransport();
         $connection = $this->own(new NatsConnection(new NatsOptions(
@@ -411,6 +459,7 @@ final class ChunkDispatchOrderTest extends TestCase
             reconnectJitterMs: 0,
             pingIntervalSeconds: 0,
             maxPendingMessagesPerSubscription: $maxPendingMessages,
+            handlerErrorsFailOperations: $handlerErrorsFailOperations,
             errorListener: function (\Throwable $error): void {
                 $this->errors[] = $error->getMessage();
             },
