@@ -2149,7 +2149,9 @@ Up to 2.52.23 such a `drain()` resolved with none of these messages handed over,
 write at most. They are still lost with more than 4 MiB in front of the close. And when another fiber's read
 waits on the socket as the close comes, the messages are handed over, but the drain does not reconnect,
 so their acks fail. Beside a loop of such reads whose handlers await nothing, what stands behind the first
-15 or so reads can still be lost (`readChunkSizeBytes` each, so about 2 MB by default).
+15 or so reads can still be lost (`readChunkSizeBytes` each, so about 2 MB by default). Over `ws://` and
+`wss://` that takes in each WebSocket frame those reads do not bring to its end, and a server can put
+hundreds of messages into one: keep `readChunkSizeBytes` at its default there.
 _Verified by: [DrainOfAClosedConnectionTest](tests/Unit/DrainOfAClosedConnectionTest.php)._
 
 A `drain()` issued while the client is reconnecting first waits for the reconnect within that same
