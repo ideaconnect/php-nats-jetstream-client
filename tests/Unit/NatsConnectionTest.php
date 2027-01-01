@@ -8699,7 +8699,7 @@ final class NatsConnectionTest extends TestCase
     }
 
     /**
-     * consumeHeartbeatResponse() catches recoverConnection() exception and marks closed.
+     * consumeHeartbeatResponse() catches recoverConnection() exception; the connection is closed.
      */
     public function testConsumeHeartbeatResponseMarksClosedWhenRecoveryFails(): void
     {
@@ -8722,7 +8722,7 @@ final class NatsConnectionTest extends TestCase
         $connection->connect()->await();
 
         // consumeHeartbeatResponse() reads EOF -> calls recoverConnection() -> reconnect disabled -> throws.
-        // The catch block must absorb the exception and mark state as Closed.
+        // The catch block must absorb the exception; the recovery has marked the state Closed.
         (new \ReflectionMethod($connection, 'consumeHeartbeatResponse'))->invoke($connection);
 
         self::assertSame(ConnectionState::Closed, $connection->state());

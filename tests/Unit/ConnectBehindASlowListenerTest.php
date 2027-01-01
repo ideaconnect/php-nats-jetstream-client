@@ -48,16 +48,15 @@ final class ConnectBehindASlowListenerTest extends TestCase
     }
 
     /**
-     * The ways out of a connect() that call the listener. Left out: a reconnect it handed over to that gives up, where
-     * the next connect() does not dial yet (#506). Where the connect() opens the connection, a disconnect() closes it
-     * while the listener still waits.
+     * The ways out of a connect() that call the listener, a reconnect it handed over to that gives up included (#506).
+     * Where the connect() opens the connection, a disconnect() closes it while the listener still waits.
      *
-     * @return iterable<string, array{reconnect: bool, retry: bool, refuseDial: bool, refuseLogin: bool, disconnect: bool, error: string}>
+     * @return iterable<string, array{reconnect: bool, retry: bool, refuseDial: bool, refuseLogin: bool, disconnect: bool, givesUp: bool, error: string}>
      */
     public static function endsOfTheFirstConnect(): iterable
     {
-        $case = static fn(bool $reconnect, string $error, bool $retry = false, bool $refuseDial = false, bool $refuseLogin = false, bool $disconnect = false): array
-            => compact('reconnect', 'retry', 'refuseDial', 'refuseLogin', 'disconnect', 'error');
+        $case = static fn(bool $reconnect, string $error, bool $retry = false, bool $refuseDial = false, bool $refuseLogin = false, bool $disconnect = false, bool $givesUp = false): array
+            => compact('reconnect', 'retry', 'refuseDial', 'refuseLogin', 'disconnect', 'givesUp', 'error');
 
         yield 'login refused, reconnect on' => $case(true, self::REFUSED_LOGIN, refuseLogin: true);
         yield 'login refused, reconnect off' => $case(false, self::REFUSED_LOGIN, refuseLogin: true);
@@ -67,20 +66,22 @@ final class ConnectBehindASlowListenerTest extends TestCase
         yield 'Connected, reconnect off' => $case(false, self::ABORTED, disconnect: true);
         yield 'Connected at the retry' => $case(false, self::ABORTED, retry: true, refuseDial: true, disconnect: true);
         yield 'Connected by the reconnect it handed over to' => $case(true, self::ABORTED, refuseDial: true, disconnect: true);
+        yield 'dial refused, then login refused at the reconnect' => $case(true, self::REFUSED_LOGIN, refuseDial: true, refuseLogin: true);
+        yield 'dial refused, then the reconnect gives up' => $case(true, 'Reconnect attempts exhausted', refuseDial: true, givesUp: true);
     }
 
     /**
      * @param non-empty-string $error The start of the message the first connect() fails with.
      */
     #[DataProvider('endsOfTheFirstConnect')]
-    public function testTheNextConnectKeepsItsOwnOutcome(bool $reconnect, bool $retry, bool $refuseDial, bool $refuseLogin, bool $disconnect, string $error): void
+    public function testTheNextConnectKeepsItsOwnOutcome(bool $reconnect, bool $retry, bool $refuseDial, bool $refuseLogin, bool $disconnect, bool $givesUp, string $error): void
     {
         $transport = new ReconnectingTransport();
         $transport->rejectAuthentication = $refuseLogin;
         if ($refuseDial) {
             $transport->refuseDials();
         }
-        if ($retry || ($reconnect && $refuseDial)) {
+        if (!$givesUp && ($retry || ($reconnect && $refuseDial))) {
             // The retry and the reconnect close the transport before they dial, and that dial gets through.
             $transport->beforeClose = static function () use ($transport): void {
                 $transport->beforeClose = null;
@@ -96,7 +97,7 @@ final class ConnectBehindASlowListenerTest extends TestCase
             if (count($recorder->events) === 1) {
                 $listenerReturns->getFuture()->await();
             }
-        }, retryOnFailedInitialConnect: $retry);
+        }, retryOnFailedInitialConnect: $retry, maxReconnectAttempts: $givesUp ? 1 : 10);
 
         $first = $this->started($connection->connect());
         $this->waitUntil(static fn(): bool => $recorder->events !== []);
@@ -273,11 +274,13 @@ final class ConnectBehindASlowListenerTest extends TestCase
         bool $retryOnFailedInitialConnect = false,
         int $reconnectDelayMs = 5,
         int $connectTimeoutMs = 500,
+        int $maxReconnectAttempts = 10,
     ): NatsConnection {
         $connection = $this->own(new NatsConnection(
             new NatsOptions(
                 connectTimeoutMs: $connectTimeoutMs,
                 reconnectEnabled: $reconnectEnabled,
+                maxReconnectAttempts: $maxReconnectAttempts,
                 reconnectDelayMs: $reconnectDelayMs,
                 reconnectJitterMs: 0,
                 pingIntervalSeconds: 0,
