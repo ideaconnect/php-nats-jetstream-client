@@ -662,6 +662,64 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
+     * A transport of the application's own that finds the close and does not wake the read that waits
+     * ({@see PeerClosingTransport}): the recovery and the drain wait for that read for one requestTimeoutMs, not for two,
+     * and read nothing beside it.
+     */
+    #[DataProvider('callsBesideAReadThatIsNotWoken')]
+    public function testAReadThatIsNotWokenIsWaitedForOnce(bool $drain, int $attempts): void
+    {
+        [$transport, $client] = $this->connectedToScriptedServer($attempts, requestTimeoutMs: 500);
+        $read = $this->waitingRead($client);
+        $transport->closeUnread($this->msg('m1'));
+
+        $start = hrtime(true);
+        $call = $drain ? $client->drain() : $client->publish('orders', 'x');
+        $call->await(new TimeoutCancellation(self::WATCHDOG));
+        $this->waitUntil(fn(): bool => in_array($drain ? 'Closed' : 'Reconnected', $this->events, true));
+        $took = (hrtime(true) - $start) / 1e9;
+
+        self::assertGreaterThan(0.49, $took);
+        self::assertLessThan(0.9, $took);
+        self::assertSame([], $this->got);
+        self::assertSame([], $transport->lost);
+        $read->ignore();
+    }
+
+    /** @return iterable<string, array{bool, int}> */
+    public static function callsBesideAReadThatIsNotWoken(): iterable
+    {
+        yield 'publish()' => [false, 100];
+        yield 'drain()' => [true, 100];
+        yield 'drain(), no attempt allowed' => [true, 0];
+    }
+
+    /**
+     * A drain() that cannot wait for a reconnect closes the connection and fails. Its deadline goes with it: on the next
+     * connection, and with that deadline long past, a delivery still hands over more than one message.
+     */
+    public function testTheDeadlineOfADrainThatFailedDoesNotHoldOnTheNextConnection(): void
+    {
+        $transport = new ReconnectingTransport();
+        $client = $this->client($this->options(wait: false, requestTimeoutMs: 100), $transport);
+        $transport->refuseDials();
+        $transport->dropConnection();
+        $client->processIncoming(new TimeoutCancellation(0.01))->ignore();
+        $this->waitUntil(static fn(): bool => $client->state() === ConnectionState::Connecting);
+        $failure = self::failureOf($client->drain());
+        self::assertSame('Cannot drain while reconnecting: the connection was closed instead', $failure?->getMessage());
+
+        $transport->acceptDials();
+        $client->connect()->await(new TimeoutCancellation(self::WATCHDOG));
+        $this->subscribe($client, null);
+        delay(0.12);
+        $transport->pushFrame($this->msg('m1') . $this->msg('m2'));
+        $client->processIncoming(new TimeoutCancellation(self::WATCHDOG))->await();
+
+        self::assertSame(['m1', 'm2'], $this->got);
+    }
+
+    /**
      * A server that does not come back: the drain takes its budget, hands over the first message, whose ack fails, as a
      * drain without a connection does, and names the number of the others.
      */

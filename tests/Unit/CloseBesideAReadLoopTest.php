@@ -288,24 +288,24 @@ final class CloseBesideAReadLoopTest extends TestCase
         $this->readInALoop($client);
         $sending = $flood;
         $sent = 0;
-        $sender = async(static function () use ($server, &$sending, &$sent): void {
+        async(static function () use ($server, &$sending, &$sent): void {
             while ($sending) {
                 $server->send(implode('', array_map(self::message(...), range($sent + 1, $sent + 60))));
                 $sent += 60;
                 delay(0);
             }
-        });
-        $sender->ignore();
+        })->ignore();
         delay(0.02);
 
         $call = $subscriptionOnly ? $client->drainSubscription(1) : $client->drain();
         delay(0);
 
         self::assertContains("UNSUB 1\r\n", $transport->written);
+        // This server does not know what an UNSUB is: what it sends behind its PONG goes nowhere.
         $sending = false;
-        $sender->await(new TimeoutCancellation(self::WATCHDOG));
         $call->await(new TimeoutCancellation(self::WATCHDOG));
-        self::assertSame($sent === 0 ? [] : range(1, $sent), $this->got);
+        self::assertSame($flood, $this->got !== []);
+        self::assertSame($flood ? range(1, count($this->got)) : [], $this->got);
         self::assertSame([], $this->errors);
     }
 

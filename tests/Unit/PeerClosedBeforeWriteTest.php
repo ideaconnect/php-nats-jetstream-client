@@ -539,19 +539,45 @@ final class PeerClosedBeforeWriteTest extends TestCase
         self::assertSame('', self::readToTheEnd($transport));
     }
 
-    /** What comes once a check has taken bytes stays behind them: the check wakes the read before the event loop can. */
+    /**
+     * What comes once a check has taken bytes stays behind them, also when the event loop has already found the socket
+     * readable and is about to hand the read what stands there: the check wakes the read before that. The check runs in the
+     * callback of another socket that is readable in the same turn. There are two of those, one readable before the
+     * transport's socket and one behind it, since the drivers do not agree on the order of the callbacks.
+     */
     #[DataProvider('socketKinds')]
     public function testBytesThatComeAfterACheckDoNotOvertakeWhatItTook(bool $tls): void
     {
         [$transport, $peer] = $this->connectedSocketTransport($tls);
+        /** @var Future<string>|null $read */
+        $read = null;
+        $checks = [];
+        $signals = [];
+        for ($other = 0; $other < 2; $other++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+            self::assertIsArray($pair);
+            [$near, $signals[]] = $pair;
+            $callback = EventLoop::onReadable($near, static function (string $callback) use ($transport, $peer, &$read, &$checks): void {
+                EventLoop::cancel($callback);
+                if ($checks === []) {
+                    $checks[] = [$read?->isComplete(), $transport->peerClosed()];
+                    $peer->write("second\r\n");
+                    usleep(20_000);
+                }
+            });
+            $this->teardowns[] = static function () use ($callback): void {
+                EventLoop::cancel($callback);
+            };
+        }
+
         $read = self::waitingRead($transport);
+        fwrite($signals[0], 'x');
         $peer->write("first\r\n");
         usleep(20_000);
-        self::assertFalse($transport->peerClosed());
-        $peer->write("second\r\n");
-        usleep(20_000);
+        fwrite($signals[1], 'x');
 
         $got = $read->await();
+        self::assertSame([[false, false]], $checks, 'the check runs while the read still waits');
         if (!str_contains($got, 'second')) {
             $got .= $transport->readLine(new TimeoutCancellation(self::WATCHDOG))->await();
         }
@@ -560,25 +586,33 @@ final class PeerClosedBeforeWriteTest extends TestCase
     }
 
     /**
-     * Five messages, a check behind each, before the event loop has had its turn: the waiting read returns all five. One
-     * read for each message would put a connection that publishes a lot behind, as in
-     * {@see testAReadReturnsWhatManyChecksTook()}.
+     * Five messages, a check behind each, before the event loop has had its turn, as with five publishes awaited one after
+     * the other: the waiting read returns all five. One read for each message would put a connection that publishes a lot
+     * behind, as in {@see testAReadReturnsWhatManyChecksTook()}.
      */
     #[DataProvider('socketKinds')]
     public function testAWaitingReadReturnsWhatAllChecksOfATurnTook(bool $tls): void
     {
         [$transport, $peer] = $this->connectedSocketTransport($tls);
         $read = self::waitingRead($transport);
-        $sent = '';
-        foreach (range(1, 5) as $number) {
-            $message = "MSG a 1 1\r\n{$number}\r\n";
-            $peer->write($message);
-            $sent .= $message;
-            usleep(5_000);
-            self::assertFalse($transport->peerClosed());
-        }
+        $sent = async(static function () use ($transport, $peer): string {
+            $sent = '';
+            foreach (range(1, 5) as $number) {
+                $message = "MSG a 1 1\r\n{$number}\r\n";
+                $peer->write($message);
+                $sent .= $message;
+                usleep(5_000);
+                self::assertFalse($transport->peerClosed());
+                for ($step = 0; $step < 20; $step++) {
+                    // Lets every fiber that can go on do so, without a turn of the event loop.
+                    Future::complete()->await();
+                }
+            }
 
-        self::assertSame($sent, $read->await());
+            return $sent;
+        });
+
+        self::assertSame($sent->await(), $read->await());
     }
 
     /**
