@@ -19,6 +19,7 @@ use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\PermissionViolationException;
 use IDCT\NATS\JetStream\JetStreamContext;
 use IDCT\NATS\Tests\Support\CompletionHoldingTransport;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\HeldFailingWriteTransport;
 use IDCT\NATS\Tests\Support\HeldUpDelivery;
@@ -62,13 +63,12 @@ use function Amp\delay;
  */
 final class RefusedPullTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     private const STREAM = 'ORDERS';
     private const PULL = '$JS.API.CONSUMER.MSG.NEXT.ORDERS.worker';
     private const OTHER_PULL = '$JS.API.CONSUMER.MSG.NEXT.ORDERS.other';
-    /** The scripted server's INFO, naming a cluster member the client has not heard of: a DiscoveredServers event. */
-    private const INFO_WITH_A_NEW_MEMBER = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true,"connect_urls":["127.0.0.1:14299"]}' . "\r\n";
 
     protected function tearDown(): void
     {
@@ -441,43 +441,25 @@ final class RefusedPullTest extends TestCase
     }
 
     /**
-     * The application's read takes one chunk with a message for an earlier subscription, frames for the fetch's
-     * inbox and the -ERR refusing the pull. Its delivery is held up in the earlier subscription's handler (the gate),
-     * so the fetch's frames wait in its queue, behind the handler, when the -ERR has woken the fetch's read, parked on
-     * the socket. The fetch delivers what is queued for its inbox before it settles the refusal, and the usual rules
-     * then decide, while the gate is still held: a fetch of 1 returns the message, which ends it by itself, a 409 alone
-     * is thrown as the JetStreamException(409) it is, and a message with a 409 behind it is returned with the terminal
-     * callback called once ({@see batchFor()}). It used to release the inbox, the queued frames with it, and throw the
+     * One chunk holds a message for an earlier subscription, frames for the fetch's inbox and the -ERR refusing the
+     * pull. Its delivery is held up in the earlier subscription's handler (the gate), so the fetch's frames wait in its
+     * queue, behind the handler, when the -ERR has woken the fetch's read, parked on the socket. The fetch delivers
+     * what is queued for its inbox before it settles the refusal, and the usual rules then decide, while the gate is
+     * still held: a fetch of 1 returns the message, which ends it by itself, a 409 alone is thrown as the
+     * JetStreamException(409) it is, and a message with a 409 behind it is returned with the terminal callback called
+     * once ({@see batchFor()}). It used to release the inbox, the queued frames with it, and throw the
      * PermissionViolationException: the message and the terminal status were lost (review of #264).
      *
-     * The chunk opens with an INFO that names a new cluster member, and the application's DiscoveredServers listener
-     * holds its dispatch there until the fetch's read has taken the socket. A server PING held at its PONG's completion
-     * used to stage that: the application's dispatch now queues the frames behind a PING before it waits for the PONG
-     * when the chunk carries a delivery for a pull in flight (third review of #264), so a PING holds nothing back.
+     * The chunk is handled by hand once the fetch's read has taken the socket (`tests/Support/DispatchesByHand.php`). The
+     * application's read used to get there by itself, its dispatch held ahead of the frames, at a server PING until the
+     * third review of #264 and then in the listener of an INFO's event. Since #488 it queues the whole chunk first.
      *
      * @param list<string> $queued
      */
     #[DataProvider('framesQueuedAheadOfTheRefusal')]
     public function testWhatIsQueuedForThePullAheadOfTheRefusalIsDeliveredBeforeItIsSettled(array $queued): void
     {
-        /** @var DeferredFuture<null> $letTheDispatchGo */
-        $letTheDispatchGo = new DeferredFuture();
-        $dispatchHeld = false;
-        $this->resources()->onRelease(static function () use ($letTheDispatchGo): void {
-            if (!$letTheDispatchGo->isComplete()) {
-                $letTheDispatchGo->complete();
-            }
-        }, 'held DiscoveredServers listener');
-        [$server, $watched, , $client] = $this->connectOverTheScriptedServer(
-            connectionListener: static function (ConnectionEvent $event) use ($letTheDispatchGo, &$dispatchHeld): void {
-                if ($event !== ConnectionEvent::DiscoveredServers) {
-                    return;
-                }
-
-                $dispatchHeld = true;
-                $letTheDispatchGo->getFuture()->await(new TimeoutCancellation(5));
-            },
-        );
+        [$server, $watched, , $client] = $this->connectOverTheScriptedServer();
         // Nothing answers the pull: what comes for it comes in the chunk below.
         $server->responder = static fn(string $subject, ?string $replyTo): array => [];
         $gate = new HeldUpDelivery(5.0);
@@ -510,16 +492,18 @@ final class RefusedPullTest extends TestCase
 
             $frames = ReconnectingTransport::msgFrame('slow', $slowSid, 's') . self::framesForThePull($queued, $replyTo, $inboxSid);
 
-            // The application's read takes the chunk, and its dispatch is held in the DiscoveredServers listener of the
-            // INFO ahead of the frames until the fetch's read has taken the socket. Then the dispatch goes on, meets the
-            // -ERR, and the delivery stops in the gate's handler.
+            // The application's loop stops, and the fetch's read takes the socket. Only then is the chunk handled, by hand:
+            // the dispatch meets the -ERR, and the delivery stops in the gate's handler.
             $reading = self::nextRead($watched);
-            $server->pushFrame(self::INFO_WITH_A_NEW_MEMBER . $frames . self::refusal(self::PULL));
-            $this->waitUntil(static function () use ($reading, &$dispatchHeld): bool {
-                return $reading->isComplete() && $dispatchHeld;
-            });
+            $stop->cancel();
+            $this->waitUntil(static fn(): bool => $reading->isComplete());
             $watched->onRead = null;
-            $letTheDispatchGo->complete();
+            $chunk = $frames . self::refusal(self::PULL);
+            $this->resources()->ownOperation(
+                async(static fn(): ?\Throwable => self::dispatchByHand(self::connectionOf($client), $chunk)),
+                static fn() => $gate->end('the test resource scope'),
+                'chunk handled by hand',
+            );
             $gate->began->getFuture()->await(new TimeoutCancellation(2));
 
             [$messages, $failure] = self::settle($fetch);
@@ -530,9 +514,6 @@ final class RefusedPullTest extends TestCase
             self::assertNoWatchLeft($client);
         } finally {
             $gate->end('the test');
-            if (!$letTheDispatchGo->isComplete()) {
-                $letTheDispatchGo->complete();
-            }
             $stop->cancel();
             $loop->await();
         }
@@ -545,10 +526,10 @@ final class RefusedPullTest extends TestCase
      * of 1 returns the message, a fetch of 5 throws the JetStreamException(409), or returns the message and calls the
      * terminal callback once with the 409 ({@see batchFor()}), and the PONG went out ahead of the fetch's UNSUB, in
      * wire order: the application's dispatch answers the PING in wire order and queues the frames behind it before it
-     * waits for the PONG, since the chunk carries a delivery for a pull in flight (third review of #264). It used to
-     * write the PONG in place, the frames behind it not queued while it waited: the fetch settled the refusal without
-     * them, threw the PermissionViolationException, lost the message and never called the terminal callback, even once
-     * the PONG was let go. Fails on the code before the fix with that exception.
+     * waits for the PONG (third review of #264, for every chunk since #488). It used to write the PONG in place, the
+     * frames behind it not queued while it waited: the fetch settled the refusal without them, threw the
+     * PermissionViolationException, lost the message and never called the terminal callback, even once the PONG was let
+     * go. Fails on the code before the fix with that exception.
      *
      * @param list<string> $queued
      */
@@ -1110,11 +1091,10 @@ final class RefusedPullTest extends TestCase
      * reconnect: nothing writes or reads but the test's operations. The holds are let go when the test ends, whatever
      * ended it.
      *
-     * @param (\Closure(ConnectionEvent, ?\Throwable): void)|null $connectionListener
      * @param (\Closure(\Throwable): void)|null $errorListener
      * @return array{ReconnectingTransport, WatchedTransport, CompletionHoldingTransport, NatsClient}
      */
-    private function connectOverTheScriptedServer(?\Closure $connectionListener = null, int $requestTimeoutMs = 5_000, ?\Closure $errorListener = null): array
+    private function connectOverTheScriptedServer(int $requestTimeoutMs = 5_000, ?\Closure $errorListener = null): array
     {
         $server = new ReconnectingTransport();
         $watched = new WatchedTransport($server);
@@ -1124,7 +1104,6 @@ final class RefusedPullTest extends TestCase
             connectTimeoutMs: 500,
             requestTimeoutMs: $requestTimeoutMs,
             reconnectEnabled: false,
-            connectionListener: $connectionListener,
             errorListener: $errorListener,
         ), $holding));
         $client->connect()->await();

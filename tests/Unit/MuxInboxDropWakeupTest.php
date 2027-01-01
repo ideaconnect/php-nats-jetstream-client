@@ -18,6 +18,7 @@ use IDCT\NATS\Core\NatsMessage;
 use IDCT\NATS\Exception\ConnectionException;
 use IDCT\NATS\Exception\PermissionViolationException;
 use IDCT\NATS\Exception\TimeoutException;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\LifecycleRecorder;
@@ -38,24 +39,26 @@ use function Amp\delay;
  * exceeded' before the server is known to hold it, or a permissions violation naming it (#167). A request notices at
  * its next look, and since #174 its read is woken by its own reply alone: when ANOTHER fiber's read brought such an
  * -ERR while the request's read was parked on the socket, nothing woke it, and the request noticed only with the
- * server's next bytes or at its deadline. The shape arises when that fiber's dispatch is held up ahead of the -ERR, as
- * it is while it awaits the write of the PONG for a server PING in the same chunk, under socket backpressure: the read
- * slot is free by then, the request's read takes it and waits, the PONG's write completes, and the -ERR drops the
- * inbox under a read nothing ends. The same when the request is parked at its own wait for the read slot, another
- * operation's read holding it: nothing ended that wait either. The connection now fires every waiting request's
- * wake-up when it drops or rejects the inbox, every wait of a request ends with it, and the request fails at once with
- * the error it would have found at its next look, or returns a reply delivered by then. A terminal close that follows
- * the rejection at once, an error listener's disconnect(), resets the rejection latch: the request then ends with the
- * closed connection at its next look, where a woken request would otherwise look on until its deadline.
+ * server's next bytes or at its deadline. The shape arose when that fiber's dispatch was held up ahead of the -ERR, by
+ * the write of the PONG for a server PING in the same chunk, under socket backpressure: the read slot was free by then,
+ * the request's read took it and waited, the PONG's write completed, and the -ERR dropped the inbox under a read
+ * nothing ended. The same when the request is parked at its own wait for the read slot, another operation's read
+ * holding it: nothing ended that wait either. The connection now fires every waiting request's wake-up when it drops or
+ * rejects the inbox, every wait of a request ends with it, and the request fails at once with the error it would have
+ * found at its next look, or returns a reply delivered by then. A terminal close that follows the rejection at once, an
+ * error listener's disconnect(), resets the rejection latch: the request then ends with the closed connection at its
+ * next look, where a woken request would otherwise look on until its deadline.
  *
  * Over `tests/Support/ReconnectingTransport.php` seen through `tests/Support/WatchedTransport.php`, whose onRead tells
- * the test when the operation's read has taken the socket: the PONG's write is held up until then and released by the
- * test, so the order of events decides, not time. Each regression test fails on the code before the fix, the request
- * ending only at its 3 s timeout; the guards pass on both. A refusal of the request's publish for lack of permission
- * ends a parked request the same way ({@see NatsConnection::refuseRequestsTo()}).
+ * the test when the operation's read has taken the socket. No dispatch is held up ahead of an -ERR any more (#488), so
+ * the test handles the chunk itself once that read is there (`tests/Support/DispatchesByHand.php`), while a handler
+ * holds the application's loop up: the order of events decides, not time. Each regression test fails on the code before
+ * the fix, the request ending only at its 3 s timeout; the guards pass on both. A refusal of the request's publish for
+ * lack of permission ends a parked request the same way ({@see NatsConnection::refuseRequestsTo()}).
  */
 final class MuxInboxDropWakeupTest extends TestCase
 {
+    use DispatchesByHand;
     use ReconnectScenarios;
 
     private const MUX_DROPPED = 'the server may have rejected the shared reply-inbox subscription';
@@ -77,14 +80,14 @@ final class MuxInboxDropWakeupTest extends TestCase
 
     /**
      * The main case. The application's read loop holds the socket; a request on an inbox the server has not confirmed
-     * is in flight, parked behind that read; the server's next chunk holds a PING and, behind it, the -ERR that drops
-     * the inbox ('maximum subscriptions exceeded', which drops an unconfirmed inbox) or rejects it (a permissions
-     * violation naming it). The PONG's write is held up until the request's read has taken the socket, then released:
-     * the dispatch meets the -ERR with the request's read parked on the socket. The request fails within 0.5 s of its
-     * 3 s timeout with the dropped-inbox error, or the permissions error, and leaves no wake-up behind. After the drop
-     * the next request subscribes a new inbox, which the server now confirms, and gets its reply; after the rejection
-     * the next request fails fast without subscribing again, as #167 documents. The request used to end only at its
-     * deadline, with the same error: the deadline woke its read, and the top of its loop found the drop before it.
+     * is in flight, parked behind that read; the server's next chunk holds the -ERR that drops the inbox ('maximum
+     * subscriptions exceeded', which drops an unconfirmed inbox) or rejects it (a permissions violation naming it). It
+     * is handled once the request's read has taken the socket: the dispatch meets the -ERR with the request's read
+     * parked on the socket. The request fails within 0.5 s of its 3 s timeout with the dropped-inbox error, or the
+     * permissions error, and leaves no wake-up behind. After the drop the next request subscribes a new inbox, which
+     * the server now confirms, and gets its reply; after the rejection the next request fails fast without subscribing
+     * again, as #167 documents. The request used to end only at its deadline, with the same error: the deadline woke
+     * its read, and the top of its loop found the drop before it.
      */
     #[DataProvider('requestsAndRejections')]
     public function testARequestParkedOnTheSocketFailsAsSoonAsAnotherFibersReadDropsTheInbox(string $operation, string $rejection): void
@@ -97,7 +100,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             $start = hrtime(true);
             $result = self::startRequest($operation, $client, 3_000);
             $replyTo = $this->awaitPublished($transport);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, self::errFrame($rejection, self::inboxOf($replyTo)));
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, self::errFrame($rejection, self::inboxOf($replyTo)));
             [, $error] = self::settle($result);
             $elapsed = $this->secondsSince($start);
 
@@ -153,7 +156,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             $start = hrtime(true);
             $result = self::startRequest($operation, $client, 3_000);
             $this->awaitPublished($transport);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, "-ERR 'Permissions Violation for Publish to \"svc.held\"'\r\n");
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, "-ERR 'Permissions Violation for Publish to \"svc.held\"'\r\n");
             [, $error] = self::settle($result);
             $elapsed = $this->secondsSince($start);
 
@@ -191,7 +194,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             $result = $client->jetStream()->fetchBatch('S', 'C', 1, 3_000)->map(self::payloads(...));
             $result->ignore();
             $this->waitUntil(static fn(): bool => $transport->controlLinesStartingWith('PUB ' . $pull . ' ') !== []);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, "-ERR 'Permissions Violation for Publish to \"" . $pull . "\"'\r\n");
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, "-ERR 'Permissions Violation for Publish to \"" . $pull . "\"'\r\n");
             [, $error] = self::settle($result);
             $elapsed = $this->secondsSince($start);
 
@@ -230,7 +233,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             $result = $client->jetStream()->directGetBatch('S', ['batch' => 2, 'seq' => 1], 3_000)->map(self::payloads(...));
             $result->ignore();
             $this->waitUntil(static fn(): bool => $transport->controlLinesStartingWith('PUB ' . $directGet . ' ') !== []);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, "-ERR 'Permissions Violation for Publish to \"" . $directGet . "\"'\r\n");
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, "-ERR 'Permissions Violation for Publish to \"" . $directGet . "\"'\r\n");
             [, $error] = self::settle($result);
             $elapsed = $this->secondsSince($start);
 
@@ -282,7 +285,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             self::assertFalse($many->isComplete());
 
             $start = hrtime(true);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, self::errFrame('permissions', self::inboxOf($replyTo)));
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, self::errFrame('permissions', self::inboxOf($replyTo)));
             [$payloads, $error] = self::settle($many);
             $elapsed = $this->secondsSince($start);
 
@@ -307,11 +310,8 @@ final class MuxInboxDropWakeupTest extends TestCase
     /**
      * The request waits at its own wait for the read slot, not in a read: another operation's read - a
      * SubscriptionQueue poll's, a flush's - holds the socket when the request looks, so it parks on its reply or on the
-     * slot's release, with its budget, without reading. The application's loop read the chunk with the PING and the
-     * -ERR before that read took the socket, and its dispatch is held at the PONG's write while the request is issued:
-     * the server has the PONG, and the other operation's write and the request's PUB go out behind it, but the dispatch
-     * is not resumed yet (#192: a write held up before it reaches the server would hold those writes too, as on a
-     * socket). The dispatch is let go, the -ERR drops the inbox, and the request fails at once with the dropped-inbox
+     * slot's release, with its budget, without reading. A handler holds the application's loop up meanwhile. The chunk
+     * with the -ERR is handled then, the -ERR drops the inbox, and the request fails at once with the dropped-inbox
      * error, within 0.5 s of its 3 s timeout, having never read the socket. It used to notice only once the other
      * operation's read ended, here at that operation's 2 s timeout: the drop ended a request's read, not this wait.
      */
@@ -322,15 +322,11 @@ final class MuxInboxDropWakeupTest extends TestCase
         $queue = $client->subscribeQueue('jobs')->await();
         [$stop, $loop] = $this->startReadLoop($client);
         $this->awaitRead($watched);
+        $hold = $this->holdTheReadLoopUp($client, $transport);
 
         try {
-            // The application's read brings the PING and the -ERR, and its dispatch is held at the PONG's write, the
-            // PONG on the wire, with the read slot free.
+            self::assertSame(0, $watched->readsUnderWay, "the application's loop is off the socket");
             $readsBefore = $watched->reads;
-            $transport->holdCompletionOfNextWriteContaining('PONG', 5.0);
-            $transport->pushFrame("PING\r\n-ERR 'maximum subscriptions exceeded'\r\n");
-            $this->waitUntil(static fn(): bool => $transport->completionsHeld() > 0 && $watched->readsUnderWay === 0);
-            self::assertSame(['PONG'], $transport->controlLinesStartingWith('PONG'), 'the PONG reached the server');
 
             // The other operation's read takes the socket meanwhile: the flush's for the PONG of its own PING, which
             // the server, answering no PINGs here, does not send.
@@ -349,7 +345,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             self::assertCount(1, self::muxWakes($connection), 'the request registered its wake-up');
             self::assertSame($readsBefore + 1, $watched->reads, "the request's read did not reach the socket: the other operation's read holds it");
 
-            $transport->releaseHeldCompletions();
+            self::dispatchByHand($connection, "-ERR 'maximum subscriptions exceeded'\r\n");
             [, $error] = self::settle($result);
             $elapsed = $this->secondsSince($start);
 
@@ -370,7 +366,7 @@ final class MuxInboxDropWakeupTest extends TestCase
                 $holding->await(new TimeoutCancellation(2));
             }
         } finally {
-            $transport->releaseHeldCompletions();
+            $hold->end('the test');
             $stop->cancel();
             $loop->await();
         }
@@ -386,7 +382,7 @@ final class MuxInboxDropWakeupTest extends TestCase
     /**
      * The application closes the connection on the -ERR itself, read in the main case's shape: the permissions
      * violation is reported to its error listener, which calls disconnect(); 'maximum subscriptions exceeded' fails
-     * the read that met it, and the application's loop calls disconnect() on that. The request the drop woke ends at
+     * the read that met it, and the application calls disconnect() on that. The request the drop woke ends at
      * once with a ConnectionException, within 0.5 s of its 3 s timeout, and the connection ends Closed. The close
      * follows the rejection within the request's 1 ms pause, so it resets the rejection latch before the request
      * looks, and a woken read returns without reading: without the request's exit on the close, it looked every
@@ -415,14 +411,14 @@ final class MuxInboxDropWakeupTest extends TestCase
                 $close();
             }
         };
-        [$stop, $loop] = $this->startReadLoop($client, $rejection === 'limit' ? $closeOnTheLimit : null);
+        [$stop, $loop] = $this->startReadLoop($client);
         $this->awaitRead($watched);
 
         try {
             $start = hrtime(true);
             $result = self::startRequest('request', $client, 3_000);
             $replyTo = $this->awaitPublished($transport);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, self::errFrame($rejection, self::inboxOf($replyTo)));
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, self::errFrame($rejection, self::inboxOf($replyTo)), $closeOnTheLimit);
             [, $error] = self::settle($result);
             $elapsed = $this->secondsSince($start);
 
@@ -459,7 +455,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             $replyTo = $this->awaitPublished($transport);
 
             $start = hrtime(true);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, self::errFrame($rejection, self::inboxOf($replyTo)));
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, self::errFrame($rejection, self::inboxOf($replyTo)));
             $errors = [];
             foreach ($results as $result) {
                 [, $errors[]] = self::settle($result);
@@ -514,7 +510,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             $replyTo = $this->awaitPublished($transport);
             $reply = ReconnectingTransport::msgFrame($replyTo, (int) $transport->sidFor($replyTo), 'late');
             $err = self::errFrame($rejection, self::inboxOf($replyTo));
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, $position === 'ahead' ? $reply . $err : $err . $reply);
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, $position === 'ahead' ? $reply . $err : $err . $reply);
             [$payloads, $error] = self::settle($result);
             $elapsed = $this->secondsSince($start);
 
@@ -549,11 +545,10 @@ final class MuxInboxDropWakeupTest extends TestCase
 
     /**
      * Guard, no change expected: after a drop, a request waits for its new inbox to be confirmed, reading for the PONG
-     * of the PING behind the new SUB. The server rejects that SUB too, behind a PING of its own, and the application's
-     * read brings the chunk in the main case's shape, the request's read parked on the socket when the -ERR drops the
-     * inbox: the PONG that follows the -ERR completes the pong slot the request reads for, which wakes its read, and
-     * the request fails within 0.5 s of its 3 s timeout, without being sent. That request has no waiter yet, so #180's
-     * wake-up plays no part.
+     * of the PING behind the new SUB. The server rejects that SUB too, and the chunk is handled in the main case's
+     * shape, the request's read parked on the socket when the -ERR drops the inbox: the PONG that follows the -ERR
+     * completes the pong slot the request reads for, which wakes its read, and the request fails within 0.5 s of its 3
+     * s timeout, without being sent. That request has no waiter yet, so #180's wake-up plays no part.
      */
     public function testARequestWaitingForTheNewInboxToBeConfirmedStillFailsAtOnceWhenTheServerRejectsItAgain(): void
     {
@@ -565,27 +560,19 @@ final class MuxInboxDropWakeupTest extends TestCase
             // The first request's inbox is dropped (the main case), so the next request waits for its new one.
             $first = self::startRequest('request', $client, 3_000);
             $this->awaitPublished($transport);
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, self::errFrame('limit', ''));
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, self::errFrame('limit', ''));
             [, $error] = self::settle($first);
             self::assertInstanceOf(ConnectionException::class, $error, 'the first request failed: ' . self::describe($error));
             self::assertStringContainsString(self::MUX_DROPPED, $error->getMessage());
             // The application's read is back on the socket, alone.
             $this->waitUntil(static fn(): bool => $watched->readsUnderWay === 1);
 
-            // The server answers the new SUB and its PING as before, in a chunk behind a PING of its own; the PONG's
-            // write is held up until the request's read, for the confirmation, has taken the socket.
-            $transport->stallNextWriteContaining('PONG', 5.0);
-            $transport->afterWrite = static function (string $bytes) use ($transport): void {
-                if (str_contains($bytes, 'SUB _INBOX.')) {
-                    $transport->pushFrame("PING\r\n-ERR 'maximum subscriptions exceeded'\r\nPONG\r\n");
-                }
-            };
-            $reading = self::nextRead($watched);
+            // The server answers the new SUB and its PING as before, and the chunk is handled once the request's read,
+            // for the confirmation, has taken the socket.
             $start = hrtime(true);
             $second = self::startRequest('request', $client, 3_000);
-            $this->waitUntil(static fn(): bool => $reading->isComplete() && $transport->writesStalled() > 0);
-            $watched->onRead = null;
-            $transport->releaseStalledWrites();
+            $this->waitUntil(static fn(): bool => count($transport->controlLinesStartingWith('SUB _INBOX.')) === 2);
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, self::errFrame('limit', ''));
             [, $error] = self::settle($second);
             $elapsed = $this->secondsSince($start);
 
@@ -595,7 +582,6 @@ final class MuxInboxDropWakeupTest extends TestCase
             self::assertCount(1, $transport->controlLinesStartingWith('PUB svc.held'), 'the second request was not sent');
             self::assertCount(2, $transport->controlLinesStartingWith('SUB _INBOX.'));
         } finally {
-            $transport->afterWrite = null;
             $stop->cancel();
             $loop->await();
         }
@@ -708,7 +694,7 @@ final class MuxInboxDropWakeupTest extends TestCase
             delay(0.02);
             self::assertFalse($poll->isComplete());
 
-            $this->dropTheInboxWhileTheOperationReads($transport, $watched, self::errFrame('limit', ''));
+            $this->dropTheInboxWhileTheOperationReads($client, $transport, $watched, self::errFrame('limit', ''));
             $this->waitUntil(static fn(): bool => self::muxGeneration($connection) !== $generation);
             $readsAfterTheDrop = $watched->reads;
             // Room for a wake-up, had the drop fired one for the poll, to end the poll's read and the poll to read again.
@@ -858,27 +844,22 @@ final class MuxInboxDropWakeupTest extends TestCase
 
     /**
      * An application loop that keeps a read on the socket, as a consumer's does, and reads on past whatever a read
-     * throws: an -ERR the server keeps the connection open for fails the read that brings it. $onFailure, if given, is
-     * called with what a read threw before the loop reads on. Stop it with the cancellation, then await the future.
-     * Owned by the test, with the cancellation as what ends it, so that a test that fails before it stops the loop
-     * still leaves nothing reading.
+     * throws: an -ERR the server keeps the connection open for fails the read that brings it. Stop it with the
+     * cancellation, then await the future. Owned by the test, with the cancellation as what ends it, so that a test that
+     * fails before it stops the loop still leaves nothing reading.
      *
-     * @param (\Closure(\Throwable): void)|null $onFailure
      * @return array{DeferredCancellation, Future<void>}
      */
-    private function startReadLoop(NatsClient $client, ?\Closure $onFailure = null): array
+    private function startReadLoop(NatsClient $client): array
     {
         $stop = new DeferredCancellation();
-        $loop = async(static function () use ($client, $stop, $onFailure): void {
+        $loop = async(static function () use ($client, $stop): void {
             while (!$stop->isCancelled()) {
                 try {
                     $client->processIncoming($stop->getCancellation())->await();
                 } catch (CancelledException) {
                     return;
-                } catch (\Throwable $e) {
-                    if ($onFailure !== null) {
-                        $onFailure($e);
-                    }
+                } catch (\Throwable) {
                     delay(0.001);
                 }
             }
@@ -946,21 +927,41 @@ final class MuxInboxDropWakeupTest extends TestCase
     }
 
     /**
-     * The #180 shape. The application's read is on the socket, the operation's read parked behind it. The server's next
-     * chunk holds a PING and, behind it, $frames, ending with the -ERR that drops or rejects the inbox, then the PONG
-     * answering the PING the client wrote behind the inbox's SUB, which the server answers after the SUB, in order. The
-     * application's read takes the chunk and its dispatch answers the PING, with the PONG's write held up as on a socket
-     * under backpressure; the operation's read takes the socket meanwhile, and only then is the write released, so the
-     * dispatch meets the -ERR with the operation's read parked on the socket. Decided by the order of events, not timed.
+     * The #180 shape. The application's read is on the socket, the operation's read parked behind it. A handler that
+     * awaits then holds the application's loop up, and the operation's read takes the socket. Only then is the server's
+     * next chunk handled, by hand ({@see DispatchesByHand}): $frames, ending with the -ERR that drops or rejects the
+     * inbox, then the PONG answering the PING the client wrote behind the inbox's SUB, which the server answers after the
+     * SUB, in order. So the dispatch meets the -ERR with the operation's read parked on the socket. Decided by the order
+     * of events, not timed. $onFailure, if given, is called with what the dispatch threw, as an application's loop would
+     * meet it.
+     *
+     * @param (\Closure(\Throwable): void)|null $onFailure
      */
-    private function dropTheInboxWhileTheOperationReads(ReconnectingTransport $transport, WatchedTransport $watched, string $frames): void
+    private function dropTheInboxWhileTheOperationReads(NatsClient $client, ReconnectingTransport $transport, WatchedTransport $watched, string $frames, ?\Closure $onFailure = null): void
     {
-        $transport->stallNextWriteContaining('PONG', 5.0);
         $reading = self::nextRead($watched);
-        $transport->pushFrame("PING\r\n" . $frames . "PONG\r\n");
-        $this->waitUntil(static fn(): bool => $reading->isComplete() && $transport->writesStalled() > 0);
+        $hold = $this->holdTheReadLoopUp($client, $transport);
+        $this->waitUntil(static fn(): bool => $reading->isComplete());
         $watched->onRead = null;
-        $transport->releaseStalledWrites();
+        $failure = self::dispatchByHand(self::connectionOf($client), $frames . "PONG\r\n");
+        if ($failure !== null && $onFailure !== null) {
+            $onFailure($failure);
+        }
+        $hold->end('the test');
+    }
+
+    /** Takes the application's loop off the socket: its read brings a message whose handler waits until the hold is ended. */
+    private function holdTheReadLoopUp(NatsClient $client, ReconnectingTransport $transport): HeldUpDelivery
+    {
+        $hold = new HeldUpDelivery(5.0);
+        $this->resources()->onRelease(static function () use ($hold): void {
+            $hold->end('the test resource scope');
+        }, 'held handler');
+        $sid = $client->subscribe('beside', $hold->handler())->await();
+        $transport->pushFrame(ReconnectingTransport::msgFrame('beside', $sid, 'x'));
+        $hold->began->getFuture()->await(new TimeoutCancellation(2));
+
+        return $hold;
     }
 
     /** The -ERR rejecting a SUB for the subscription limit, which names nothing, or for permissions, which names $inbox. */
