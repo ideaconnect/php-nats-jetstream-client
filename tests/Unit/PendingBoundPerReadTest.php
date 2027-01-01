@@ -269,6 +269,61 @@ final class PendingBoundPerReadTest extends TestCase
         self::assertSame(1, $queue->droppedCount());
     }
 
+    /**
+     * Guard: all requests share one reply inbox, and it is exempt from the bound, since a reply dropped there is a
+     * request that times out. One read leaves the replies to r1 and r2 queued behind a handler that waits. The next
+     * read, which a request makes, adds the reply to r3 to that full queue: all three requests get their reply while the
+     * handler still waits, and nothing is reported.
+     */
+    public function testTheReplyInboxKeepsTheRepliesThatSeveralReadsLeaveQueued(): void
+    {
+        [$transport, $client] = $this->open();
+        $hold = new HeldUpDelivery(3.0);
+        $sid = $client->subscribe('slow', $hold->handler())->await();
+        /** @var array<string, string> $inboxes */
+        $inboxes = [];
+        $transport->responder = static function (string $subject, ?string $replyTo) use ($transport, &$inboxes): array {
+            if ($subject === 'first') {
+                return $transport->replyFrame((string) $replyTo, 'pong');
+            }
+            $inboxes[$subject] = (string) $replyTo;
+
+            return [];
+        };
+        // Sets the reply inbox up before the application's read starts.
+        $client->request('first', 'ping')->await();
+
+        // The application's read starts first. A request's own read would run the handler, and could not return.
+        $delivering = $client->processIncoming();
+        $requests = [];
+        foreach (['r1', 'r2', 'r3'] as $subject) {
+            $requests[] = $client->request($subject, 'ping');
+        }
+        $this->waitUntil(static function () use (&$inboxes): bool {
+            return count($inboxes) === 3;
+        });
+
+        $transport->pushFrame(
+            ReconnectingTransport::msgFrame('slow', $sid, 's')
+            . implode('', $transport->replyFrame($inboxes['r1'], 'reply to r1'))
+            . implode('', $transport->replyFrame($inboxes['r2'], 'reply to r2')),
+        );
+        $hold->began->getFuture()->await(new TimeoutCancellation(2));
+        $transport->pushFrame(implode('', $transport->replyFrame($inboxes['r3'], 'reply to r3')));
+
+        $replies = [];
+        foreach ($requests as $request) {
+            $replies[] = $request->await(new TimeoutCancellation(3))->payload;
+        }
+        $heldMeanwhile = $hold->held;
+        $hold->end('the test');
+        $delivering->await(new TimeoutCancellation(2));
+
+        self::assertSame(['reply to r1', 'reply to r2', 'reply to r3'], $replies);
+        self::assertTrue($heldMeanwhile, 'the replies came while the handler still waited');
+        self::assertSame([], $this->errors);
+    }
+
     /** @return array{ReconnectingTransport, NatsClient} */
     private function open(SlowConsumerPolicy $policy = SlowConsumerPolicy::DropOldest): array
     {
