@@ -740,9 +740,9 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
-     * A Disconnected listener that takes longer than the drain's budget holds the reconnect up before it has read the old
-     * socket. The drain then reads it itself: the first message is handed over and the others are counted, where all of
-     * them went with the socket and nothing said so.
+     * A Disconnected listener that takes longer than the drain's budget holds the reconnect up, which has read the old
+     * socket by then (#494): the first message is handed over and the others are counted, where all of them went with the
+     * socket and nothing said so.
      */
     public function testADisconnectedListenerThatOutlastsTheBudgetDoesNotHideTheMessages(): void
     {
@@ -769,11 +769,11 @@ final class DrainOfAClosedConnectionTest extends TestCase
     }
 
     /**
-     * The same with an -ERR behind the messages, whose error listener suspends the drain in that read until the
-     * Disconnected listener is done. The reconnect must not dial then: the drain would read the new connection, and wait
-     * there for ever.
+     * The same with an -ERR behind the messages. The reconnect has read it as well, and reports it once the Disconnected
+     * listener is done: the drain has counted what it gave up by then (#494). The reconnect must not dial after that, on a
+     * connection the drain has closed.
      */
-    public function testAReconnectDoesNotDialWhileTheDrainReadsTheOldSocket(): void
+    public function testAReconnectThatADrainGaveUpOnReportsTheErrAndDoesNotDial(): void
     {
         [$server, $client] = $this->connected(
             requestTimeoutMs: 200,
@@ -793,7 +793,7 @@ final class DrainOfAClosedConnectionTest extends TestCase
         $client->drain()->await(new TimeoutCancellation(self::WATCHDOG));
 
         self::assertSame(['m1'], $this->got);
-        self::assertSame([self::STALE_REPORT, 'drain deadline exceeded: 1 buffered message(s) were not delivered before close'], $this->errors);
+        self::assertSame(['drain deadline exceeded: 1 buffered message(s) were not delivered before close', self::STALE_REPORT], $this->errors);
         self::assertSame(['Connected', 'Disconnected', 'Closed'], $this->events);
         self::assertSame(1, $server->connections());
     }
