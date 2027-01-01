@@ -1578,30 +1578,26 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
-     * The fetch reply inbox must be slow-consumer-exempt (#118/#120 twin): readIncoming enqueues
-     * every frame of a chunk before draining, so a burst of small pull deliveries above the
-     * per-subscription pending cap (default 1024) arriving in ONE read chunk was DropOldest-
-     * discarded silently - the batch returned with its head missing while the server counted every
-     * message as delivered (permanently lost on a max_deliver=1 consumer). All frames of the burst
-     * must reach the caller.
+     * The fetch reply inbox must be slow-consumer-exempt (#118/#120 twin): a burst of small pull
+     * deliveries above the per-subscription pending cap (default 1024) was DropOldest-discarded
+     * silently - the batch returned with its head missing while the server counted every message as
+     * delivered (permanently lost on a max_deliver=1 consumer). All frames of the burst must reach the
+     * caller. The burst comes in two reads, and the first is still queued when the second comes: only what
+     * earlier reads left counts toward the cap (#490).
      */
     public function testFetchBatchSurvivesSingleChunkBurstAboveThePendingCap(): void
     {
-        // 1300 deliveries (> the 1024 default cap) coalesced into ONE transport chunk.
-        $burst = '';
+        // 1300 deliveries, the first 1100 (> the 1024 default cap) in a read of their own.
+        $reads = ['', ''];
         for ($i = 0; $i < 1300; $i++) {
             $payload = (string) $i;
-            $burst .= sprintf("MSG _INBOX.JS.FETCH.a 1 %d\r\n%s\r\n", strlen($payload), $payload);
+            $reads[$i < 1100 ? 0 : 1] .= sprintf("MSG _INBOX.JS.FETCH.a 1 %d\r\n%s\r\n", strlen($payload), $payload);
         }
 
-        $transport = new FakeTransport([
-            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
-            "PONG\r\n",
-            $burst,
-        ]);
-
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
+        $transport->onWrite = self::queuesAtTheRequest($client, '$JS.API.CONSUMER.MSG.NEXT.ORDERS.PROC', $reads);
 
         $messages = $client->jetStream()->fetchBatch('ORDERS', 'PROC', 1300, 2500)->await();
 
@@ -1754,29 +1750,26 @@ final class JetStreamContextTest extends TestCase
 
     /**
      * The Direct Get batch inbox must be slow-consumer-exempt (#118/#120 twin): a reply burst above
-     * the per-subscription pending cap arriving in one read chunk was DropOldest-discarded, and
-     * since Direct Get replies are never redelivered while the 204 EOB still arrives, the call
-     * returned a TRUNCATED result presented as complete. Every reply of the burst must be returned.
+     * the per-subscription pending cap was DropOldest-discarded, and since Direct Get replies are never
+     * redelivered while the 204 EOB still arrives, the call returned a TRUNCATED result presented as
+     * complete. Every reply of the burst must be returned. The burst comes in two reads, and the first is
+     * still queued when the second comes: only what earlier reads left counts toward the cap (#490).
      */
     public function testDirectGetBatchSurvivesSingleChunkBurstAboveThePendingCap(): void
     {
-        $burst = '';
+        $reads = ['', ''];
         for ($i = 0; $i < 1100; $i++) {
             $header = sprintf("NATS/1.0\r\nNats-Stream: ORDERS\r\nNats-Subject: orders.s%d\r\nNats-Sequence: %d\r\nNats-Num-Pending: %d\r\n\r\n", $i, $i + 1, 1100 - $i);
             $body = (string) $i;
-            $burst .= sprintf("HMSG _INBOX.JS.DGET.x 1 %d %d\r\n%s%s\r\n", strlen($header), strlen($header) + strlen($body), $header, $body);
+            $reads[$i < 1050 ? 0 : 1] .= sprintf("HMSG _INBOX.JS.DGET.x 1 %d %d\r\n%s%s\r\n", strlen($header), strlen($header) + strlen($body), $header, $body);
         }
         $eob = "NATS/1.0 204 EOB\r\n\r\n";
-        $burst .= sprintf("HMSG _INBOX.JS.DGET.x 1 %d %d\r\n%s\r\n", strlen($eob), strlen($eob), $eob);
+        $reads[1] .= sprintf("HMSG _INBOX.JS.DGET.x 1 %d %d\r\n%s\r\n", strlen($eob), strlen($eob), $eob);
 
-        $transport = new FakeTransport([
-            'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true}' . "\r\n",
-            "PONG\r\n",
-            $burst,
-        ]);
-
+        $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
         $client = $this->own(new NatsClient(new NatsOptions(requestTimeoutMs: 1000), $transport));
         $client->connect()->await();
+        $transport->onWrite = self::queuesAtTheRequest($client, '$JS.API.DIRECT.GET.ORDERS', $reads);
 
         $messages = $client->jetStream()->directGetBatch('ORDERS', ['batch' => 1100])->await();
 
@@ -6072,7 +6065,8 @@ final class JetStreamContextTest extends TestCase
 
     /**
      * An ordered consumer's inbox is exempt from the per-subscription pending bound (#446): a message dropped there
-     * would be the next one in order, and the consumer would be made again for it, over and over.
+     * would be the next one in order, and the consumer would be made again for it, over and over. The first ten messages
+     * are still queued when a read brings the other ten: only what earlier reads left counts toward the bound (#490).
      */
     #[DataProvider('slowConsumerPolicies')]
     public function testOrderedConsumerQueuesMoreThanThePendingBoundOnItsFirstInbox(SlowConsumerPolicy $policy): void
@@ -6084,7 +6078,7 @@ final class JetStreamContextTest extends TestCase
             onCreate: [static fn(string $replyTo): array => [self::muxMsg($replyTo, $create)]],
             deliverEpochs: [static fn(int $sid): array => [implode('', array_map(
                 static fn(int $sequence): string => self::orderedDelivery($sid, 'ORD1', $sequence, $sequence, 'm-' . $sequence),
-                range(1, 20),
+                range(11, 20),
             ))]],
         );
 
@@ -6104,6 +6098,10 @@ final class JetStreamContextTest extends TestCase
             $received[] = $message->payload;
         })->await();
 
+        self::queueByHand($client, implode('', array_map(
+            static fn(int $sequence): string => self::orderedDelivery(2, 'ORD1', $sequence, $sequence, 'm-' . $sequence),
+            range(1, 10),
+        )));
         $client->processIncoming()->await();
 
         self::assertSame(array_map(static fn(int $sequence): string => 'm-' . $sequence, range(1, 20)), $received);
@@ -6112,15 +6110,17 @@ final class JetStreamContextTest extends TestCase
     }
 
     /**
-     * The inbox of a consumer made again is exempt too (#446), from its subscribe on: its replay can arrive in the
-     * same read as the answer to its CONSUMER.CREATE, so an exemption made after that answer would come too late.
+     * The inbox of a consumer made again is exempt too (#446), from its subscribe on: its replay can arrive before the
+     * answer to its CONSUMER.CREATE, so an exemption made after that answer would come too late. The first three
+     * messages of the replay are still queued when the read comes that brings the rest and the answer.
      */
     #[DataProvider('slowConsumerPolicies')]
     public function testOrderedConsumerQueuesMoreThanThePendingBoundOnTheInboxOfAConsumerMadeAgain(SlowConsumerPolicy $policy): void
     {
         $transport = new FakeTransport([self::INFO_2_12, "PONG\r\n"]);
         $createSeen = 0;
-        $transport->onWrite = static function (string $bytes) use (&$createSeen): array {
+        $client = null;
+        $transport->onWrite = static function (string $bytes) use (&$createSeen, &$client): array {
             $replyTo = self::requestReplyTo($bytes);
             if (str_contains($bytes, '$JS.API.CONSUMER.DELETE.')) {
                 return [self::muxMsg($replyTo, '{"success":true}')];
@@ -6141,13 +6141,15 @@ final class JetStreamContextTest extends TestCase
                 return [$reply, self::orderedDelivery(2, $name, 1, 1, 'm-1'), self::orderedDelivery(2, $name, 3, 3, 'gap')];
             }
 
-            // The new consumer's replay on its inbox (sid 3) and the answer to its create, in one read.
-            $replay = '';
+            // The new consumer's replay on its inbox (sid 3) in two reads, the answer to its create behind it.
+            $replay = ['', ''];
             for ($sequence = 2; $sequence <= 6; $sequence++) {
-                $replay .= self::orderedDelivery(3, $name, $sequence, $sequence - 1, 'm-' . $sequence);
+                $replay[$sequence <= 4 ? 0 : 1] .= self::orderedDelivery(3, $name, $sequence, $sequence - 1, 'm-' . $sequence);
             }
+            self::assertInstanceOf(NatsClient::class, $client);
+            self::queueByHand($client, $replay[0]);
 
-            return [$replay . $reply];
+            return [$replay[1] . $reply];
         };
 
         $errors = [];
@@ -6173,6 +6175,24 @@ final class JetStreamContextTest extends TestCase
         self::assertSame(['m-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6'], $received);
         self::assertSame([], $errors);
         self::assertSame(2, substr_count(implode('', $transport->writes), '$JS.API.CONSUMER.CREATE.EVENTS'));
+    }
+
+    /**
+     * For {@see FakeTransport::$onWrite}: once the request to $subject is written, two reads bring the burst for the
+     * inbox of the call, and nothing hands the first one over before the second comes ({@see queueByHand()}).
+     *
+     * @param array{string, string} $reads
+     * @return \Closure(string): list<string>
+     */
+    private static function queuesAtTheRequest(NatsClient $client, string $subject, array $reads): \Closure
+    {
+        return static function (string $bytes) use ($client, $subject, $reads): array {
+            if (str_starts_with($bytes, 'PUB ' . $subject . ' ')) {
+                self::queueByHand($client, ...$reads);
+            }
+
+            return [];
+        };
     }
 
     /** @return iterable<string, array{bool}> */
@@ -6234,9 +6254,7 @@ final class JetStreamContextTest extends TestCase
             $transport,
             onCreate: [static fn(string $replyTo): array => [self::muxMsg($replyTo, $create)]],
             deliverEpochs: [static fn(int $sid): array => [
-                self::orderedDelivery($sid, 'ORD1', 1, 1, 'm-1')
-                . self::orderedDelivery($sid, 'ORD1', 2, 2, 'm-2')
-                . sprintf("HMSG deliver.ord %d \$JS.FC.EVENTS.ORD1.fc %d %d\r\n%s\r\n", $sid, strlen($flowHeaders), strlen($flowHeaders), $flowHeaders)
+                sprintf("HMSG deliver.ord %d \$JS.FC.EVENTS.ORD1.fc %d %d\r\n%s\r\n", $sid, strlen($flowHeaders), strlen($flowHeaders), $flowHeaders)
                 . self::orderedDelivery($sid, 'ORD1', 3, 3, 'm-3'),
             ]],
         );
@@ -6250,6 +6268,8 @@ final class JetStreamContextTest extends TestCase
             $answeredByMessage[] = substr_count(implode('', $transport->writes), 'PUB $JS.FC.EVENTS.ORD1.fc ');
         })->await();
 
+        // Still queued when the next read brings the request and m-3: two, which is the bound.
+        self::queueByHand($client, self::orderedDelivery(2, 'ORD1', 1, 1, 'm-1') . self::orderedDelivery(2, 'ORD1', 2, 2, 'm-2'));
         $client->processIncoming()->await();
 
         self::assertSame([0, 0, 1], $answeredByMessage);

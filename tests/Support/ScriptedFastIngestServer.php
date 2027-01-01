@@ -174,7 +174,8 @@ final class ScriptedFastIngestServer
         return array_map(fn(string $body): string => $this->frame($reply, $body), ($this->respond)($message));
     }
 
-    private function frame(string $replySubject, string $body): string
+    /** The frame that carries $body on $replySubject to the client's control inbox. */
+    public function frame(string $replySubject, string $body): string
     {
         $sid = $this->sid ?? 0;
         if (str_starts_with($body, 'STATUS ')) {

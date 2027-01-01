@@ -24,6 +24,7 @@ use IDCT\NATS\Tests\Support\OperationsThatRead;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
 use IDCT\NATS\Tests\Support\ReconnectScenarios;
 use IDCT\NATS\Tests\Support\ThrowingLogger;
+use IDCT\NATS\Tests\Support\WatchedTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
@@ -964,17 +965,19 @@ final class SlowConsumerErrorPolicyTest extends TestCase
     }
 
     /**
-     * A Key/Value listing is not cut short by the pending bound: one read can carry more records than it,
-     * and the listing is bounded by the bucket anyway. It used to come back short under DropOldest, and fail
-     * under Error.
+     * A Key/Value listing is not cut short by the pending bound: more records than it can be waiting, and the
+     * listing is bounded by the bucket anyway. It used to come back short under DropOldest, and fail under Error.
+     * The third record comes in a read of its own while the first two are still queued: only what earlier reads
+     * left counts toward the bound (#490).
      */
     #[DataProvider('listingsAndPolicies')]
     public function testKeyValueListingIsNotCutShortByThePendingBound(string $listing, SlowConsumerPolicy $policy): void
     {
         $transport = new ReconnectingTransport();
+        $watched = new WatchedTransport($transport);
         $client = $this->own(new NatsClient(
             new NatsOptions(connectTimeoutMs: 500, pingIntervalSeconds: 0, maxPendingMessagesPerSubscription: 2, slowConsumerPolicy: $policy),
-            $transport,
+            $watched,
         ));
         $this->opened[] = $client;
         $client->connect()->await();
@@ -982,21 +985,28 @@ final class SlowConsumerErrorPolicyTest extends TestCase
         $transport->responder = static fn(string $subject, ?string $replyTo, string $payload): array => str_starts_with($subject, '$JS.API.CONSUMER.CREATE.') && $replyTo !== null
             ? $transport->replyFrame($replyTo, sprintf('{"stream_name":"KV_cfg","name":"%s","num_pending":3,"config":{"ack_policy":"none"}}', $consumer))
             : [];
-        // All three records in one read, with a bound of two.
-        $transport->afterWrite = static function (string $bytes) use ($transport, $listing, $consumer): void {
-            if (preg_match('/^SUB _INBOX\.KV\.\S+ (\d+)\r\n$/', $bytes, $sub) !== 1) {
+        $sid = null;
+        $transport->afterWrite = static function (string $bytes) use (&$sid): void {
+            if (preg_match('/^SUB _INBOX\.KV\.\S+ (\d+)\r\n$/', $bytes, $sub) === 1) {
+                $sid = (int) $sub[1];
+            }
+        };
+        // The listing's first read has the socket: it has taken what was queued for the listing, and brings the third record.
+        $watched->onRead = static function () use ($watched, $transport, $client, $listing, $consumer, &$sid): void {
+            if ($sid === null) {
                 return;
             }
 
-            $transport->afterWrite = null;
-            $records = '';
+            $watched->onRead = null;
+            $records = [];
             foreach (['a', 'b', 'c'] as $i => $name) {
                 $ack = sprintf('$JS.ACK.KV_cfg.%s.1.%d.%d.0.%d', $consumer, $i + 1, $i + 1, 2 - $i);
-                $records .= $listing === 'keys'
-                    ? ReconnectingTransport::hmsgFrame('$KV.cfg.' . $name, (int) $sub[1], "NATS/1.0\r\nNats-Sequence: " . ($i + 1) . "\r\n\r\n", '', $ack)
-                    : ReconnectingTransport::msgFrame('$KV.cfg.theme', (int) $sub[1], $name, $ack);
+                $records[] = $listing === 'keys'
+                    ? ReconnectingTransport::hmsgFrame('$KV.cfg.' . $name, $sid, "NATS/1.0\r\nNats-Sequence: " . ($i + 1) . "\r\n\r\n", '', $ack)
+                    : ReconnectingTransport::msgFrame('$KV.cfg.theme', $sid, $name, $ack);
             }
-            $transport->pushFrame($records);
+            self::queueByHand($client, $records[0] . $records[1]);
+            $transport->pushFrame($records[2]);
         };
 
         $result = $listing === 'keys'

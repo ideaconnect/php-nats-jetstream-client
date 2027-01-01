@@ -1301,10 +1301,10 @@ final class KeyValueBucket
                     $caughtUp = true;
                 }
             })->await();
-            // Exempt from the pending bound, like the fetch and Direct Get inboxes (#118/#120 twin): one read
-            // chunk can carry more records than the bound, and a record dropped here left the listing short -
-            // returned as if complete under DropOldest - or failed it under Error. The replay is bounded by
-            // num_pending, and each read's records are delivered before the next read.
+            // Exempt from the pending bound, like the fetch and Direct Get inboxes (#118/#120 twin): a listing
+            // can have more records than the bound, and a record dropped here left it short - returned as if
+            // complete under DropOldest - or failed it under Error. One read alone does not reach the bound
+            // (#490), records that several reads leave queued do. The replay is bounded by num_pending.
             $this->client->markSubscriptionUnbounded($sid);
 
             // Progress-based bound identical to history(): reset the stall clock on each replayed record,
@@ -1438,8 +1438,8 @@ final class KeyValueBucket
                         $caughtUp = true;
                     }
                 })->await();
-                // Exempt from the pending bound, as in keys(): a history larger than the bound in one read chunk
-                // would otherwise come back short, or fail.
+                // Exempt from the pending bound, as in keys(): a history larger than the bound could otherwise
+                // come back short, or fail.
                 $this->client->markSubscriptionUnbounded($sid);
 
                 // Progress-based bound: reset the stall clock on each replayed revision, so a healthy-but-

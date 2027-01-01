@@ -120,11 +120,15 @@ final class MuxRequestInboxInternalsTest extends TestCase
     {
         $connection = $this->connection(new NatsOptions(maxPendingMessagesPerSubscription: 2, slowConsumerPolicy: SlowConsumerPolicy::DropOldest));
 
+        // An earlier read left the queue full.
         $sid = 1;
-        $this->setPrivate($connection, 'pendingMessages', [$sid => new \SplQueue()]);
+        $queue = new \SplQueue();
+        $queue->enqueue($this->message('_INBOX.base.a'));
+        $queue->enqueue($this->message('_INBOX.base.a'));
+        $this->setPrivate($connection, 'pendingMessages', [$sid => $queue]);
         $this->setPrivate($connection, 'unboundedSids', [$sid => true]);
 
-        for ($i = 0; $i < 5; $i++) {
+        for ($i = 0; $i < 3; $i++) {
             $this->enqueueMessage($connection, $sid, $this->message('_INBOX.base.a'));
         }
 

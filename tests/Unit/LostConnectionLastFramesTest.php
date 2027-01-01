@@ -198,16 +198,20 @@ final class LostConnectionLastFramesTest extends TestCase
         self::assertSame([], $this->errors);
     }
 
-    /** More messages than a subscription's queue holds (1,024): the recovery reads them all before one is delivered. */
+    /**
+     * More messages than a subscription's queue holds (1,024), in several reads: the recovery reads them all before one is
+     * delivered. In one read they would not reach the bound (#490).
+     */
     public function testMoreMessagesThanTheQueueBoundAreAllHandedOver(): void
     {
-        [$server, $client] = $this->connected();
-        $server->send(implode('', array_map(fn(int $number): string => $this->msg((string) $number), range(1, 2_000))));
-        $this->closeUnread();
+        [, $client, $transport] = $this->connected();
+        $payloads = self::payloads(2_000, 400);
+        $this->sendWhileChecksTake($transport, implode('', array_map($this->msg(...), $payloads)));
+        $this->closeUnread($transport);
 
         $this->publishAndWait($client);
 
-        self::assertSame(array_map(strval(...), range(1, 2_000)), $this->got);
+        self::assertSame($payloads, $this->got);
         self::assertSame([], $this->errors);
     }
 
@@ -246,8 +250,8 @@ final class LostConnectionLastFramesTest extends TestCase
     }
 
     /**
-     * What checks took from a connection that is still open comes back in reads of the usual size, so that the queue is
-     * delivered in between: in one piece, 5,000 messages were 3,976 too many for it.
+     * What checks took from a connection that is still open is all handed over. It comes back in reads of the usual size,
+     * with a delivery in between: in one piece, 5,000 messages were 3,976 too many for the queue up to 2.52.27 (#490).
      */
     public function testABacklogTakenFromAnOpenConnectionIsAllHandedOver(): void
     {

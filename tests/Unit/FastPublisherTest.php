@@ -18,6 +18,7 @@ use IDCT\NATS\Exception\SubscriptionLimitException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Exception\UnsupportedFeatureException;
 use IDCT\NATS\JetStream\FastPublisher;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\FakeTransport;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
@@ -35,6 +36,7 @@ use function Amp\delay;
  */
 final class FastPublisherTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     private const INFO_2_14 = 'INFO {"server_id":"S1","server_name":"n1","version":"2.14.10","jetstream":true,"max_payload":1048576,"headers":true,"proto":1}';
@@ -2264,8 +2266,8 @@ final class FastPublisherTest extends TestCase
 
     /**
      * The control inbox is exempt from the slow-consumer bound: with a pending bound of one message per subscription,
-     * a gap notice and the PubAck read in one chunk both reach the publisher, and the batch ends with the PubAck and
-     * the gap notice as its previous.
+     * a gap notice still queued when the next read brings the PubAck reaches the publisher as well, and the batch ends
+     * with the PubAck and the gap notice as its previous.
      */
     public function testTheControlInboxIsExemptFromTheSlowConsumerBound(): void
     {
@@ -2278,10 +2280,11 @@ final class FastPublisherTest extends TestCase
 
         $second = $fast->add('fi.events', 'm-2');
         self::settle();
-        $server->replyInOneChunk($server->replySubject(2, 1), [
-            '{"type":"gap","last_seq":2,"seq":3}',
-            self::pubAck(7, $fast->batchId(), 1),
-        ]);
+        self::queueByHand(
+            $client,
+            $server->frame($server->replySubject(2, 1), '{"type":"gap","last_seq":2,"seq":3}'),
+            $server->frame($server->replySubject(2, 1), self::pubAck(7, $fast->batchId(), 1)),
+        );
 
         try {
             $second->await();
