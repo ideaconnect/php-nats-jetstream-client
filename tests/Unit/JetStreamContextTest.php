@@ -1585,7 +1585,7 @@ final class JetStreamContextTest extends TestCase
      * caller. The burst comes in two reads, and the first is still queued when the second comes: only what
      * earlier reads left counts toward the cap (#490).
      */
-    public function testFetchBatchSurvivesSingleChunkBurstAboveThePendingCap(): void
+    public function testFetchBatchSurvivesABurstAboveThePendingCap(): void
     {
         // 1300 deliveries, the first 1100 (> the 1024 default cap) in a read of their own.
         $reads = ['', ''];
@@ -1755,7 +1755,7 @@ final class JetStreamContextTest extends TestCase
      * complete. Every reply of the burst must be returned. The burst comes in two reads, and the first is
      * still queued when the second comes: only what earlier reads left counts toward the cap (#490).
      */
-    public function testDirectGetBatchSurvivesSingleChunkBurstAboveThePendingCap(): void
+    public function testDirectGetBatchSurvivesABurstAboveThePendingCap(): void
     {
         $reads = ['', ''];
         for ($i = 0; $i < 1100; $i++) {

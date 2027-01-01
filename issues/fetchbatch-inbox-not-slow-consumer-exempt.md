@@ -3,9 +3,9 @@
 - **Status:** FIXED (2026-08-07) — both inboxes are now `markSubscriptionUnbounded()` immediately
   after subscribe, exactly like the pull-pipeline (#120) and mux (#118) inboxes; memory stays
   bounded by the requested batch. Confirmed by
-  `JetStreamContextTest::testFetchBatchSurvivesSingleChunkBurstAboveThePendingCap` (1300 deliveries
+  `JetStreamContextTest::testFetchBatchSurvivesABurstAboveThePendingCap` (1300 deliveries
   in one chunk, all returned; fails pre-fix at 1024) and
-  `testDirectGetBatchSurvivesSingleChunkBurstAboveThePendingCap` (1100 replies + EOB, no truncation;
+  `testDirectGetBatchSurvivesABurstAboveThePendingCap` (1100 replies + EOB, no truncation;
   fails pre-fix).
 - **Severity:** major
 - **Type:** message loss (silent, permanent for `max_deliver: 1`; truncated result presented as complete for direct get)

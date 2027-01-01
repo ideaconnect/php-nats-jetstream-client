@@ -9045,9 +9045,9 @@ final class NatsConnection
             // Mux request inbox (#118): every in-flight reply shares this single sid's queue, so the
             // per-subscription count bound must NOT apply - dropping here would silently break whichever
             // request owns the dropped reply, and there is no backpressure path (the server already sent
-            // it). Memory is bounded by outstanding request concurrency: one read cycle enqueues at most
-            // a chunk's worth of replies, all drained before the next read, so the queue does not grow
-            // across reads; a pinned reply is strictly better than a lost one (#159 caveat).
+            // it). One read alone does not reach the bound (#490), replies that several reads leave queued
+            // behind a handler that waits do. Memory is bounded by outstanding request concurrency; a pinned
+            // reply is strictly better than a lost one (#159 caveat).
             // An ordered consumer's deliver inbox comes here too (#446). Its queue can grow across reads, while its
             // handler makes requests, up to the server's flow-control window ({@see markSubscriptionUnbounded()}).
             $queue->enqueue($message);
