@@ -9,7 +9,6 @@ use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Amp\Future;
 use Amp\TimeoutCancellation;
-use IDCT\NATS\Connection\Enum\ConnectionEvent;
 use IDCT\NATS\Connection\Enum\ConnectionState;
 use IDCT\NATS\Connection\NatsConnection;
 use IDCT\NATS\Connection\NatsOptions;
@@ -19,6 +18,7 @@ use IDCT\NATS\Exception\JetStreamException;
 use IDCT\NATS\Exception\PermissionViolationException;
 use IDCT\NATS\Exception\TimeoutException;
 use IDCT\NATS\Tests\Support\CompletionHoldingTransport;
+use IDCT\NATS\Tests\Support\DispatchesByHand;
 use IDCT\NATS\Tests\Support\HeldUpDelivery;
 use IDCT\NATS\Tests\Support\OwnsTestResources;
 use IDCT\NATS\Tests\Support\ReconnectingTransport;
@@ -55,13 +55,12 @@ use function Amp\delay;
  */
 final class RefusedDirectGetBatchTest extends TestCase
 {
+    use DispatchesByHand;
     use OwnsTestResources;
 
     private const STREAM = 'ORDERS';
     private const DIRECT_GET = '$JS.API.DIRECT.GET.ORDERS';
     private const OTHER_DIRECT_GET = '$JS.API.DIRECT.GET.OTHER';
-    /** The scripted server's INFO, naming a cluster member the client has not heard of: a DiscoveredServers event. */
-    private const INFO_WITH_A_NEW_MEMBER = 'INFO {"server_id":"S1","server_name":"n1","version":"2.12.0","jetstream":true,"max_payload":1048576,"headers":true,"connect_urls":["127.0.0.1:14299"]}' . "\r\n";
 
     protected function tearDown(): void
     {
@@ -436,17 +435,16 @@ final class RefusedDirectGetBatchTest extends TestCase
     }
 
     /**
-     * The application's read takes one chunk with a message for an earlier subscription, frames for the call's inbox
-     * and the -ERR refusing the request. Its delivery is held up in the earlier subscription's handler (the gate), so
-     * the call's frames wait in its queue, behind the handler, when the -ERR has woken the call's read, parked on the
-     * socket. The call delivers what is queued for its inbox before it settles the refusal, and the usual rules then
-     * decide, while the gate is still held: a reply and the end marker return the reply, the end marker alone returns
-     * an empty batch, and a 404 is thrown as the JetStreamException(404) it is. A variant that settled the refusal
-     * without that delivery threw the PermissionViolationException and lost them; the code before the fix ended only
-     * once the gate was let go.
+     * One chunk holds a message for an earlier subscription, frames for the call's inbox and the -ERR refusing the
+     * request. Its delivery is held up in the earlier subscription's handler (the gate), so the call's frames wait in
+     * its queue, behind the handler, when the -ERR has woken the call's read, parked on the socket. The call delivers
+     * what is queued for its inbox before it settles the refusal, and the usual rules then decide, while the gate is
+     * still held: a reply and the end marker return the reply, the end marker alone returns an empty batch, and a 404
+     * is thrown as the JetStreamException(404) it is. A variant that settled the refusal without that delivery threw
+     * the PermissionViolationException and lost them; the code before the fix ended only once the gate was let go.
      *
-     * The chunk opens with an INFO that names a new cluster member, and the application's DiscoveredServers listener
-     * holds its dispatch there until the call's read has taken the socket, as in RefusedPullTest.
+     * The chunk is handled by hand once the call's read has taken the socket (`tests/Support/DispatchesByHand.php`), as in
+     * RefusedPullTest.
      *
      * @param list<string> $queued
      * @param array{?list<string>, ?int} $expected The payloads returned, or the code thrown.
@@ -454,24 +452,7 @@ final class RefusedDirectGetBatchTest extends TestCase
     #[DataProvider('framesQueuedAheadOfTheRefusal')]
     public function testWhatIsQueuedForTheDirectGetBatchAheadOfTheRefusalIsDeliveredBeforeItIsSettled(array $queued, array $expected): void
     {
-        /** @var DeferredFuture<null> $letTheDispatchGo */
-        $letTheDispatchGo = new DeferredFuture();
-        $dispatchHeld = false;
-        $this->resources()->onRelease(static function () use ($letTheDispatchGo): void {
-            if (!$letTheDispatchGo->isComplete()) {
-                $letTheDispatchGo->complete();
-            }
-        }, 'held DiscoveredServers listener');
-        [$server, $watched, , $client] = $this->connectOverTheScriptedServer(
-            connectionListener: static function (ConnectionEvent $event) use ($letTheDispatchGo, &$dispatchHeld): void {
-                if ($event !== ConnectionEvent::DiscoveredServers) {
-                    return;
-                }
-
-                $dispatchHeld = true;
-                $letTheDispatchGo->getFuture()->await(new TimeoutCancellation(5));
-            },
-        );
+        [$server, $watched, , $client] = $this->connectOverTheScriptedServer();
         // Nothing answers the request: what comes for it comes in the chunk below.
         $server->responder = static fn(string $subject, ?string $replyTo): array => [];
         $gate = new HeldUpDelivery(5.0);
@@ -493,16 +474,18 @@ final class RefusedDirectGetBatchTest extends TestCase
 
             $frames = ReconnectingTransport::msgFrame('slow', $slowSid, 's') . self::framesForTheCall($queued, $replyTo, $inboxSid);
 
-            // The application's read takes the chunk, and its dispatch is held in the DiscoveredServers listener of the
-            // INFO ahead of the frames until the call's read has taken the socket. Then the dispatch goes on, meets the
-            // -ERR, and the delivery stops in the gate's handler.
+            // The application's loop stops, and the call's read takes the socket. Only then is the chunk handled, by hand:
+            // the dispatch meets the -ERR, and the delivery stops in the gate's handler.
             $reading = self::nextRead($watched);
-            $server->pushFrame(self::INFO_WITH_A_NEW_MEMBER . $frames . self::refusal(self::DIRECT_GET));
-            $this->waitUntil(static function () use ($reading, &$dispatchHeld): bool {
-                return $reading->isComplete() && $dispatchHeld;
-            });
+            $stop->cancel();
+            $this->waitUntil(static fn(): bool => $reading->isComplete());
             $watched->onRead = null;
-            $letTheDispatchGo->complete();
+            $chunk = $frames . self::refusal(self::DIRECT_GET);
+            $this->resources()->ownOperation(
+                async(static fn(): ?\Throwable => self::dispatchByHand(self::connectionOf($client), $chunk)),
+                static fn() => $gate->end('the test resource scope'),
+                'chunk handled by hand',
+            );
             $gate->began->getFuture()->await(new TimeoutCancellation(2));
 
             [$messages, $failure] = self::settle($call);
@@ -520,9 +503,6 @@ final class RefusedDirectGetBatchTest extends TestCase
             self::assertNoWatchLeft($client);
         } finally {
             $gate->end('the test');
-            if (!$letTheDispatchGo->isComplete()) {
-                $letTheDispatchGo->complete();
-            }
             $stop->cancel();
             $loop->await();
         }
@@ -586,11 +566,10 @@ final class RefusedDirectGetBatchTest extends TestCase
      * reconnect: nothing writes or reads but the test's operations. The holds are let go when the test ends, whatever
      * ended it.
      *
-     * @param (\Closure(ConnectionEvent, ?\Throwable): void)|null $connectionListener
      * @param (\Closure(\Throwable): void)|null $errorListener
      * @return array{ReconnectingTransport, WatchedTransport, CompletionHoldingTransport, NatsClient}
      */
-    private function connectOverTheScriptedServer(?\Closure $connectionListener = null, ?\Closure $errorListener = null): array
+    private function connectOverTheScriptedServer(?\Closure $errorListener = null): array
     {
         $server = new ReconnectingTransport();
         $watched = new WatchedTransport($server);
@@ -600,7 +579,6 @@ final class RefusedDirectGetBatchTest extends TestCase
             connectTimeoutMs: 500,
             requestTimeoutMs: 5_000,
             reconnectEnabled: false,
-            connectionListener: $connectionListener,
             errorListener: $errorListener,
         ), $holding));
         $client->connect()->await();

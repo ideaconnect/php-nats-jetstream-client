@@ -38,7 +38,7 @@ interface PeerCloseAwareTransportInterface extends TransportInterface
      * After a true, readLine() returns what is left and then fails with a {@see TransportClosedException}, without
      * waiting: a recovery reads until then. An implementation may still answer false when something a read has to
      * deliver stands in front of the close, as this interface asked up to 2.52.21, or while a readLine() waits for it,
-     * as the built-in transports did up to 2.52.26; the write that asked is then lost, and messages can be.
+     * as the built-in transports did up to 2.52.27; the write that asked is then lost, and messages can be.
      *
      * Stays true once a readLine() has met that end, until close(): the connection does not close the socket in the same
      * moment - an error listener can suspend in between - and a write made then is as lost as one made before (#477).

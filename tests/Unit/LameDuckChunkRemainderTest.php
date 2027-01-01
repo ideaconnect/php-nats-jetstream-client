@@ -22,10 +22,10 @@ use PHPUnit\Framework\TestCase;
 /**
  * The rest of the chunk a lame-duck INFO came in (#182). A lame-duck notice moves nothing (#265), so the rest of the
  * chunk is the connection's own and is handled as any other chunk: its PING is answered, and an INFO behind the notice
- * applies. Only a LameDuck listener that closes the connection itself ends it while the chunk is handled: the rest of
- * the chunk is then the closed connection's, its PING not answered on the closed transport and its messages gone with
- * the connection. Up to 2.37.0 the notice failed the connection over (#47), and this class pinned what became of the
- * remainder on the server the connection moved to; those tests went with the failover.
+ * applies. All of it is handled before the LameDuck listener is called (#488), so also with a listener that closes the
+ * connection itself the PING is answered, and the chunk's messages go with the connection. Up to 2.37.0 the notice
+ * failed the connection over (#47), and this class pinned what became of the remainder on the server the connection
+ * moved to; those tests went with the failover.
  *
  * The guards run over `tests/Support/FakeTransport.php`; the close over the scripted server in
  * `tests/Support/ReconnectingTransport.php`, with the lame-duck INFO naming a second server in `connect_urls`.
@@ -101,13 +101,14 @@ final class LameDuckChunkRemainderTest extends TestCase
     }
 
     /**
-     * The LameDuck listener closes the connection itself, a disconnect() awaited from the listener: the close count
-     * moves, so [INFO ldm | PING | MSG on a user subscription] is the closed connection's. The PING is not answered on
-     * the closed transport, the message goes with the connection, as what a disconnect() discards does, the read
-     * returns what it read, and the connection is Closed with one Closed event. The PONG written on the closed transport
-     * used to fail the read with "The connection is gone". It exercises the close-count half of the dispatch's check.
+     * The LameDuck listener closes the connection itself, a disconnect() awaited from the listener, with [INFO ldm | PING |
+     * MSG on a user subscription] in one chunk. The listener is called once the whole chunk is handled (#488): the PING is
+     * answered while the connection is still open, and the message goes with the connection, as what a disconnect()
+     * discards does. The read returns what it read, and the connection is Closed with one Closed event. The listener used
+     * to be called at the INFO, which left the PING to a closed transport: not answered since #182, and before that the
+     * PONG written there failed the read with "The connection is gone".
      */
-    public function testWhenTheLameDuckListenerClosesTheConnectionAPingBehindTheInfoIsNotAnsweredOnTheClosedTransport(): void
+    public function testWhenTheLameDuckListenerClosesTheConnectionThePingBehindTheInfoHasBeenAnswered(): void
     {
         $transport = new ReconnectingTransport();
         $action = new ListenerAction(new LifecycleRecorder(), static function (NatsConnection $connection): ConnectionState {
@@ -131,7 +132,7 @@ final class LameDuckChunkRemainderTest extends TestCase
         self::assertSame(ConnectionState::Closed, $connection->state());
         self::assertFalse($transport->sessionLive());
         self::assertCount(1, $transport->connectCalls, 'no failover');
-        self::assertSame([], $transport->controlLinesStartingWith('PONG'), 'the PING was not answered');
+        self::assertSame(['PONG'], $transport->controlLinesStartingWith('PONG'), 'the PING was answered before the listener closed the connection');
         self::assertSame([], $received, 'the message went with the closed connection');
         self::assertSame([
             ConnectionEvent::Connected,

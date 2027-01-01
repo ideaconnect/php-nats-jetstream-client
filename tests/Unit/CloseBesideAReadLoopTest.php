@@ -27,7 +27,7 @@ use function Amp\delay;
 /**
  * The server closes the connection while a loop of reads runs beside everything else, as an application's
  * processIncoming() loop or a service's run() does (#489). The loop's read then waits for the very bytes that stand in
- * front of the close. Up to 2.52.26 they hid the close from every write, and a write into the closed socket cost what the
+ * front of the close. Up to 2.52.27 they hid the close from every write, and a write into the closed socket cost what the
  * loop had not read yet: all of it over TLS, most of it over TCP, and nothing said so. The check before a write now takes
  * the bytes and wakes the read.
  *

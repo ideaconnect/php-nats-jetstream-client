@@ -435,12 +435,13 @@ final class ReadWakeupTest extends TestCase
     }
 
     /**
-     * A flush waits for its PONG the same way: the application's read takes a chunk holding a server PING and, behind it,
-     * the PONG the flush waits for, and the dispatch of that chunk waits for its own PONG's write, held up like one on a
-     * socket under backpressure, until the flush's read takes the socket. The dispatch then goes on and takes the
-     * flush's PONG, and the flush returns at once, rather than at its 2 s deadline.
+     * A flush gets its PONG from another fiber's read the same way, whatever that read then waits for: the application's
+     * read takes a chunk holding a server PING and, behind it, the PONG the flush waits for. Its dispatch handles both
+     * before it waits for the write of its own PONG (#488), held up here like one on a socket under backpressure. The
+     * flush returns while that write is still held up, and makes no read of its own. The dispatch used to wait at the
+     * PING, and the flush got its PONG only once that write had gone on.
      */
-    public function testAFlushGetsThePongADispatchWaitingOnAPongWriteBrings(): void
+    public function testAFlushReturnsWhileTheReadThatBroughtItsPongStillWaitsToAnswerAPing(): void
     {
         $transport = new ReconnectingTransport();
         $watched = new WatchedTransport($transport);
@@ -449,29 +450,22 @@ final class ReadWakeupTest extends TestCase
         $stop = new DeferredCancellation();
         $this->startApplicationReadLoop($client, $stop);
         $this->awaitRead($watched);
-        $transport->stallNextWriteContaining('PONG', 1.5);
+        $transport->stallNextWriteContaining('PONG', 5.0);
         $transport->afterWrite = static function (string $bytes) use ($transport): void {
             if ($bytes === "PING\r\n") {
                 $transport->pushFrame("PING\r\nPONG\r\n");
             }
         };
-        $released = new class {
-            public bool $byARead = false;
-        };
-        $watched->onRead = static function () use ($transport, $released): void {
-            if ($transport->writesStalled() > 0) {
-                $released->byARead = true;
-                $transport->releaseStalledWrites();
-            }
-        };
+        $readsBefore = $watched->reads;
 
-        $start = hrtime(true);
-        $client->flush()->await();
-        $elapsed = $this->secondsSince($start);
+        $client->flush()->await(new TimeoutCancellation(1.5));
+        $stalledAtReturn = $transport->writesStalled();
+        $readsAtReturn = $watched->reads;
+        $transport->releaseStalledWrites();
         $stop->cancel();
 
-        self::assertTrue($released->byARead, "the flush's read took the socket while the PONG's write was held up");
-        self::assertLessThan(1.0, $elapsed, sprintf('flush() returned after %.3f s, its deadline being 2 s', $elapsed));
+        self::assertSame(1, $stalledAtReturn, "the flush returned while the other read's PONG was held up");
+        self::assertSame($readsBefore, $readsAtReturn, 'the flush did not read the socket');
     }
 
     /**
