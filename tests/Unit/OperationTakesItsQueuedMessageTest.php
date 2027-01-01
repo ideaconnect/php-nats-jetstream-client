@@ -250,9 +250,6 @@ final class OperationTakesItsQueuedMessageTest extends TestCase
             $box->queue?->enqueue($message);
         })->await();
         $box->queue = new SubscriptionQueue($client, $jobs, 1, SlowConsumerPolicy::Error);
-        // Leave the connection-level queue unbounded so both j1 and j2 reach the poll's delivery; the queue's own
-        // polling buffer (one message) is what overflows when the poll delivers them.
-        $client->markSubscriptionUnbounded($box->queue->sid);
 
         $transport->pushFrame(
             ReconnectingTransport::msgFrame('trigger', $triggerSid, 't')
@@ -396,7 +393,6 @@ final class OperationTakesItsQueuedMessageTest extends TestCase
             $box->queue?->enqueue($message);
         })->await();
         $box->queue = new SubscriptionQueue($client, $jobs, 1, SlowConsumerPolicy::Error);
-        $client->markSubscriptionUnbounded($box->queue->sid);
 
         $transport->pushFrame(
             ReconnectingTransport::msgFrame('trigger', $triggerSid, 't')
