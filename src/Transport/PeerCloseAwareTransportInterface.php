@@ -12,8 +12,11 @@ namespace IDCT\NATS\Transport;
  * reads - a restart, a rolling upgrade, a failover, `docker stop` - stays unread, and a write that waits for no
  * reply (a publish, an ACK, a NAK) is still taken by the socket and reaches no server. The connection asks this
  * before such a write, and before the write of a request, and handles a yes as a write that failed: the frame goes
- * to the reconnect buffer, or is sent again once the connection has recovered. The recovery of a lost connection asks
- * it too, and after a yes reads what the server sent before it closed, so that no delivery goes with the socket (#472).
+ * to the reconnect buffer, or is sent again once the connection has recovered. It asks before a SUB, an UNSUB, a PING
+ * or a PONG as well (#482), and there a yes is no failure: nothing is written, since the frame could cost what stands
+ * unread in front of the close, and the next read, publish or request finds the close. The recovery of a lost
+ * connection asks it too, and after a yes reads what the server sent before it closed, so that no delivery goes with
+ * the socket (#472).
  *
  * Kept separate from {@see TransportInterface} so adding it does not break third-party transports; the connection
  * checks with instanceof and writes to a transport without it as before. Both built-in transports implement it.
@@ -38,7 +41,8 @@ interface PeerCloseAwareTransportInterface extends TransportInterface
      * After close() there is no connection, and the answer is false.
      *
      * The connection asks while it is open or draining, and once more as it recovers, or as a drain() gives it up, before
-     * it closes the socket. Never during a handshake.
+     * it closes the socket. It also asks before the PONG to a PING that it reads on a new connection behind the
+     * handshake, before that connection is open. Never during a handshake.
      */
     public function peerClosed(): bool;
 }

@@ -56,6 +56,24 @@ of the next release that names the release and the entry it corrects.
   `tests/Support/LateReadTransport.php` hands a read's bytes on one turn of the event loop late, as the ext-ev driver
   does.
 
+## [2.52.25] - 2027-01-01
+
+### Fixed
+
+- `[bugfix]` `subscribe()`, `unsubscribe()`, `flush()`, `rtt()`, the heartbeat and the answer to a server's `PING` wrote
+  into a connection the server had already closed, and the messages that still waited unread in the socket could be lost
+  without a word (#482): part of a large backlog over plain TCP, and over TLS and `wss://` all of it once a second write
+  followed. Nothing is written into a closed connection any more, and none of these calls fails for that: the next read,
+  publish or request finds the close, as before, and the reconnect subscribes again. `flush()` and `rtt()` still fail,
+  since the server did not answer them.
+  - Several `subscribe()` calls made at once on such a connection now all return at once. The second one used to start
+    the reconnect and wait for it: when the server did not come back it failed with a `TimeoutException` after
+    `requestTimeoutMs`, and with `waitForReconnect: false` it failed with `Connection is not open`.
+  - Where only the heartbeat reads and more than `readChunkSizeBytes` (128 KiB) is unread, the reconnect comes later:
+    with 400 KB unread and a ping interval of 1 s, 3 s after the close instead of 2 s. With reconnect off the heartbeat
+    gives the connection up before it has read all of such a backlog: of those 400 KB about 257 KB are handed over and
+    the rest is reported as discarded, where before 126 KB were handed over and the rest was lost without a word.
+
 ## [2.52.24] - 2026-12-31
 
 ### Fixed
