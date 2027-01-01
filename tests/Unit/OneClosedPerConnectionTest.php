@@ -21,7 +21,7 @@ use function Amp\delay;
 /**
  * With reconnect off, or no reconnect attempt allowed, one connection ends with one Closed event, although a second
  * failure comes behind the one that ended it (#498). Each call still fails with the error it would get on its own. Up to
- * 2.52.29 the second failure closed the connection again, and the listener heard another Closed with that error. On a
+ * 2.52.30 the second failure closed the connection again, and the listener heard another Closed with that error. On a
  * real loopback socket (`tests/Support/LoopbackNatsServer.php`), over TCP and TLS. A write that fails second is in
  * {@see ZeroReconnectAttemptsTest}.
  */
