@@ -28,7 +28,8 @@ of the next release that names the release and the entry it corrects.
   reported the rest. Both calls now let that read run before they look for the close, and the messages are handed
   over. Beside a loop of such reads whose handlers await nothing, what stands behind the first 15 or so reads
   (`readChunkSizeBytes` each, so about 2 MB by default) can still be lost. Over `ws://` and `wss://` that takes in
-  each WebSocket frame those reads do not bring to its end.
+  each WebSocket frame those reads do not bring to its end. On the `stream_select` driver such a loss over TLS or
+  `wss://` comes with an exception from the event loop, `stream_select(): SSL operation failed`.
 - `[bugfix]` A `publish()` or an `ack()` made during a `drain()` could resolve with its message lost when the server had
   closed the connection behind something such a read still had to take, a `PING` say (#485). It now lets the read run as
   well, finds the close and fails.

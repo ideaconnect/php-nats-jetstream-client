@@ -2151,7 +2151,9 @@ waits on the socket as the close comes, the messages are handed over, but the dr
 so their acks fail. Beside a loop of such reads whose handlers await nothing, what stands behind the first
 15 or so reads can still be lost (`readChunkSizeBytes` each, so about 2 MB by default). Over `ws://` and
 `wss://` that takes in each WebSocket frame those reads do not bring to its end, and a server can put
-hundreds of messages into one: keep `readChunkSizeBytes` at its default there.
+hundreds of messages into one: keep `readChunkSizeBytes` at its default there. When messages are lost this
+way over TLS or `wss://` and the event loop runs on `stream_select` (no ext-event, ext-ev or ext-uv), it
+throws `stream_select(): SSL operation failed` while you await the drain.
 _Verified by: [DrainOfAClosedConnectionTest](tests/Unit/DrainOfAClosedConnectionTest.php)._
 
 A `drain()` issued while the client is reconnecting first waits for the reconnect within that same
