@@ -337,7 +337,10 @@ final class LostConnectionLastFramesTest extends TestCase
         self::assertSame(['Socket closed by peer (EOF)'], $this->errors);
     }
 
-    /** subscribe() does not ask before it writes. The recovery its failed write starts reads the messages all the same. */
+    /**
+     * subscribe() writes nothing into a closed socket (#482), so the subscribes start no reconnect. The publish behind
+     * them does, and the recovery reads the messages all the same.
+     */
     public function testSubscribesMadeAtOnceLoseNoMessage(): void
     {
         [$server, $client] = $this->connected();
@@ -350,7 +353,7 @@ final class LostConnectionLastFramesTest extends TestCase
         }
 
         Future\await($subscribes, new TimeoutCancellation(self::WATCHDOG));
-        $this->waitUntil(static fn(): bool => $server->connections() === 2 && $client->state() === ConnectionState::Open);
+        $this->publishAndWait($client);
         $client->flush()->await(new TimeoutCancellation(self::WATCHDOG));
 
         self::assertSame(['m1', 'm2'], $this->got);
